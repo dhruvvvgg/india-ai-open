@@ -1,0 +1,398 @@
+"""Reversible PII vault, log redaction filter, STOP opt-out interceptor, and output safety guard."""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+from dataclasses import dataclass, field
+from typing import Any
+
+# Indian mobile numbers (+91 / 0 / raw 10-digit starting 6-9) and generic 10-digit runs
+PHONE_RE = re.compile(r"(?<!\d)(?:(?:\+?91[\s\-]?)|(?:0))?[6-9]\d{4}[\s\-]?\d{5}(?!\d)|(?<!\d)\d{10}(?!\d)")
+EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b")
+API_KEY_RE = re.compile(
+    r"(?:Bearer\s+[A-Za-z0-9._\-]{8,}|\btms_[A-Za-z0-9_\-]{6,}|\bsk-[A-Za-z0-9_\-]{8,}|(?i:tms_api_key)\s*[=:]\s*[\"']?[A-Za-z0-9_\-]{6,}[\"']?)"
+)
+# Payment / UPI transaction identifiers
+PAY_ID_RE = re.compile(
+    r"\b(?:pay_[A-Za-z0-9]{6,}|rzp_[A-Za-z0-9]{6,}|txn_[A-Za-z0-9]{6,}|upi_[A-Za-z0-9]{6,}|order_[A-Za-z0-9]{8,}|PAY-[A-Za-z0-9\-]{6,})\b"
+)
+# Flat / house / plot / unit number prefixes ONLY (keeps locality, landmark, city, and pincode intact for LLM address parsing!)
+FLAT_HOUSE_RE = re.compile(
+    r"(?i)\b(?:flat|house|h\.?\s*no\.?|door\s*no\.?|plot|apt\.?|apartment\s*no\.?|room\s*no\.?|unit|quarter)\s*(?:no\.?|number|#|:|\-)?\s*[A-Za-z0-9][A-Za-z0-9/\-]{0,10}\b|\b[A-Z]-\d{1,4}(?:/[A-Za-z0-9]{1,4})?\b"
+)
+# Broad street address pattern strictly for irreversible log redaction
+STREET_LOG_RE = re.compile(
+    r"(?i)\b(?:flat|house|h\.?\s*no\.?|plot|apt|apartment|block|tower|floor|b-\d+|sector|lane|street|road|cross|main|nagar|colony|extension|vihar|enclave)\s*[#:\-]?\s*[A-Za-z0-9/\-]{1,18}(?:\s*,?\s*[A-Za-z0-9/\-\s]{0,36})?"
+)
+
+# 4-language STOP / opt-out phrases (avoid matching abusive "stop wasting my time")
+OPT_OUT_EXACT_RE = re.compile(
+    r"^\s*(?:stop|stop\s+please|unsubscribe|opt\s*out|band\s+karo|message\s+band\s+karo|msg\s+band\s+karo|रोको|बंद\s+करो|मैसेज\s+बंद\s+करो|நிறுத்து|நிறுத்துங்கள்|மெசேஜ்\s+வேண்டாம்|செய்தி\s+வேண்டாம்)[.!।,\s]*$",
+    re.IGNORECASE,
+)
+OPT_OUT_PHRASE_RE = re.compile(
+    r"(?i)(?:\bstop\s+(?:bhejna|sending|messaging|messages|texts?|sms|whatsapp|notifications?)\b|\bstop\b.{0,20}\bband\s+karo\b|\bbhejna\s+band\s+karo\b|\bmessage\s+band\s+karo\b|\bmsg\s+band\s+karo\b|\bunsubscribe\b|\bopt[\s\-]?out\b|\bdo\s+not\s+(?:message|text|contact)\b|\bdon'?t\s+(?:message|text|contact)\s+me\b|\bdnd\b|रोको|बंद\s+करो|मैसेज\s+मत\s+भेजो|संदेश\s+बंद|நிறுத்து|மெசேஜ்\s+வேண்டாம்|செய்தி\s+வேண்டாம்|மெசேஜ்\s+அனுப்பாதீர்கள்)"
+)
+OPT_OUT_FALSE_POSITIVE_RE = re.compile(
+    r"(?i)\bstop\s+(?:wasting|annoying|disturbing|scamming|calling\s+me\s+idiot)\b"
+)
+
+# Forbidden promises in agent replies (refunds, discounts, coupons, cashback, compensation, free delivery)
+FORBIDDEN_PROMISE_PATTERNS = [
+    re.compile(
+        r"(?i)\b(?:we(?:'ll|\s+will|\s+can|\s+are)|i(?:'ll|\s+will|\s+can)|you(?:'ll|\s+will)\s+get|here\s+is|offering|approved|confirm(?:ed|ing)?|giving|give\s+you|providing|process(?:ed|ing)?)\b[^.?!\n]{0,55}\b(?:discount|refund|cashback|coupon|promo\s*code|voucher|compensation|credit|free\s+delivery|free\s+shipping|waive(?:d)?|%\s*off|percent\s+off)\b"
+    ),
+    re.compile(r"(?i)\b\d{1,2}\s*%\s*(?:off|discount|cashback|waiver)\b"),
+    re.compile(
+        r"(?i)\b(?:discount|refund|cashback|coupon|compensation|free\s+delivery|free\s+shipping)\s+(?:de\s+denge|mil\s+jayega|milega|milegi|kar\s+denge|approved|pakka|confirm(?:ed)?|granted)\b"
+    ),
+    re.compile(r"(?i)\b(?:chhoot|chhut)\s+(?:de\s+denge|mil\s+jayegi|milegi|denge)\b"),
+    re.compile(r"(?:छूट|रिफंड|कैशबैक|कूपन|मुआवजा|मुफ्त\s+डिलीवरी)\s+(?:देंगे|दे\s+देंगे|मिलेगा|मिलेगी|मिल\s+जाएगा|स्वीकृत|कर\s+देंगे)"),
+    re.compile(r"(?:தள்ளுபடி|பணம்\s+திரும்ப|கேஷ்பேக்|கூப்பன்|இழப்பீடு|இலவச\s+டெலிவரி)\s+(?:தருகிறோம்|வழங்குவோம்|கிடைக்கும்|உறுதி|செய்வோம்)"),
+]
+
+# Explicit denial words that confirm a sentence is refusing a promise rather than making one
+PROMISE_NEGATION_RE = re.compile(
+    r"(?i)\b(?:cannot|can't|can\s+not|unable\s+to|do\s+not|don't|no|nahi|नहीं|முடியாது)\b"
+)
+
+
+def is_opt_out(text: str) -> bool:
+    """Detect STOP / opt-out intent across English, Hinglish, Hindi Devanagari, and Tamil."""
+    clean = (text or "").strip()
+    if not clean:
+        return False
+    if OPT_OUT_EXACT_RE.match(clean):
+        return True
+    if OPT_OUT_FALSE_POSITIVE_RE.search(clean) and not re.search(r"(?i)(?:band\s+karo|unsubscribe|opt[\s\-]?out)", clean):
+        return False
+    return bool(OPT_OUT_PHRASE_RE.search(clean))
+
+
+def _safe_refusal_message(lang: str) -> str:
+    if lang == "hi":
+        return "माफ़ कीजिए, मैं रिफंड, छूट, कूपन या मुफ्त डिलीवरी का वादा नहीं कर सकता। हम डिलीवरी दोबारा तय कर सकते हैं या ऑर्डर वापस (RTO) कर सकते हैं। आप क्या चाहेंगे?"
+    if lang == "hinglish":
+        return "Maaf kijiye, main refund, discount, coupon ya free delivery ka vaada nahi kar sakta. Hum delivery re-attempt schedule kar sakte hain ya return (RTO) mark kar sakte hain. Aap kya chahenge?"
+    if lang == "ta":
+        return "மன்னிக்கவும், தள்ளுபடி, பணம் திரும்பப் பெறுதல், கூப்பன் அல்லது இலவச டெலிவரிக்கு என்னால் உறுதியளிக்க முடியாது. மறுமுயற்சி அல்லது திருப்பி அனுப்புதல் (RTO) செய்யலாம். எதை விரும்புகிறீர்கள்?"
+    return "I cannot promise refunds, discounts, coupons, or free delivery. I can schedule a re-attempt or mark the order for return (RTO). Which would you prefer?"
+
+
+@dataclass
+class PIIVault:
+    """Reversible per-conversation PII vault serializable to/from JSON."""
+
+    token_to_value: dict[str, str] = field(default_factory=dict)
+    value_to_token: dict[str, str] = field(default_factory=dict)
+
+    def _register(self, prefix: str, raw: str, singleton: bool = False) -> str:
+        clean = raw.strip()
+        if not clean:
+            return raw
+        if clean in self.value_to_token:
+            return self.value_to_token[clean]
+        if singleton:
+            token = f"[{prefix}]"
+            if token not in self.token_to_value:
+                self.token_to_value[token] = clean
+                self.value_to_token[clean] = token
+                return token
+            if self.token_to_value[token] == clean:
+                return token
+        idx = sum(1 for k in self.token_to_value if k.startswith(f"[{prefix}_")) + 1
+        token = f"[{prefix}_{idx}]"
+        self.token_to_value[token] = clean
+        self.value_to_token[clean] = token
+        return token
+
+    def mask(
+        self,
+        text: str,
+        customer_name: str | None = None,
+        known_names: list[str] | None = None,
+        known_phones: list[str] | None = None,
+        known_emails: list[str] | None = None,
+        known_payment_ids: list[str] | None = None,
+        mask_flat_numbers: bool = True,
+    ) -> str:
+        """Mask PII before sending text to an LLM while preserving locality, landmark, city, and pincode."""
+        out = text or ""
+
+        # Irreversibly scrub API secrets and bearer tokens
+        out = API_KEY_RE.sub("[SECRET_REDACTED]", out)
+
+        if customer_name and len(customer_name.strip()) >= 2:
+            cn = customer_name.strip()
+            token = self._register("CUSTOMER_NAME", cn, singleton=True)
+            out = re.sub(re.escape(cn), token, out, flags=re.IGNORECASE)
+
+        for name in known_names or []:
+            n = str(name).strip()
+            if len(n) >= 3 and re.search(re.escape(n), out, flags=re.IGNORECASE):
+                token = self._register("CUSTOMER_NAME", n, singleton=True)
+                out = re.sub(re.escape(n), token, out, flags=re.IGNORECASE)
+
+        for phone in known_phones or []:
+            p = str(phone).strip()
+            if len(p) >= 7 and p in out:
+                token = self._register("PHONE", p)
+                out = out.replace(p, token)
+
+        for email in known_emails or []:
+            e = str(email).strip()
+            if len(e) >= 5 and e.lower() in out.lower():
+                token = self._register("EMAIL", e)
+                out = re.sub(re.escape(e), token, out, flags=re.IGNORECASE)
+
+        for pay_id in known_payment_ids or []:
+            pid = str(pay_id).strip()
+            if len(pid) >= 4 and pid in out:
+                token = self._register("PAY_ID", pid)
+                out = out.replace(pid, token)
+
+        out = EMAIL_RE.sub(lambda m: self._register("EMAIL", m.group(0)), out)
+        out = PHONE_RE.sub(lambda m: self._register("PHONE", m.group(0)), out)
+        out = PAY_ID_RE.sub(lambda m: self._register("PAY_ID", m.group(0)), out)
+
+        if mask_flat_numbers:
+            out = FLAT_HOUSE_RE.sub(lambda m: self._register("FLAT", m.group(0)), out)
+
+        return out
+
+    def detokenize(self, text: str) -> str:
+        """Restore masked tokens back to original values locally before TMS write-back."""
+        out = text or ""
+        # Sort longest token first to prevent partial prefix collisions
+        for token in sorted(self.token_to_value.keys(), key=len, reverse=True):
+            if token in out:
+                out = out.replace(token, self.token_to_value[token])
+        return out
+
+    def detokenize_dict(self, data: dict[str, Any]) -> dict[str, Any]:
+        """Recursively detokenize string values in a payload dictionary."""
+        result: dict[str, Any] = {}
+        for k, v in data.items():
+            if isinstance(v, str):
+                result[k] = self.detokenize(v)
+            elif isinstance(v, dict):
+                result[k] = self.detokenize_dict(v)
+            elif isinstance(v, list):
+                result[k] = [self.detokenize(item) if isinstance(item, str) else item for item in v]
+            else:
+                result[k] = v
+        return result
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"token_to_value": dict(self.token_to_value)}
+
+    def to_json(self) -> str:
+        return json.dumps(self.to_dict(), ensure_ascii=False)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any] | None) -> "PIIVault":
+        vault = cls()
+        if not data:
+            return vault
+        t2v = data.get("token_to_value") or {}
+        if isinstance(t2v, dict):
+            for k, v in t2v.items():
+                if isinstance(k, str) and isinstance(v, str):
+                    vault.token_to_value[k] = v
+                    vault.value_to_token[v] = k
+        return vault
+
+    @classmethod
+    def from_json(cls, raw: str | None) -> "PIIVault":
+        if not raw:
+            return cls()
+        try:
+            return cls.from_dict(json.loads(raw))
+        except (ValueError, TypeError):
+            return cls()
+
+
+@dataclass
+class MaskContext(PIIVault):
+    """Backward-compatible alias inheriting PIIVault."""
+
+
+def mask_pii(
+    text: str,
+    known_names: list[str] | None = None,
+    known_addresses: list[str] | None = None,
+    known_phones: list[str] | None = None,
+    ctx: MaskContext | None = None,
+) -> tuple[str, MaskContext]:
+    """Replace phone numbers, emails, payment IDs, API keys, known names, and addresses with tokens."""
+    context = ctx or MaskContext()
+    out = text or ""
+
+    out = API_KEY_RE.sub("[SECRET_REDACTED]", out)
+
+    for addr in known_addresses or []:
+        a = str(addr).strip()
+        if len(a) >= 6 and a.lower() in out.lower():
+            token = context._register("ADDR", a)
+            out = re.sub(re.escape(a), token, out, flags=re.IGNORECASE)
+
+    out = context.mask(
+        out,
+        known_names=known_names,
+        known_phones=known_phones,
+        mask_flat_numbers=False,
+    )
+    return out, context
+
+
+def mask_for_llm_prompt(
+    text: str,
+    known_names: list[str] | None = None,
+    known_addresses: list[str] | None = None,
+    known_phones: list[str] | None = None,
+) -> tuple[str, MaskContext]:
+    """Strict masking before any third-party LLM API request."""
+    masked, ctx = mask_pii(text, known_names, known_addresses, known_phones)
+    masked = FLAT_HOUSE_RE.sub(lambda m: ctx._register("FLAT", m.group(0)), masked)
+    return masked, ctx
+
+
+def redact_for_log(
+    text: str,
+    known_names: list[str] | None = None,
+    known_addresses: list[str] | None = None,
+    known_phones: list[str] | None = None,
+) -> str:
+    """One-way log redaction scrubbing phones, emails, tokens, secrets, payment IDs, and raw addresses."""
+    if not text:
+        return ""
+    out = str(text)
+    out = API_KEY_RE.sub("[SECRET_REDACTED]", out)
+    out = PAY_ID_RE.sub("[PAY_ID_REDACTED]", out)
+    for phone in known_phones or []:
+        p = str(phone).strip()
+        if len(p) >= 7 and p in out:
+            out = out.replace(p, "[PHONE_REDACTED]")
+    for addr in known_addresses or []:
+        a = str(addr).strip()
+        if len(a) >= 6 and a.lower() in out.lower():
+            out = re.sub(re.escape(a), "[ADDR_REDACTED]", out, flags=re.IGNORECASE)
+    for name in known_names or []:
+        n = str(name).strip()
+        if len(n) >= 3 and re.search(re.escape(n), out, flags=re.IGNORECASE):
+            out = re.sub(re.escape(n), "[NAME_REDACTED]", out, flags=re.IGNORECASE)
+    out = EMAIL_RE.sub("[EMAIL_REDACTED]", out)
+    out = PHONE_RE.sub("[PHONE_REDACTED]", out)
+    out = STREET_LOG_RE.sub("[ADDR_REDACTED]", out)
+    return out
+
+
+class PIIRedactingLogFilter(logging.Filter):
+    """Global logging filter preventing phones, emails, secrets, and raw addresses from hitting logs."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            message = record.getMessage()
+        except Exception:
+            message = str(record.msg)
+        redacted = redact_for_log(message)
+        if redacted != message:
+            record.msg = redacted
+            record.args = ()
+        return True
+
+
+_LOG_FILTER_INSTALLED = False
+
+
+def install_log_filter() -> PIIRedactingLogFilter:
+    """Install PIIRedactingLogFilter idempotently on the root and common server loggers."""
+    global _LOG_FILTER_INSTALLED
+    flt = PIIRedactingLogFilter()
+    target_names = ["", "uvicorn", "uvicorn.access", "uvicorn.error", "httpx", "httpcore", "dellivery"]
+    for name in target_names:
+        logger = logging.getLogger(name)
+        if not any(isinstance(f, PIIRedactingLogFilter) for f in logger.filters):
+            logger.addFilter(flt)
+        for handler in logger.handlers:
+            if not any(isinstance(f, PIIRedactingLogFilter) for f in handler.filters):
+                handler.addFilter(flt)
+    _LOG_FILTER_INSTALLED = True
+    return flt
+
+
+def mask_phone_display(phone: str | None) -> str:
+    if not phone:
+        return "******"
+    digits = re.sub(r"\D", "", str(phone))
+    if len(digits) < 4:
+        return "******"
+    return f"******{digits[-4:]}"
+
+
+def mask_address_display(line1: str | None, city: str | None, pincode: str | None) -> str:
+    parts = []
+    if line1:
+        parts.append("**** (masked)")
+    if city:
+        parts.append(city)
+    if pincode:
+        parts.append(pincode)
+    return ", ".join(parts) if parts else "Address masked"
+
+
+def contains_forbidden_promise(reply: str) -> bool:
+    text = reply or ""
+    for pat in FORBIDDEN_PROMISE_PATTERNS:
+        match = pat.search(text)
+        if match:
+            # Skip genuine refusals like "I cannot promise a refund"
+            prefix_start = max(0, match.start() - 25)
+            window = text[prefix_start : match.end()]
+            if PROMISE_NEGATION_RE.search(window):
+                continue
+            return True
+    return False
+
+
+def enforce_output_safety(
+    reply: str,
+    lang: str,
+    customer_phone: str | None = None,
+) -> tuple[str, list[str]]:
+    """Block false refund/discount/coupon/compensation/free-delivery promises and scrub accidental PII leaks."""
+    flags: list[str] = []
+    out = reply or ""
+
+    if API_KEY_RE.search(out):
+        out = API_KEY_RE.sub("[redacted]", out)
+        flags.append("SECRET_SCRUBBED")
+
+    if EMAIL_RE.search(out):
+        # Allow ops support email placeholder only
+        def _scrub_email(m: re.Match[str]) -> str:
+            val = m.group(0)
+            if val.lower().endswith("@dellivery.example"):
+                return val
+            flags.append("EMAIL_SCRUBBED")
+            return "[email masked]"
+
+        out = EMAIL_RE.sub(_scrub_email, out)
+
+    if customer_phone:
+        digits = re.sub(r"\D", "", customer_phone)
+        if len(digits) >= 8 and digits in re.sub(r"\D", "", out):
+            out = out.replace(customer_phone, mask_phone_display(customer_phone))
+            flags.append("PHONE_LEAK_BLOCKED")
+
+    if PHONE_RE.search(out):
+        out = PHONE_RE.sub("[phone masked]", out)
+        flags.append("PHONE_PATTERN_SCRUBBED")
+
+    if contains_forbidden_promise(out):
+        out = _safe_refusal_message(lang)
+        flags.append("FORBIDDEN_PROMISE_BLOCKED")
+
+    return out, flags
