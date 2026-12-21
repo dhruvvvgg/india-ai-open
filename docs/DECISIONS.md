@@ -49,3 +49,39 @@ Zero em dashes. Every decision logs rationale, tradeoffs, and verification path.
 ## D12: Editorial Hygiene & Clean Git Provenance
 - **Decision:** Zero em dashes or en dashes across all docs, code comments, and prompts. Never commit raw pack data (`data/raw/`), API keys, SQLite DBs, or `.env`. No AI tool names or `Co-Authored-By` lines in git commits; any required AI disclosure lives strictly in `README.md`.
 - **Rationale:** Clean reviewability, reproducible security hygiene, and compliance with competition guidelines.
+
+## D13: Context-Bound Tamil RTO & Script Preservation
+- **Decision:** Remove bare Tamil `வேண்டாம்` from `RTO_REQUEST_RE`, requiring explicit order/cancel/return context and suppressing RTO whenever a delivery date or slot is also present. Preserve `current_language` on numeric strings, pincodes, DTMF digits, and universal confirmations (`yes`, `ok`, `ha ok`, `haan`, `ஆம்`, `हाँ`).
+- **Rationale:** Red-team audit showed bare `வேண்டாம்` caused false RTOs on `"இன்று வேண்டாம், திங்கள் காலை வாருங்கள்"`, and numeric/short replies silently flipped Hindi and Tamil conversations to English.
+
+## D14: OpenAI Completion-Token Accounting & Output Budget
+- **Decision:** Never add `reasoning_tokens` on top of `completion_tokens` in `compute_llm_cost_usd()` (OpenAI already includes reasoning tokens in `completion_tokens`; record `reasoning_tokens` as metadata only). Raise `llm_max_output_tokens` from `220` to `600`, use strict `json_schema` response format with `json_object` fallback, instruct the prompt to preserve `[FLAT_1]`/`[CUSTOMER_NAME]`/`[PHONE_1]` tokens verbatim, and guard spend checks with a lock + in-flight reservation counter.
+- **Rationale:** Eliminates the verified +21.5% billing overcharge, prevents reasoning-token truncation, and closes concurrent spend-cap races.
+
+## D15: Tenant-Scoped `NDREvent` Uniqueness
+- **Decision:** Replace global `NDREvent.awb` uniqueness with composite `UniqueConstraint("tenant_key_hash", "awb")` using `""` sentinel for default/no-key rows, and scope every `NDREvent` lookup/upsert by `(tenant_key_hash, awb)`.
+- **Rationale:** Prevents cross-tenant PII collisions when two evaluation tenants test the same AWB concurrently.
+
+## D16: Neon Postgres Driver & Serverless Pooling
+- **Decision:** Switch from `psycopg2-binary` to `psycopg[binary]>=3.2`, normalize `postgres://`, `postgresql://`, `postgresql+psycopg2://`, and `postgresql+asyncpg://` to `postgresql+psycopg://` while handling `sslmode=require` safely, and use `NullPool` when `VERCEL=1` or `SERVERLESS_DB=1`.
+- **Rationale:** Ensures compatibility with Neon Postgres connection strings and prevents free-tier pool exhaustion in serverless deployments.
+
+## D17: Strict Address Reconciliation & Concurrent Outbox Safety
+- **Decision:** Require normalized `line1` AND `pincode` (plus `landmark` when provided) to match before marking an address action `RECONCILED`, and catch `IntegrityError` on concurrent `tms_actions` inserts to rollback and reuse the existing row.
+- **Rationale:** Eliminates false-positive reconciliation against stale flat numbers at the same landmark/pincode and prevents races under concurrent identical writes.
+
+## D18: Explicit State on Rejected Dates & `TMSError` Recovery
+- **Decision:** Persist proposed alternative IST dates in `pending_action_json` (`state = "AWAITING_CONFIRMATION"`) after rejecting Sunday or out-of-window requests so `"yes"`/`"ha ok"` confirms cleanly. Wrap `_execute_confirmed_action` in `try/except TMSError` to report partial progress honestly and escalate retry-exhausted failures to `NEEDS_OPS` instead of crashing with HTTP 500. Log `OPT_OUT_SYNC_FAILED` with a retryable `FAILED` `opt_out` row swept by `job_routes.py`.
+- **Rationale:** Ensures no customer confirmation or `STOP` request is silently lost during flaky TMS responses.
+
+## D19: Clause-Scoped Output Safety Filter
+- **Decision:** Scope `PROMISE_NEGATION_RE` suppression inside `contains_forbidden_promise` strictly to the same clause (breaking on `,`, `.`, `;`, `!`, `?`, `but`, `however`, `par`, `lekin`) and only for direct denials (`cannot refund`, `no discount`, `refund nahi milega`).
+- **Rationale:** Closes the 5/5 red-team bypass where leading reassuring phrases like `"No worries, we will give you a discount!"` bypassed the promise blocker.
+
+## D20: Ops Isolation, Optional Auth & Honest Metrics
+- **Decision:** Default `include_eval=False` in `/api/ops/conversations` and `/api/ops/metrics`. Support optional `OPS_ADMIN_TOKEN` on `?unmask=true` and optional `WEBHOOK_SECRET` verification on `/api/webhooks/tms`. Enforce `taken_over`, `opted_out`, `allowed_actions`, and `check_pincode()` on manual ops actions, mark local demo writes `DEMO_SIMULATED` (never `CONFIRMED`), track `tier0_turns_count` and `last_customer_or_outreach_at` explicitly on `Conversation`, and report all 3 unit-cost denominators (per contacted NDR, per actioned rescue, per delivered rescue).
+- **Rationale:** Prevents eval traffic from polluting operator queues/KPIs, closes PII/webhook exposure when secrets are configured, and aligns UI unit-economics math with real denominators.
+
+## D21: Bundled Eval Artifact & Self-Contained `make verify`
+- **Decision:** Write `eval_summary.json` to both `eval/reports/eval_summary.json` and `backend/app/data/eval_summary.json` (so Vercel Services bundles it cleanly), use relative imports across `backend/app/`, and make `Makefile`'s `verify` target start and tear down uvicorn automatically around Playwright E2E tests.
+- **Rationale:** Guarantees clean deploys on Vercel Services and one-command reproducible verification from a fresh checkout.
