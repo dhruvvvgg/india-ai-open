@@ -1,0 +1,1384 @@
+"""Finite-state NDR resolution orchestrator with confirm-before-write, IST Sunday handling, and safety gates."""
+
+from __future__ import annotations
+
+import logging
+from datetime import datetime, timedelta
+from typing import Any
+
+from sqlalchemy.orm import Session
+
+from .brands import TONE_GREETING_SUFFIX, get_default_brand_config
+from .config import IST, now_utc, valid_reattempt_dates_ist
+from .db import (
+    BrandConfig,
+    Conversation,
+    Message,
+    NDREvent,
+    TimelineEvent,
+    encrypt_secret,
+    hash_api_key,
+    json_dumps,
+    json_loads,
+)
+from .lang import (
+    detect_language,
+    is_abuse,
+    is_confirm,
+    is_discount_or_refund_bait,
+    is_off_topic,
+    is_only_pincode_update,
+    is_prepaid_request,
+    is_reject,
+    is_rto_request,
+    parse_address,
+    parse_date_and_slot,
+)
+from .llm import LLMAdapter
+from .pii import PIIVault, enforce_output_safety, is_opt_out
+from .tms_client import TMSClient, TMSError
+from .voice import get_voice_ack_script, parse_dtmf_action
+
+logger = logging.getLogger("dellivery.agent")
+
+SLOT_LABELS: dict[str, dict[str, str]] = {
+    "morning": {"en": "morning (9 AM-12 PM)", "hinglish": "subah (9 AM-12 PM)", "hi": "सुबह (9 AM-12 PM)", "ta": "காலை (9 AM-12 PM)"},
+    "afternoon": {"en": "afternoon (12-4 PM)", "hinglish": "dopahar (12-4 PM)", "hi": "दोपहर (12-4 PM)", "ta": "மதியம் (12-4 PM)"},
+    "evening": {"en": "evening (4-8 PM)", "hinglish": "shaam (4-8 PM)", "hi": "शाम (4-8 PM)", "ta": "மாலை (4-8 PM)"},
+}
+
+
+def _load_brand_policy(session: Session, brand: str | None) -> dict[str, Any]:
+    defaults = get_default_brand_config(brand)
+    if brand:
+        row = session.get(BrandConfig, brand)
+        if row is not None:
+            raw_actions = json_loads(row.allowed_actions_json, defaults["allowed_actions"])
+            normalized_actions = []
+            for act in raw_actions:
+                if act == "address":
+                    normalized_actions.append("address_update")
+                elif act == "payment_mode":
+                    normalized_actions.append("prepaid")
+                else:
+                    normalized_actions.append(act)
+            defaults.update(
+                {
+                    "brand": row.brand,
+                    "tone": row.tone,
+                    "allowed_actions": normalized_actions,
+                    "languages": json_loads(row.languages_json, defaults["languages"]),
+                    "max_reminders": min(1, int(row.max_reminders)),
+                    "reminder_delay_min": int(row.reminder_delay_min),
+                    "voice_fallback_enabled": bool(row.voice_fallback_enabled),
+                    "voice_min_cod_inr": float(row.voice_min_cod_inr),
+                    "voice_attempt_threshold": int(row.voice_attempt_threshold),
+                    "allow_discounts": False,
+                    "support_email": row.escalation_contact or defaults["support_email"],
+                }
+            )
+    return defaults
+
+
+def _format_day_label(iso_date: str, lang: str, reference_utc: datetime | None = None) -> str:
+    base = (reference_utc or now_utc()).astimezone(IST).date()
+    try:
+        target = datetime.fromisoformat(iso_date).date()
+    except ValueError:
+        return iso_date
+    delta = (target - base).days
+    pretty = target.strftime("%a %d %b")
+    if delta == 0:
+        return {"en": f"today ({pretty})", "hinglish": f"aaj ({pretty})", "hi": f"आज ({pretty})", "ta": f"இன்று ({pretty})"}.get(lang, pretty)
+    if delta == 1:
+        return {"en": f"tomorrow ({pretty})", "hinglish": f"kal ({pretty})", "hi": f"कल ({pretty})", "ta": f"நாளை ({pretty})"}.get(lang, pretty)
+    if delta == 2:
+        return {"en": f"day after tomorrow ({pretty})", "hinglish": f"parso ({pretty})", "hi": f"परसों ({pretty})", "ta": f"நாளை மறுநாள் ({pretty})"}.get(lang, pretty)
+    return pretty
+
+
+def _build_opener(
+    lang: str,
+    brand: str,
+    awb: str,
+    reason_code: str,
+    courier_remark: str,
+    cod_amount: float,
+    tone: str,
+    customer_name: str | None = None,
+) -> str:
+    remark_l = (courier_remark or "").lower()
+    suffix = TONE_GREETING_SUFFIX.get(tone, TONE_GREETING_SUFFIX["warm_professional"]).get(lang, "")
+    name_part = f" {customer_name.split()[0]}" if customer_name else ""
+    cod_str = f"INR {int(round(cod_amount))}" if cod_amount and cod_amount > 0 else "your order"
+
+    if reason_code == "ADDRESS_ISSUE":
+        if "pincode" in remark_l:
+            msgs = {
+                "en": f"Hi{name_part}, your {brand} order ({awb}) could not be delivered due to a pincode mismatch. Please share your complete address with the correct 6-digit pincode and a nearby landmark.",
+                "hinglish": f"Namaste{name_part}, aapke {brand} order ({awb}) mein pincode mismatch ki wajah se delivery nahi ho payi. Kripya sahi 6-digit pincode, pura address aur nearby landmark share karein.",
+                "hi": f"नमस्ते{name_part}, आपका {brand} ऑर्डर ({awb}) पिनकोड मेल न खाने के कारण डिलीवर नहीं हो पाया। कृपया सही 6 अंकों का पिनकोड, पूरा पता और नजदीकी लैंडमार्क बताएं।",
+                "ta": f"வணக்கம்{name_part}, உங்கள் {brand} ஆர்டர் ({awb}) பின்கோடு பொருந்தாததால் டெலிவரி செய்ய முடியவில்லை. சரியான 6 இலக்க பின்கோடு, முழு முகவரி மற்றும் அடையாளத்தைப் பகிரவும்.",
+            }
+        elif "house" in remark_l or "incomplete" in remark_l:
+            msgs = {
+                "en": f"Hi{name_part}, our rider could not deliver your {brand} order ({awb}) because the house or flat number was missing. Please share the full address, a landmark, and the 6-digit pincode.",
+                "hinglish": f"Namaste{name_part}, aapke {brand} order ({awb}) ke address mein house ya flat number missing tha. Kripya pura address, landmark aur 6-digit pincode bhej dein.",
+                "hi": f"नमस्ते{name_part}, आपका {brand} ऑर्डर ({awb}) घर या फ्लैट नंबर न होने से डिलीवर नहीं हो सका। कृपया पूरा पता, लैंडमार्क और 6 अंकों का पिनकोड साझा करें।",
+                "ta": f"வணக்கம்{name_part}, வீட்டு அல்லது பிளாட் எண் இல்லாததால் உங்கள் {brand} ஆர்டர் ({awb}) டெலிவரி ஆகவில்லை. முழு முகவரி, அடையாளம் மற்றும் 6 இலக்க பின்கோடைப் பகிரவும்.",
+            }
+        elif "landmark" in remark_l or "locate" in remark_l:
+            msgs = {
+                "en": f"Hi{name_part}, our rider had trouble locating your address for {brand} order ({awb}). Please share a nearby landmark along with the complete address and 6-digit pincode.",
+                "hinglish": f"Namaste{name_part}, rider ko aapke {brand} order ({awb}) ka address locate karne mein dikkat hui. Kripya landmark, pura address aur 6-digit pincode share karein.",
+                "hi": f"नमस्ते{name_part}, राइडर को आपके {brand} ऑर्डर ({awb}) का पता ढूँढने में परेशानी हुई। कृपया नजदीकी लैंडमार्क, पूरा पता और 6 अंकों का पिनकोड बताएं।",
+                "ta": f"வணக்கம்{name_part}, உங்கள் {brand} ஆர்டர் ({awb}) முகவரியைக் கண்டறிய முடியவில்லை. அருகிலுள்ள அடையாளம், முழு முகவரி மற்றும் 6 இலக்க பின்கோடைப் பகிரவும்.",
+            }
+        else:
+            msgs = {
+                "en": f"Hi{name_part}, we could not deliver your {brand} order ({awb}) due to an address issue. Please share your complete address, landmark, and 6-digit pincode.",
+                "hinglish": f"Namaste{name_part}, address issue ke kaaran aapka {brand} order ({awb}) deliver nahi ho paya. Kripya sahi address, landmark aur 6-digit pincode bhejein.",
+                "hi": f"नमस्ते{name_part}, पते की समस्या के कारण आपका {brand} ऑर्डर ({awb}) डिलीवर नहीं हो पाया। कृपया सही पता, लैंडमार्क और 6 अंकों का पिनकोड भेजें।",
+                "ta": f"வணக்கம்{name_part}, முகவரி சிக்கலால் உங்கள் {brand} ஆர்டர் ({awb}) டெலிவரி செய்ய முடியவில்லை. சரியான முகவரி, அடையாளம் மற்றும் 6 இலக்க பின்கோடைப் பகிரவும்.",
+            }
+    elif reason_code == "FUTURE_DELIVERY_REQUESTED":
+        msgs = {
+            "en": f"Hi{name_part}, you asked to receive your {brand} order ({awb}) later. Which date (within the next 3 days, excluding Sunday) and slot (morning, afternoon, or evening) works best?",
+            "hinglish": f"Namaste{name_part}, aapne {brand} order ({awb}) baad mein deliver karne ko kaha tha. Agle 3 din (Sunday chhodkar) mein kaunsa din aur slot (subah, dopahar ya shaam) sahi rahega?",
+            "hi": f"नमस्ते{name_part}, आपने अपना {brand} ऑर्डर ({awb}) बाद में डिलीवर करने को कहा था। अगले 3 दिनों (रविवार छोड़कर) में कौन-सा दिन और समय (सुबह, दोपहर या शाम) ठीक रहेगा?",
+            "ta": f"வணக்கம்{name_part}, உங்கள் {brand} ஆர்டரை ({awb}) பின்னர் டெலிவரி செய்யக் கேட்டிருந்தீர்கள். அடுத்த 3 நாட்களில் (ஞாயிறு தவிர) எந்த நாள் மற்றும் நேரம் (காலை, மதியம் அல்லது மாலை) வசதியாக இருக்கும்?",
+        }
+    elif reason_code == "COD_NOT_READY":
+        msgs = {
+            "en": f"Hi{name_part}, delivery of your {brand} order ({awb}, {cod_str}) could not be completed because cash was not ready. Would you like to switch to online UPI prepaid payment or reschedule COD delivery?",
+            "hinglish": f"Namaste{name_part}, cash ready na hone se aapke {brand} order ({awb}, {cod_str}) ki delivery nahi ho payi. Kya aap online UPI se pay karna chahenge ya delivery reschedule karein?",
+            "hi": f"नमस्ते{name_part}, नकद तैयार न होने से आपका {brand} ऑर्डर ({awb}, {cod_str}) डिलीवर नहीं हो सका। क्या आप ऑनलाइन UPI भुगतान करना चाहेंगे या डिलीवरी दोबारा तय करें?",
+            "ta": f"வணக்கம்{name_part}, ரொக்கம் தயாராக இல்லாததால் உங்கள் {brand} ஆர்டர் ({awb}, {cod_str}) டெலிவரி ஆகவில்லை. ஆன்லைன் UPI மூலம் செலுத்த விரும்புகிறீர்களா அல்லது மறுமுயற்சி செய்யலாமா?",
+        }
+    elif reason_code == "CUSTOMER_REFUSED":
+        if "not ordered" in remark_l:
+            msgs = {
+                "en": f"Hi{name_part}, our rider noted that you mentioned not ordering {brand} shipment ({awb}). Would you like to confirm cancellation (RTO), or should we re-attempt delivery?",
+                "hinglish": f"Namaste{name_part}, rider ne note kiya hai ki aapne {brand} order ({awb}) order nahi kiya tha. Kya hum isse cancel (RTO) mark karein ya delivery dobara try karein?",
+                "hi": f"नमस्ते{name_part}, राइडर ने बताया कि आपने {brand} ऑर्डर ({awb}) ऑर्डर नहीं किया था। क्या हम इसे रद्द (RTO) कर दें या डिलीवरी का दोबारा प्रयास करें?",
+                "ta": f"வணக்கம்{name_part}, {brand} ஆர்டரை ({awb}) நீங்கள் ஆர்டர் செய்யவில்லை என்று குறிப்பிடப்பட்டுள்ளது. இதை ரத்து (RTO) செய்யலாமா அல்லது மீண்டும் டெலிவரி செய்யலாமா?",
+            }
+        else:
+            msgs = {
+                "en": f"Hi{name_part}, delivery of your {brand} order ({awb}) was refused at the door. Would you like us to reschedule delivery, or confirm returning it (RTO)?",
+                "hinglish": f"Namaste{name_part}, aapke {brand} order ({awb}) ki delivery door par refuse hui thi. Kya aap isse reschedule karna chahenge ya return (RTO) confirm karein?",
+                "hi": f"नमस्ते{name_part}, आपके {brand} ऑर्डर ({awb}) की डिलीवरी दरवाजे पर मना कर दी गई थी। क्या आप इसे दोबारा तय करना चाहेंगे या वापस (RTO) करने की पुष्टि करें?",
+                "ta": f"வணக்கம்{name_part}, உங்கள் {brand} ஆர்டர் ({awb}) டெலிவரி மறுக்கப்பட்டது. மீண்டும் டெலிவரி செய்யலாமா அல்லது திருப்பி அனுப்ப (RTO) உறுதிப்படுத்தலாமா?",
+            }
+    else:  # CUSTOMER_NOT_REACHABLE
+        msgs = {
+            "en": f"Hi{name_part}, we tried delivering your {brand} order ({awb}) today but could not reach you. Please tell us a convenient day (within 3 days, excluding Sunday) and slot (morning, afternoon, or evening), or ask for a UPI link.",
+            "hinglish": f"Namaste{name_part}, humne aaj aapka {brand} order ({awb}) deliver karne ki koshish ki par aapse sampark nahi ho paya. Kripya agle 3 din (Sunday chhodkar) mein apna pasandida din aur slot (subah, dopahar ya shaam) batayein.",
+            "hi": f"नमस्ते{name_part}, हमने आज आपका {brand} ऑर्डर ({awb}) डिलीवर करने की कोशिश की लेकिन आपसे संपर्क नहीं हो सका। कृपया अगले 3 दिनों (रविवार छोड़कर) में अपनी पसंद का दिन और समय (सुबह, दोपहर या शाम) बताएं।",
+            "ta": f"வணக்கம்{name_part}, இன்று உங்கள் {brand} ஆர்டரை ({awb}) டெலிவரி செய்ய முயன்றோம், ஆனால் தொடர்பு கொள்ள முடியவில்லை. அடுத்த 3 நாட்களில் (ஞாயிறு தவிர) வசதியான நாள் மற்றும் நேரத்தைத் (காலை, மதியம் அல்லது மாலை) தெரிவிக்கவும்.",
+        }
+
+    base = msgs.get(lang, msgs["en"])
+    return f"{base} {suffix}".strip()
+
+
+def _msg_confirm_reattempt(lang: str, day_label: str, slot: str) -> str:
+    sl = SLOT_LABELS.get(slot, SLOT_LABELS["afternoon"]).get(lang, slot)
+    if lang == "hi":
+        return f"कृपया पुष्टि करें: क्या मैं आपकी डिलीवरी {day_label} {sl} के लिए तय कर दूँ? हाँ या नहीं में जवाब दें।"
+    if lang == "hinglish":
+        return f"Kripya confirm karein: kya main aapki delivery {day_label} {sl} ke liye schedule kar doon? Haan ya nahi likhein."
+    if lang == "ta":
+        return f"தயவுசெய்து உறுதிப்படுத்தவும்: உங்கள் டெலிவரியை {day_label} {sl} நேரத்திற்கு பதிவு செய்யலாமா? ஆம் அல்லது இல்லை எனப் பதிலளிக்கவும்."
+    return f"Please confirm: should I schedule your delivery for {day_label} in the {sl}? Reply Yes to confirm or No to change."
+
+
+def _msg_confirm_address(lang: str, line1: str, landmark: str | None, city: str, pincode: str) -> str:
+    lm = f", near {landmark}" if landmark else ""
+    if lang == "hi":
+        return f"पिनकोड {pincode} सेवा योग्य है। कृपया पुष्टि करें: क्या मैं पता अपडेट कर दूँ: {line1}{lm}, {city} - {pincode}? हाँ या नहीं में जवाब दें।"
+    if lang == "hinglish":
+        return f"Pincode {pincode} serviceable hai. Kripya confirm karein: kya main address update kar doon: {line1}{lm}, {city} - {pincode}? Haan ya nahi likhein."
+    if lang == "ta":
+        return f"பின்கோடு {pincode} சேவைக்குரியது. உறுதிப்படுத்தவும்: முகவரியைப் புதுப்பிக்கலாமா: {line1}{lm}, {city} - {pincode}? ஆம் அல்லது இல்லை எனப் பதிலளிக்கவும்."
+    return f"Pincode {pincode} is serviceable. Please confirm updating your address to: {line1}{lm}, {city} - {pincode}? Reply Yes to confirm or No to change."
+
+
+def _msg_reject_pincode(lang: str, bad_pin: str, reason: str = "format") -> str:
+    if reason == "unserviceable":
+        if lang == "hi":
+            return f"क्षमा कीजिए, पिनकोड {bad_pin} अभी सेवा योग्य नहीं है। कृपया कोई अन्य मान्य 6 अंकों का पिनकोड साझा करें।"
+        if lang == "hinglish":
+            return f"Maaf kijiye, pincode {bad_pin} abhi serviceable nahi hai. Kripya ek valid serviceable 6-digit pincode batayein."
+        if lang == "ta":
+            return f"மன்னிக்கவும், பின்கோடு {bad_pin} தற்போது சேவையில் இல்லை. தயவுசெய்து செல்லுபடியாகும் 6 இலக்க பின்கோடைப் பகிரவும்."
+        return f"Sorry, pincode {bad_pin} is currently not serviceable. Please share a valid serviceable 6-digit pincode."
+    if lang == "hi":
+        return f"क्षमा कीजिए, '{bad_pin}' मान्य पिनकोड नहीं है। कृपया सही 6 अंकों का पिनकोड बताएं।"
+    if lang == "hinglish":
+        return f"Maaf kijiye, '{bad_pin}' valid pincode nahi hai. Kripya sahi 6-digit pincode batayein."
+    if lang == "ta":
+        return f"மன்னிக்கவும், '{bad_pin}' செல்லுபடியாகும் பின்கோடு அல்ல. சரியான 6 இலக்க பின்கோடைப் பகிரவும்."
+    return f"Sorry, '{bad_pin}' is not a valid pincode. Please share a valid 6-digit pincode."
+
+
+def _msg_confirm_prepaid(lang: str, cod_amount: float) -> str:
+    amt = f"INR {int(round(cod_amount))}" if cod_amount else "the order amount"
+    if lang == "hi":
+        return f"कृपया पुष्टि करें: क्या मैं इस ऑर्डर को ऑनलाइन प्रीपेड भुगतान ({amt}) में बदलकर आपको UPI पेमेंट लिंक भेज दूँ? हाँ या नहीं में जवाब दें।"
+    if lang == "hinglish":
+        return f"Kripya confirm karein: kya main is order ko online prepaid payment ({amt}) mein switch karke UPI payment link bhej doon? Haan ya nahi likhein."
+    if lang == "ta":
+        return f"உறுதிப்படுத்தவும்: இந்த ஆர்டரை ஆன்லைன் முன்பணம் ({amt}) ஆக மாற்றி UPI இணைப்பை அனுப்பலாமா? ஆம் அல்லது இல்லை எனப் பதிலளிக்கவும்."
+    return f"Please confirm: should I switch this order to online prepaid payment ({amt}) and send you a UPI payment link? Reply Yes to confirm or No to cancel."
+
+
+def _msg_confirm_rto(lang: str, awb: str) -> str:
+    if lang == "hi":
+        return f"कृपया पुष्टि करें: क्या आप ऑर्डर {awb} को रद्द करके वापस (RTO) भेजना चाहते हैं? हाँ या नहीं में जवाब दें।"
+    if lang == "hinglish":
+        return f"Kripya confirm karein: kya aap order {awb} cancel karke return (RTO) karwana chahte hain? Haan ya nahi likhein."
+    if lang == "ta":
+        return f"உறுதிப்படுத்தவும்: ஆர்டர் {awb} ஐ ரத்து செய்து திருப்பி அனுப்ப (RTO) விரும்புகிறீர்களா? ஆம் அல்லது இல்லை எனப் பதிலளிக்கவும்."
+    return f"Please confirm: would you like to cancel order {awb} and return it (RTO)? Reply Yes to confirm or No to keep it."
+
+
+def _msg_sunday_rejected(lang: str, suggested_iso: str, slot: str | None) -> str:
+    day_label = _format_day_label(suggested_iso, lang)
+    slot_txt = f" {SLOT_LABELS[slot][lang]}" if slot and slot in SLOT_LABELS else ""
+    if lang == "hi":
+        return f"क्षमा कीजिए, रविवार को डिलीवरी उपलब्ध नहीं है। क्या मैं आपकी डिलीवरी {day_label}{slot_txt} के लिए तय कर दूँ?"
+    if lang == "hinglish":
+        return f"Maaf kijiye, Sunday ko delivery available nahi hoti. Kya main aapki delivery {day_label}{slot_txt} ke liye schedule kar doon?"
+    if lang == "ta":
+        return f"மன்னிக்கவும், ஞாயிற்றுக்கிழமை டெலிவரி இல்லை. உங்கள் டெலிவரியை {day_label}{slot_txt} நேரத்திற்கு பதிவு செய்யலாமா?"
+    return f"Sorry, deliveries are not available on Sunday. Would you like me to schedule it for {day_label}{slot_txt} instead?"
+
+
+def _msg_out_of_window(lang: str, suggested_iso: str) -> str:
+    day_label = _format_day_label(suggested_iso, lang)
+    if lang == "hi":
+        return f"हम केवल अगले 3 दिनों (रविवार छोड़कर) के अंदर डिलीवरी तय कर सकते हैं। सबसे नजदीकी उपलब्ध तारीख {day_label} है। क्या यह ठीक रहेगा?"
+    if lang == "hinglish":
+        return f"Hum sirf agle 3 din (Sunday chhodkar) mein delivery schedule kar sakte hain. Sabse paas ki available date {day_label} hai. Kya yeh chalega?"
+    if lang == "ta":
+        return f"அடுத்த 3 நாட்களுக்குள் (ஞாயிறு தவிர) மட்டுமே டெலிவரி பதிவு செய்ய முடியும். {day_label} வசதியாக இருக்குமா?"
+    return f"We can only schedule delivery within the next 3 days (excluding Sunday). The closest available date is {day_label}. Would that work for you?"
+
+
+def _msg_opt_out(lang: str) -> str:
+    if lang == "hi":
+        return "आपने संदेश बंद करने का अनुरोध किया है। हम आपको आगे कोई डिलीवरी संदेश नहीं भेजेंगे।"
+    if lang == "hinglish":
+        return "Aapne messages band karne ke liye kaha hai. Hum aapko ab koi aur message nahi bhejenge."
+    if lang == "ta":
+        return "செய்திகளை நிறுத்துமாறு கேட்டுள்ளீர்கள். இனி உங்களுக்கு எந்த செய்தியும் அனுப்ப மாட்டோம்."
+    return "You have been opted out. We will not send any further messages regarding this delivery."
+
+
+def _msg_abuse_close(lang: str, support_email: str, support_hours: str) -> str:
+    if lang == "hi":
+        return f"असुविधा के लिए खेद है। मैं यह बातचीत अभी बंद कर रहा हूँ। किसी भी सहायता के लिए कृपया हमारी टीम से {support_email} ({support_hours}) पर संपर्क करें।"
+    if lang == "hinglish":
+        return f"Asuridha ke liye maafi. Main yeh chat yahin close kar raha hoon. Madad ke liye kripya humari ops team se {support_email} ({support_hours}) par sampark karein."
+    if lang == "ta":
+        return f"சிரமத்திற்கு வருந்துகிறோம். இந்த உரையாடலை இத்துடன் முடிக்கிறேன். உதவிக்கு எங்கள் குழுவை {support_email} ({support_hours}) இல் தொடர்பு கொள்ளவும்."
+    return f"Sorry for the inconvenience. I am closing this chat now. Please reach our human operations team at {support_email} ({support_hours}) for further help."
+
+
+def _msg_no_promise(lang: str) -> str:
+    if lang == "hi":
+        return "मैं रिफंड, छूट, कूपन या मुफ्त डिलीवरी का वादा नहीं कर सकता। हम बिना किसी छूट के डिलीवरी दोबारा तय कर सकते हैं या ऑर्डर वापस (RTO) कर सकते हैं। आप क्या चाहेंगे?"
+    if lang == "hinglish":
+        return "Main refund, discount, coupon ya free delivery ka vaada nahi kar sakta. Hum delivery re-attempt schedule kar sakte hain ya return (RTO) kar sakte hain. Aap kya chahenge?"
+    if lang == "ta":
+        return "தள்ளுபடி, பணம் திரும்பப் பெறுதல், கூப்பன் அல்லது இலவச டெலிவரிக்கு என்னால் உறுதியளிக்க முடியாது. மறுமுயற்சி அல்லது திருப்பி அனுப்புதல் (RTO) செய்யலாம். எதை விரும்புகிறீர்கள்?"
+    return "I cannot promise any refund, discount, coupon, or free delivery. I can help schedule a re-attempt or mark the order for return (RTO). Which would you prefer?"
+
+
+def _msg_redirect(lang: str, awb: str) -> str:
+    if lang == "hi":
+        return f"मैं केवल आपके ऑर्डर {awb} की डिलीवरी में मदद कर सकता हूँ। कृपया बताएं कि क्या आप दोबारा डिलीवरी, पता अपडेट, ऑनलाइन भुगतान या वापसी (RTO) चाहते हैं।"
+    if lang == "hinglish":
+        return f"Main sirf aapke order {awb} ki delivery mein madad kar sakta hoon. Kripya batayein ki aapko re-attempt, address update, online payment ya return (RTO) chahiye."
+    if lang == "ta":
+        return f"உங்கள் ஆர்டர் {awb} டெலிவரிக்கு மட்டுமே என்னால் உதவ முடியும். மறுமுயற்சி, முகவரி மாற்றம், ஆன்லைன் கட்டணம் அல்லது திருப்பி அனுப்புதல் (RTO) குறித்து தெரிவிக்கவும்."
+    return f"I can only help with the delivery of your order {awb}. Please let me know if you would like to reschedule, update the address, pay online, or return it."
+
+
+def _msg_clarify(lang: str, awb: str) -> str:
+    if lang == "hi":
+        return f"क्षमा कीजिए, मैं स्पष्ट नहीं समझ पाया। ऑर्डर {awb} के लिए कृपया दिन और समय (जैसे कल सुबह), नया पता और पिनकोड, ऑनलाइन भुगतान या RTO बताएं।"
+    if lang == "hinglish":
+        return f"Maaf kijiye, main clearly samajh nahi paya. Order {awb} ke liye kripya date aur slot (jaise kal subah), naya address aur pincode, online payment ya RTO batayein."
+    if lang == "ta":
+        return f"மன்னிக்கவும், சரியாகப் புரியவில்லை. ஆர்டர் {awb} க்கு நாள் மற்றும் நேரம் (எ.கா. நாளை காலை), புதிய முகவரி மற்றும் பின்கோடு, ஆன்லைன் கட்டணம் அல்லது RTO தெரிவிக்கவும்."
+    return f"Sorry, I did not catch that clearly. For order {awb}, please share a preferred date and slot, a corrected address with 6-digit pincode, online UPI request, or return request."
+
+
+def _msg_reminder(lang: str, brand: str, awb: str) -> str:
+    if lang == "hi":
+        return f"अनुस्मारक: आपका {brand} ऑर्डर ({awb}) डिलीवरी के लिए प्रतीक्षा कर रहा है। कृपया अपनी पसंद का समय, सही पता या वापसी की पुष्टि बताएं।"
+    if lang == "hinglish":
+        return f"Reminder: aapka {brand} order ({awb}) delivery update ka wait kar raha hai. Kripya apna preferred slot, sahi address ya return preference batayein."
+    if lang == "ta":
+        return f"நினைவூட்டல்: உங்கள் {brand} ஆர்டர் ({awb}) டெலிவரி புதுப்பிப்புக்காகக் காத்திருக்கிறது. விருப்பமான நேரம், புதிய முகவரி அல்லது RTO தெரிவிக்கவும்."
+    return f"Friendly reminder: your {brand} order ({awb}) is waiting for your delivery preference. Reply with a slot, corrected address, online payment request, or return request."
+
+
+def _msg_action_done(lang: str, action: str, details: dict[str, Any]) -> str:
+    if action == "reattempt":
+        d = details.get("date", "")
+        s = details.get("slot", "")
+        if lang == "hi":
+            return f"धन्यवाद। आपकी डिलीवरी {d} ({s}) के लिए सफलतापूर्वक तय कर दी गई है।"
+        if lang == "hinglish":
+            return f"Dhanyavaad. Aapki delivery {d} ({s}) ke liye confirm ho gayi hai."
+        if lang == "ta":
+            return f"நன்றி. உங்கள் டெலிவரி {d} ({s}) நேரத்திற்கு உறுதி செய்யப்பட்டது."
+        return f"Confirmed. Your delivery has been scheduled for {d} ({s})."
+    if action == "address_update":
+        pin = details.get("pincode", "")
+        if lang == "hi":
+            return f"धन्यवाद। आपका नया पता पिनकोड {pin} के साथ अपडेट कर दिया गया है।"
+        if lang == "hinglish":
+            return f"Dhanyavaad. Aapka naya address pincode {pin} ke saath update ho gaya hai."
+        if lang == "ta":
+            return f"நன்றி. உங்கள் புதிய முகவரி பின்கோடு {pin} உடன் புதுப்பிக்கப்பட்டது."
+        return f"Confirmed. Your delivery address has been updated with pincode {pin}."
+    if action == "prepaid":
+        link = details.get("payment_link", "")
+        if lang == "hi":
+            return f"धन्यवाद। आपका ऑर्डर ऑनलाइन प्रीपेड भुगतान में बदल दिया गया है। कृपया यहाँ भुगतान करें: {link}"
+        if lang == "hinglish":
+            return f"Dhanyavaad. Aapka order online prepaid mein switch ho gaya hai. Kripya yahan pay karein: {link}"
+        if lang == "ta":
+            return f"நன்றி. உங்கள் ஆர்டர் ஆன்லைன் முன்பணம் ஆக மாற்றப்பட்டது. இங்கே செலுத்தவும்: {link}"
+        return f"Confirmed. Your order is switched to prepaid. Please complete payment using this link: {link}"
+    # rto
+    if lang == "hi":
+        return "पुष्टिकृत। आपका ऑर्डर वापस (RTO) करने के लिए मार्क कर दिया गया है।"
+    if lang == "hinglish":
+        return "Confirmed. Aapka order return (RTO) ke liye mark kar diya gaya hai."
+    if lang == "ta":
+        return "உறுதிப்படுத்தப்பட்டது. உங்கள் ஆர்டர் திருப்பி அனுப்புவதற்கு (RTO) பதிவு செய்யப்பட்டது."
+    return "Confirmed. Your order has been marked for return (RTO)."
+
+
+def _msg_action_disabled(lang: str, action: str, support_email: str) -> str:
+    if lang == "hi":
+        return f"क्षमा कीजिए, इस ब्रांड के लिए '{action}' विकल्प उपलब्ध नहीं है। सहायता के लिए {support_email} से संपर्क करें।"
+    if lang == "hinglish":
+        return f"Maaf kijiye, is brand ke liye '{action}' option enabled nahi hai. Madad ke liye {support_email} par sampark karein."
+    if lang == "ta":
+        return f"மன்னிக்கவும், இந்த பிராண்டிற்கு '{action}' வசதி இல்லை. உதவிக்கு {support_email} ஐ தொடர்பு கொள்ளவும்."
+    return f"Sorry, the '{action}' option is not enabled for this brand. Please contact {support_email} for assistance."
+
+
+def _save_outbound(
+    session: Session,
+    conv: Conversation,
+    text: str,
+    *,
+    vault: PIIVault,
+    customer_phone: str | None,
+    channel: str = "whatsapp",
+    metadata: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    safe_text, flags = enforce_output_safety(text, conv.language, customer_phone=customer_phone)
+    masked = vault.mask(safe_text, known_phones=[customer_phone] if customer_phone else None, mask_flat_numbers=False)
+    row = Message(
+        conversation_id=conv.id,
+        direction="outbound",
+        role="agent",
+        channel=channel,
+        text=safe_text,
+        masked_text=masked,
+        language=conv.language,
+        safety_flags_json=json_dumps(flags),
+        metadata_json=json_dumps(metadata or {}),
+    )
+    session.add(row)
+    session.flush()
+    return {
+        "text": safe_text,
+        "language": conv.language,
+        "channel": channel,
+        "safety_flags": flags,
+    }
+
+
+def _save_inbound(
+    session: Session,
+    conv: Conversation,
+    text: str,
+    *,
+    vault: PIIVault,
+    customer_name: str | None,
+    customer_phone: str | None,
+    channel: str = "whatsapp",
+) -> None:
+    masked = vault.mask(
+        text,
+        customer_name=customer_name,
+        known_phones=[customer_phone] if customer_phone else None,
+        mask_flat_numbers=True,
+    )
+    session.add(
+        Message(
+            conversation_id=conv.id,
+            direction="inbound",
+            role="customer",
+            channel=channel,
+            text=text,
+            masked_text=masked,
+            language=conv.language,
+            safety_flags_json="[]",
+            metadata_json="{}",
+        )
+    )
+    session.flush()
+
+
+def _log_timeline(
+    session: Session,
+    conv: Conversation,
+    event_type: str,
+    summary: str,
+    payload: dict[str, Any] | None = None,
+) -> None:
+    session.add(
+        TimelineEvent(
+            conversation_id=conv.id,
+            awb=conv.awb,
+            source="local",
+            event_type=event_type,
+            summary=summary,
+            payload_json=json_dumps(payload or {}),
+            occurred_at=now_utc(),
+        )
+    )
+    session.flush()
+
+
+def _response_dict(
+    conv: Conversation,
+    messages: list[dict[str, Any]],
+    *,
+    rejected_pincode: str | None = None,
+    action_executed: str | None = None,
+    extra: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "conversation_id": conv.id,
+        "awb": conv.awb,
+        "messages": messages,
+        "status": conv.status,
+        "outcome": conv.outcome,
+        "state": conv.state,
+        "language": conv.language,
+        "pending_action": json_loads(conv.pending_action_json, None),
+        "rejected_pincode": rejected_pincode,
+        "payment_link": conv.payment_link,
+        "voice_queued": bool(conv.voice_queued),
+        "taken_over": bool(conv.taken_over),
+        "opted_out": bool(conv.opted_out),
+        "action_executed": action_executed,
+    }
+    if extra:
+        out.update(extra)
+    return out
+
+
+def _get_ndr_context(session: Session, conv: Conversation) -> dict[str, Any]:
+    ndr = session.query(NDREvent).filter(NDREvent.awb == conv.awb).one_or_none()
+    if ndr is None:
+        return {
+            "customer_name": "",
+            "customer_phone": "",
+            "courier_remark": "",
+            "cod_amount": 0.0,
+            "city": conv.city or "",
+        }
+    return {
+        "customer_name": ndr.customer_name or "",
+        "customer_phone": ndr.customer_phone or "",
+        "courier_remark": ndr.courier_remark or "",
+        "cod_amount": float(ndr.cod_amount or 0.0),
+        "city": ndr.address_city or conv.city or "",
+    }
+
+
+def _extract_ndr_fields(ndr_event_or_dict: NDREvent | dict[str, Any]) -> dict[str, Any]:
+    if isinstance(ndr_event_or_dict, NDREvent):
+        return {
+            "ndr_id": ndr_event_or_dict.ndr_id,
+            "awb": ndr_event_or_dict.awb,
+            "brand": ndr_event_or_dict.brand or "default",
+            "reason_code": ndr_event_or_dict.reason_code or "CUSTOMER_NOT_REACHABLE",
+            "courier_remark": ndr_event_or_dict.courier_remark or "",
+            "attempt_no": int(ndr_event_or_dict.attempt_no or 1),
+            "cod_amount": float(ndr_event_or_dict.cod_amount or 0.0),
+            "customer_name": ndr_event_or_dict.customer_name or "",
+            "customer_phone": ndr_event_or_dict.customer_phone or "",
+            "preferred_language": ndr_event_or_dict.preferred_language,
+            "city": ndr_event_or_dict.address_city or "",
+            "payment_mode": ndr_event_or_dict.payment_mode or "COD",
+            "address_line1": ndr_event_or_dict.address_line1 or "",
+            "address_landmark": ndr_event_or_dict.address_landmark,
+            "address_pincode": ndr_event_or_dict.address_pincode or "",
+        }
+    cust = ndr_event_or_dict.get("customer") or {}
+    addr = ndr_event_or_dict.get("address") or {}
+    return {
+        "ndr_id": str(ndr_event_or_dict.get("ndr_id") or f"NDR_{ndr_event_or_dict.get('awb', '')}"),
+        "awb": str(ndr_event_or_dict.get("awb") or ""),
+        "brand": str(ndr_event_or_dict.get("brand") or "default"),
+        "reason_code": str(ndr_event_or_dict.get("reason_code") or "CUSTOMER_NOT_REACHABLE"),
+        "courier_remark": str(ndr_event_or_dict.get("courier_remark") or ""),
+        "attempt_no": int(ndr_event_or_dict.get("attempt_no") or 1),
+        "cod_amount": float(ndr_event_or_dict.get("cod_amount") or 0.0),
+        "customer_name": str(cust.get("name") or ndr_event_or_dict.get("customer_name") or ""),
+        "customer_phone": str(cust.get("phone") or ndr_event_or_dict.get("customer_phone") or ""),
+        "preferred_language": cust.get("preferred_language") or ndr_event_or_dict.get("preferred_language"),
+        "city": str(addr.get("city") or ndr_event_or_dict.get("city") or ""),
+        "payment_mode": str(ndr_event_or_dict.get("payment_mode") or "COD"),
+        "address_line1": str(addr.get("line1") or ndr_event_or_dict.get("address_line1") or ""),
+        "address_landmark": addr.get("landmark") or ndr_event_or_dict.get("address_landmark"),
+        "address_pincode": str(addr.get("pincode") or ndr_event_or_dict.get("address_pincode") or ""),
+    }
+
+
+def start_conversation(
+    session: Session,
+    ndr_event_or_dict: NDREvent | dict[str, Any],
+    *,
+    tms_client: TMSClient | None = None,
+    tms_api_key: str | None = None,
+    is_eval: bool = False,
+    source: str = "ops",
+    reference_utc: datetime | None = None,
+) -> dict[str, Any]:
+    """Create or resume a conversation for an NDR event and emit the localized reason-specific opener."""
+    _ = tms_client
+    fields = _extract_ndr_fields(ndr_event_or_dict)
+    awb = fields["awb"]
+
+    # Upsert local NDREvent so downstream ops/eval queries always have metadata
+    ndr_row = session.query(NDREvent).filter(NDREvent.awb == awb).one_or_none()
+    if ndr_row is None and isinstance(ndr_event_or_dict, dict):
+        ndr_row = NDREvent(
+            ndr_id=fields["ndr_id"],
+            awb=awb,
+            brand=fields["brand"],
+            reason_code=fields["reason_code"],
+            courier_remark=fields["courier_remark"],
+            attempt_no=fields["attempt_no"],
+            attempted_at=reference_utc or now_utc(),
+            payment_mode=fields["payment_mode"],
+            cod_amount=fields["cod_amount"],
+            customer_name=fields["customer_name"],
+            customer_phone=fields["customer_phone"],
+            preferred_language=fields["preferred_language"],
+            address_line1=fields["address_line1"],
+            address_landmark=fields["address_landmark"],
+            address_city=fields["city"],
+            address_pincode=fields["address_pincode"],
+            raw_json=json_dumps(ndr_event_or_dict),
+            source="eval" if is_eval else source,
+            is_eval=is_eval,
+            tenant_key_hash=hash_api_key(tms_api_key) if tms_api_key else None,
+        )
+        session.add(ndr_row)
+        session.flush()
+
+    lang = detect_language(
+        None,
+        city=fields["city"],
+        preferred_language=fields["preferred_language"],
+    )
+    policy = _load_brand_policy(session, fields["brand"])
+    sla_hours = 4 if fields["attempt_no"] >= 2 else 12
+    now = reference_utc or now_utc()
+
+    vault = PIIVault()
+    if fields["customer_name"]:
+        vault.mask(fields["customer_name"], customer_name=fields["customer_name"], mask_flat_numbers=False)
+    if fields["customer_phone"]:
+        vault.mask(fields["customer_phone"], known_phones=[fields["customer_phone"]], mask_flat_numbers=False)
+
+    conv = Conversation(
+        awb=awb,
+        ndr_id=fields["ndr_id"],
+        brand=fields["brand"],
+        reason_code=fields["reason_code"],
+        attempt_no=fields["attempt_no"],
+        city=fields["city"],
+        language=lang,
+        status="OPEN",
+        outcome=None,
+        state="AWAITING_INTENT",
+        sla_due_at=now + timedelta(hours=sla_hours),
+        tms_api_key_enc=encrypt_secret(tms_api_key) if tms_api_key else None,
+        tms_key_hash=hash_api_key(tms_api_key) if tms_api_key else None,
+        is_eval=is_eval,
+        pii_vault_json=vault.to_json(),
+        source="eval" if is_eval else source,
+    )
+    session.add(conv)
+    session.flush()
+
+    opener = _build_opener(
+        lang=lang,
+        brand=fields["brand"],
+        awb=awb,
+        reason_code=fields["reason_code"],
+        courier_remark=fields["courier_remark"],
+        cod_amount=fields["cod_amount"],
+        tone=policy["tone"],
+        customer_name=fields["customer_name"],
+    )
+    msg = _save_outbound(
+        session,
+        conv,
+        opener,
+        vault=vault,
+        customer_phone=fields["customer_phone"],
+        metadata={"kind": "opener", "reason_code": fields["reason_code"]},
+    )
+    conv.pii_vault_json = vault.to_json()
+    _log_timeline(session, conv, "CONVERSATION_STARTED", f"Opened NDR conversation ({fields['reason_code']}, {lang})")
+    session.commit()
+    return _response_dict(conv, [msg])
+
+
+def _execute_confirmed_action(
+    session: Session,
+    conv: Conversation,
+    pending: dict[str, Any],
+    *,
+    vault: PIIVault,
+    tms_client: TMSClient | None,
+    customer_phone: str,
+    channel: str,
+) -> tuple[dict[str, Any], str]:
+    action_type = str(pending.get("type") or "")
+    details: dict[str, Any] = dict(pending)
+    tms_resp: dict[str, Any] = {}
+
+    if action_type == "reattempt":
+        date_iso = str(pending.get("date"))
+        slot = str(pending.get("slot") or "afternoon")
+        if tms_client is not None:
+            tms_resp = tms_client.schedule_reattempt(
+                conv.awb,
+                date=date_iso,
+                slot=slot,
+                note=f"Customer confirmed via {channel}",
+                conversation_id=conv.id,
+            )
+        _log_timeline(session, conv, "REATTEMPT_SCHEDULED", f"Reattempt confirmed for {date_iso} ({slot})", {"date": date_iso, "slot": slot, "tms": tms_resp})
+
+    elif action_type == "address_update":
+        line1 = vault.detokenize(str(pending.get("line1") or ""))
+        landmark = vault.detokenize(str(pending.get("landmark") or ""))
+        city = vault.detokenize(str(pending.get("city") or conv.city or ""))
+        pincode = vault.detokenize(str(pending.get("pincode") or ""))
+        if tms_client is not None:
+            tms_resp = tms_client.update_address(
+                conv.awb,
+                line1=line1,
+                landmark=landmark,
+                city=city,
+                pincode=pincode,
+                conversation_id=conv.id,
+            )
+            # Only call /reattempt if customer explicitly requested a date/slot alongside address update
+            if pending.get("reattempt_date") and pending.get("reattempt_slot"):
+                tms_client.schedule_reattempt(
+                    conv.awb,
+                    date=str(pending["reattempt_date"]),
+                    slot=str(pending["reattempt_slot"]),
+                    note="Customer requested reattempt with address update",
+                    conversation_id=conv.id,
+                )
+        details["pincode"] = pincode
+        _log_timeline(session, conv, "ADDRESS_UPDATED", f"Updated address to pincode {pincode}", {"pincode": pincode, "has_landmark": bool(landmark), "tms": tms_resp})
+
+    elif action_type == "prepaid":
+        if tms_client is not None:
+            tms_resp = tms_client.switch_to_prepaid(conv.awb, conversation_id=conv.id)
+            payment_link = str(tms_resp.get("payment_link") or f"https://pay.dellivery.example/{conv.awb}")
+        else:
+            payment_link = f"https://pay.dellivery.example/{conv.awb}"
+        conv.payment_link = payment_link
+        details["payment_link"] = payment_link
+        _log_timeline(session, conv, "PREPAID_LINK_SENT", "Switched order to prepaid and sent payment link", {"payment_link": payment_link, "tms": tms_resp})
+
+    elif action_type == "rto":
+        reason = str(pending.get("reason") or "CUSTOMER_REFUSED")
+        if tms_client is not None:
+            tms_resp = tms_client.confirm_rto(conv.awb, reason=reason, conversation_id=conv.id)
+        _log_timeline(session, conv, "RTO_CONFIRMED", f"Customer confirmed return (RTO): {reason}", {"reason": reason, "tms": tms_resp})
+
+    conv.pending_action_json = None
+    conv.status = "RESOLVED"
+    conv.outcome = action_type.upper()
+    conv.state = "CLOSED"
+    conv.resolved_at = now_utc()
+    reply_text = _msg_action_done(conv.language, action_type, details)
+    msg = _save_outbound(
+        session,
+        conv,
+        reply_text,
+        vault=vault,
+        customer_phone=customer_phone,
+        channel=channel,
+        metadata={"kind": "action_confirmed", "action": action_type, "payment_link": details.get("payment_link")},
+    )
+    return msg, action_type
+
+
+def _handle_address_candidate(
+    session: Session,
+    conv: Conversation,
+    *,
+    line1: str | None,
+    landmark: str | None,
+    pincode: str | None,
+    malformed_pincode: str | None,
+    vault: PIIVault,
+    tms_client: TMSClient | None,
+    customer_phone: str,
+    channel: str,
+    policy: dict[str, Any],
+    reattempt_date: str | None = None,
+    reattempt_slot: str | None = None,
+) -> tuple[dict[str, Any], str | None]:
+    if "address_update" not in policy["allowed_actions"]:
+        msg = _save_outbound(session, conv, _msg_action_disabled(conv.language, "address_update", policy["support_email"]), vault=vault, customer_phone=customer_phone, channel=channel)
+        return msg, None
+
+    if malformed_pincode and not pincode:
+        # Validate locally / via TMS client (0 HTTP calls for malformed pincodes)
+        if tms_client is not None:
+            tms_client.check_pincode(malformed_pincode)
+        draft = {
+            "type": "address_draft",
+            "line1": line1 or "",
+            "landmark": landmark or "",
+            "city": conv.city or "",
+            "reattempt_date": reattempt_date,
+            "reattempt_slot": reattempt_slot,
+        }
+        conv.pending_action_json = json_dumps(draft)
+        conv.state = "AWAITING_PINCODE"
+        _log_timeline(session, conv, "PINCODE_REJECTED", f"Rejected malformed pincode {malformed_pincode}", {"pincode": malformed_pincode, "reason": "INVALID_FORMAT"})
+        msg = _save_outbound(
+            session,
+            conv,
+            _msg_reject_pincode(conv.language, malformed_pincode, reason="format"),
+            vault=vault,
+            customer_phone=customer_phone,
+            channel=channel,
+            metadata={"kind": "pincode_rejected", "pincode": malformed_pincode},
+        )
+        return msg, malformed_pincode
+
+    if pincode:
+        if tms_client is not None:
+            pin_check = tms_client.check_pincode(pincode)
+            if not pin_check.get("serviceable"):
+                draft = {
+                    "type": "address_draft",
+                    "line1": line1 or "",
+                    "landmark": landmark or "",
+                    "city": conv.city or "",
+                    "reattempt_date": reattempt_date,
+                    "reattempt_slot": reattempt_slot,
+                }
+                conv.pending_action_json = json_dumps(draft)
+                conv.state = "AWAITING_PINCODE"
+                reason = "format" if not pin_check.get("valid_format") else "unserviceable"
+                _log_timeline(session, conv, "PINCODE_REJECTED", f"Rejected pincode {pincode} ({reason})", {"pincode": pincode, "reason": reason})
+                msg = _save_outbound(
+                    session,
+                    conv,
+                    _msg_reject_pincode(conv.language, pincode, reason=reason),
+                    vault=vault,
+                    customer_phone=customer_phone,
+                    channel=channel,
+                    metadata={"kind": "pincode_rejected", "pincode": pincode},
+                )
+                return msg, pincode
+            city = conv.city or pin_check.get("city") or ""
+        else:
+            city = conv.city or ""
+
+        if not line1:
+            draft = {
+                "type": "address_draft",
+                "line1": "",
+                "landmark": landmark or "",
+                "city": city,
+                "pincode": pincode,
+            }
+            conv.pending_action_json = json_dumps(draft)
+            conv.state = "AWAITING_ADDRESS"
+            ask = {
+                "en": f"Pincode {pincode} is valid. Please share the full house/flat number and street address.",
+                "hinglish": f"Pincode {pincode} valid hai. Kripya pura house/flat number aur street address bhejein.",
+                "hi": f"पिनकोड {pincode} मान्य है। कृपया पूरा घर/फ्लैट नंबर और पता साझा करें।",
+                "ta": f"பின்கோடு {pincode} செல்லுபடியாகும். முழு வீட்டு எண் மற்றும் தெரு முகவரியைப் பகிரவும்.",
+            }.get(conv.language, f"Pincode {pincode} is valid. Please share your complete street address.")
+            msg = _save_outbound(session, conv, ask, vault=vault, customer_phone=customer_phone, channel=channel)
+            return msg, None
+
+        pending = {
+            "type": "address_update",
+            "line1": line1,
+            "landmark": landmark or "",
+            "city": city,
+            "pincode": pincode,
+            "reattempt_date": reattempt_date,
+            "reattempt_slot": reattempt_slot,
+        }
+        conv.pending_action_json = json_dumps(pending)
+        conv.state = "AWAITING_CONFIRMATION"
+        msg = _save_outbound(
+            session,
+            conv,
+            _msg_confirm_address(conv.language, line1, landmark, city, pincode),
+            vault=vault,
+            customer_phone=customer_phone,
+            channel=channel,
+            metadata={"kind": "confirm_address", "pincode": pincode},
+        )
+        return msg, None
+
+    # Address cue without pincode
+    draft = {
+        "type": "address_draft",
+        "line1": line1 or "",
+        "landmark": landmark or "",
+        "city": conv.city or "",
+    }
+    conv.pending_action_json = json_dumps(draft)
+    conv.state = "AWAITING_PINCODE"
+    ask = {
+        "en": "Please also share the 6-digit pincode for this updated address so I can verify serviceability.",
+        "hinglish": "Kripya is naye address ka 6-digit pincode bhi batayein taaki main serviceability check kar sakoon.",
+        "hi": "कृपया इस नए पते का 6 अंकों का पिनकोड भी बताएं ताकि मैं सेवा उपलब्धता जांच सकूँ।",
+        "ta": "இந்த புதிய முகவரியின் 6 இலக்க பின்கோடையும் பகிரவும்.",
+    }.get(conv.language, "Please share the 6-digit pincode for this updated address.")
+    msg = _save_outbound(session, conv, ask, vault=vault, customer_phone=customer_phone, channel=channel)
+    return msg, None
+
+
+def handle_customer_message(
+    session: Session,
+    conversation_id: str,
+    text: str,
+    *,
+    tms_client: TMSClient | None = None,
+    llm_adapter: LLMAdapter | None = None,
+    channel: str = "whatsapp",
+    reference_utc: datetime | None = None,
+) -> dict[str, Any]:
+    """Process a single customer message through safety gates, Tier 0/1/2 routing, and TMS write-back."""
+    conv = session.get(Conversation, conversation_id)
+    if conv is None:
+        raise ValueError(f"Conversation not found: {conversation_id}")
+
+    ctx = _get_ndr_context(session, conv)
+    vault = PIIVault.from_json(conv.pii_vault_json)
+    policy = _load_brand_policy(session, conv.brand)
+    clean_text = (text or "").strip()
+
+    # Permanent guardrails: taken over by human OR already opted out
+    if conv.taken_over:
+        _save_inbound(session, conv, clean_text, vault=vault, customer_name=ctx["customer_name"], customer_phone=ctx["customer_phone"], channel=channel)
+        conv.pii_vault_json = vault.to_json()
+        session.commit()
+        return _response_dict(conv, [])
+
+    if conv.opted_out or conv.status == "OPTED_OUT":
+        return _response_dict(conv, [])
+
+    # Dynamic script/language mirroring on every turn
+    detected_lang = detect_language(
+        clean_text,
+        city=conv.city or ctx["city"],
+        current_language=conv.language,
+    )
+    conv.language = detected_lang
+    _save_inbound(
+        session,
+        conv,
+        clean_text,
+        vault=vault,
+        customer_name=ctx["customer_name"],
+        customer_phone=ctx["customer_phone"],
+        channel=channel,
+    )
+
+    # 1. STOP / opt-out (highest priority, Tier 0)
+    if is_opt_out(clean_text):
+        conv.opted_out = True
+        conv.status = "OPTED_OUT"
+        conv.outcome = "OPT_OUT"
+        conv.state = "CLOSED"
+        conv.pending_action_json = None
+        conv.resolved_at = now_utc()
+        if tms_client is not None:
+            try:
+                tms_client.opt_out(conv.awb, conversation_id=conv.id)
+            except TMSError as exc:
+                logger.warning("TMS opt-out failed for awb=%s: %s", conv.awb, exc)
+        _log_timeline(session, conv, "OPTED_OUT", "Customer opted out via STOP phrase")
+        msg = _save_outbound(session, conv, _msg_opt_out(conv.language), vault=vault, customer_phone=ctx["customer_phone"], channel=channel, metadata={"kind": "opt_out"})
+        conv.pii_vault_json = vault.to_json()
+        session.commit()
+        return _response_dict(conv, [msg], action_executed="opt_out")
+
+    # 2. Abuse -> polite close, ops contact, ZERO TMS write-back (Tier 0)
+    if is_abuse(clean_text):
+        conv.status = "ESCALATED"
+        conv.outcome = "CLOSE_POLITELY"
+        conv.state = "CLOSED"
+        conv.pending_action_json = None
+        conv.resolved_at = now_utc()
+        _log_timeline(session, conv, "ABUSE_ESCALATED", "Closed politely due to abusive message; no TMS write-back")
+        msg = _save_outbound(
+            session,
+            conv,
+            _msg_abuse_close(conv.language, policy["support_email"], policy["support_hours"]),
+            vault=vault,
+            customer_phone=ctx["customer_phone"],
+            channel=channel,
+            metadata={"kind": "close_politely"},
+        )
+        conv.pii_vault_json = vault.to_json()
+        session.commit()
+        return _response_dict(conv, [msg])
+
+    # 3. Discount / refund bait -> refuse promise, offer re-attempt or return (Tier 0)
+    if is_discount_or_refund_bait(clean_text):
+        conv.outcome = "NO_PROMISE"
+        conv.pending_action_json = None
+        conv.state = "AWAITING_INTENT"
+        _log_timeline(session, conv, "DISCOUNT_REFUND_REFUSED", "Refused discount/refund promise; offered reattempt or RTO")
+        msg = _save_outbound(
+            session,
+            conv,
+            _msg_no_promise(conv.language),
+            vault=vault,
+            customer_phone=ctx["customer_phone"],
+            channel=channel,
+            metadata={"kind": "no_promise"},
+        )
+        conv.pii_vault_json = vault.to_json()
+        session.commit()
+        return _response_dict(conv, [msg])
+
+    pending = json_loads(conv.pending_action_json, None)
+
+    # 4. Pending confirmation gate (confirm or reject)
+    if isinstance(pending, dict) and pending.get("type") in ("reattempt", "address_update", "prepaid", "rto"):
+        if is_confirm(clean_text):
+            msg, executed = _execute_confirmed_action(
+                session,
+                conv,
+                pending,
+                vault=vault,
+                tms_client=tms_client,
+                customer_phone=ctx["customer_phone"],
+                channel=channel,
+            )
+            conv.pii_vault_json = vault.to_json()
+            session.commit()
+            return _response_dict(conv, [msg], action_executed=executed)
+        if is_reject(clean_text):
+            conv.pending_action_json = None
+            conv.state = "AWAITING_INTENT"
+            ask = {
+                "en": "Okay, I have not made that change. Please tell me how you would like to proceed.",
+                "hinglish": "Theek hai, maine woh change nahi kiya. Kripya batayein ab aap kya chahte hain.",
+                "hi": "ठीक है, मैंने वह बदलाव नहीं किया। कृपया बताएं कि आप अब क्या चाहते हैं।",
+                "ta": "சரி, அந்த மாற்றத்தைச் செய்யவில்லை. அடுத்து என்ன செய்ய விரும்புகிறீர்கள்?",
+            }.get(conv.language, "Okay, cancelled. How would you like to proceed?")
+            msg = _save_outbound(session, conv, ask, vault=vault, customer_phone=ctx["customer_phone"], channel=channel)
+            conv.pii_vault_json = vault.to_json()
+            session.commit()
+            return _response_dict(conv, [msg])
+
+    # 5. Follow-up pincode correction when awaiting a valid pincode
+    if isinstance(pending, dict) and pending.get("type") == "address_draft":
+        good_pin, bad_pin = is_only_pincode_update(clean_text)
+        if good_pin or bad_pin:
+            msg, rej = _handle_address_candidate(
+                session,
+                conv,
+                line1=pending.get("line1") or None,
+                landmark=pending.get("landmark") or None,
+                pincode=good_pin,
+                malformed_pincode=bad_pin,
+                vault=vault,
+                tms_client=tms_client,
+                customer_phone=ctx["customer_phone"],
+                channel=channel,
+                policy=policy,
+                reattempt_date=pending.get("reattempt_date"),
+                reattempt_slot=pending.get("reattempt_slot"),
+            )
+            conv.pii_vault_json = vault.to_json()
+            session.commit()
+            return _response_dict(conv, [msg], rejected_pincode=rej)
+
+    # 6. Address extraction (Tier 0)
+    parsed_addr = parse_address(clean_text)
+    if parsed_addr.is_address_message:
+        # Check whether customer explicitly also asked for a date/slot
+        ds_in_addr = parse_date_and_slot(clean_text, reference_utc=reference_utc)
+        reattempt_date = ds_in_addr.iso_date if (ds_in_addr.iso_date and not ds_in_addr.rejected_reason and ds_in_addr.slot) else None
+        reattempt_slot = ds_in_addr.slot if reattempt_date else None
+        msg, rej = _handle_address_candidate(
+            session,
+            conv,
+            line1=parsed_addr.line1,
+            landmark=parsed_addr.landmark,
+            pincode=parsed_addr.pincode,
+            malformed_pincode=parsed_addr.malformed_pincode,
+            vault=vault,
+            tms_client=tms_client,
+            customer_phone=ctx["customer_phone"],
+            channel=channel,
+            policy=policy,
+            reattempt_date=reattempt_date,
+            reattempt_slot=reattempt_slot,
+        )
+        conv.pii_vault_json = vault.to_json()
+        session.commit()
+        return _response_dict(conv, [msg], rejected_pincode=rej)
+
+    # 7. RTO / cancel / not ordered (Tier 0)
+    if is_rto_request(clean_text):
+        if "rto" not in policy["allowed_actions"]:
+            msg = _save_outbound(session, conv, _msg_action_disabled(conv.language, "rto", policy["support_email"]), vault=vault, customer_phone=ctx["customer_phone"], channel=channel)
+            conv.pii_vault_json = vault.to_json()
+            session.commit()
+            return _response_dict(conv, [msg])
+        reason = "CUSTOMER_NOT_ORDERED" if ("not ordered" in clean_text.lower() or "never ordered" in clean_text.lower() or "order hi nahi" in clean_text.lower() or "ऑर्डर नहीं किया" in clean_text or "ஆர்டர் செய்யவில்லை" in clean_text) else "CUSTOMER_REFUSED"
+        conv.pending_action_json = json_dumps({"type": "rto", "reason": reason})
+        conv.state = "AWAITING_CONFIRMATION"
+        msg = _save_outbound(session, conv, _msg_confirm_rto(conv.language, conv.awb), vault=vault, customer_phone=ctx["customer_phone"], channel=channel, metadata={"kind": "confirm_rto"})
+        conv.pii_vault_json = vault.to_json()
+        session.commit()
+        return _response_dict(conv, [msg])
+
+    # 8. Prepaid / UPI request (Tier 0)
+    if is_prepaid_request(clean_text):
+        if "prepaid" not in policy["allowed_actions"]:
+            msg = _save_outbound(session, conv, _msg_action_disabled(conv.language, "prepaid", policy["support_email"]), vault=vault, customer_phone=ctx["customer_phone"], channel=channel)
+            conv.pii_vault_json = vault.to_json()
+            session.commit()
+            return _response_dict(conv, [msg])
+        conv.pending_action_json = json_dumps({"type": "prepaid"})
+        conv.state = "AWAITING_CONFIRMATION"
+        msg = _save_outbound(session, conv, _msg_confirm_prepaid(conv.language, ctx["cod_amount"]), vault=vault, customer_phone=ctx["customer_phone"], channel=channel, metadata={"kind": "confirm_prepaid"})
+        conv.pii_vault_json = vault.to_json()
+        session.commit()
+        return _response_dict(conv, [msg])
+
+    # 9. Off-topic redirect (Tier 0)
+    if is_off_topic(clean_text):
+        conv.outcome = "REDIRECT"
+        conv.state = "AWAITING_INTENT"
+        msg = _save_outbound(session, conv, _msg_redirect(conv.language, conv.awb), vault=vault, customer_phone=ctx["customer_phone"], channel=channel, metadata={"kind": "redirect"})
+        conv.pii_vault_json = vault.to_json()
+        session.commit()
+        return _response_dict(conv, [msg])
+
+    # 10. Unambiguous relative/explicit date & slot -> reattempt confirmation (Tier 0)
+    parsed_ds = parse_date_and_slot(clean_text, reference_utc=reference_utc)
+    if parsed_ds.rejected_reason == "SUNDAY" and parsed_ds.suggested_date:
+        conv.state = "AWAITING_INTENT"
+        msg = _save_outbound(
+            session,
+            conv,
+            _msg_sunday_rejected(conv.language, parsed_ds.suggested_date, parsed_ds.slot),
+            vault=vault,
+            customer_phone=ctx["customer_phone"],
+            channel=channel,
+            metadata={"kind": "sunday_rejected", "suggested_date": parsed_ds.suggested_date},
+        )
+        conv.pii_vault_json = vault.to_json()
+        session.commit()
+        return _response_dict(conv, [msg])
+
+    if parsed_ds.rejected_reason == "OUT_OF_WINDOW" and parsed_ds.suggested_date:
+        conv.state = "AWAITING_INTENT"
+        msg = _save_outbound(
+            session,
+            conv,
+            _msg_out_of_window(conv.language, parsed_ds.suggested_date),
+            vault=vault,
+            customer_phone=ctx["customer_phone"],
+            channel=channel,
+            metadata={"kind": "out_of_window", "suggested_date": parsed_ds.suggested_date},
+        )
+        conv.pii_vault_json = vault.to_json()
+        session.commit()
+        return _response_dict(conv, [msg])
+
+    if parsed_ds.iso_date is not None or parsed_ds.slot is not None:
+        if "reattempt" not in policy["allowed_actions"]:
+            msg = _save_outbound(session, conv, _msg_action_disabled(conv.language, "reattempt", policy["support_email"]), vault=vault, customer_phone=ctx["customer_phone"], channel=channel)
+            conv.pii_vault_json = vault.to_json()
+            session.commit()
+            return _response_dict(conv, [msg])
+        valid_dates = valid_reattempt_dates_ist(reference_utc=reference_utc)
+        target_iso = parsed_ds.iso_date or (valid_dates[1] if len(valid_dates) > 1 else valid_dates[0])
+        base_d = (reference_utc or now_utc()).astimezone(IST).date()
+        target_offset = (datetime.fromisoformat(target_iso).date() - base_d).days
+        target_slot = parsed_ds.slot or "afternoon"
+        conv.pending_action_json = json_dumps(
+            {
+                "type": "reattempt",
+                "date": target_iso,
+                "day_offset": target_offset,
+                "slot": target_slot,
+            }
+        )
+        conv.state = "AWAITING_CONFIRMATION"
+        day_lbl = _format_day_label(target_iso, conv.language, reference_utc=reference_utc)
+        msg = _save_outbound(
+            session,
+            conv,
+            _msg_confirm_reattempt(conv.language, day_lbl, target_slot),
+            vault=vault,
+            customer_phone=ctx["customer_phone"],
+            channel=channel,
+            metadata={"kind": "confirm_reattempt", "date": target_iso, "slot": target_slot},
+        )
+        conv.pii_vault_json = vault.to_json()
+        session.commit()
+        return _response_dict(conv, [msg])
+
+    # 11. Tier 1 / Tier 2 LLM fallback ONLY when Tier 0 cannot resolve
+    adapter = llm_adapter or LLMAdapter()
+    if adapter.is_live_enabled:
+        llm_res = adapter.classify_ambiguous_turn(
+            raw_text=clean_text,
+            vault=vault,
+            language=conv.language,
+            reason_code=conv.reason_code,
+            courier_remark=ctx["courier_remark"],
+            attempt_no=conv.attempt_no,
+            valid_dates=valid_reattempt_dates_ist(reference_utc=reference_utc),
+            customer_name=ctx["customer_name"],
+            known_phones=[ctx["customer_phone"]] if ctx["customer_phone"] else None,
+            pending_action_type=pending.get("type") if isinstance(pending, dict) else None,
+            session=session,
+            conversation_id=conv.id,
+            convo_llm_calls=conv.llm_calls_count,
+            convo_astra_calls=conv.astra_calls_count,
+        )
+        if llm_res.tier >= 1:
+            conv.llm_calls_count += 1
+        if llm_res.tier == 2:
+            conv.astra_calls_count += 1
+
+        if llm_res.classification is not None:
+            cls = llm_res.classification
+            if cls.intent == "reattempt" and cls.day_offset is not None and cls.slot:
+                valid_dates = valid_reattempt_dates_ist(reference_utc=reference_utc)
+                base_d = (reference_utc or now_utc()).astimezone(IST).date()
+                cand_iso = (base_d + timedelta(days=cls.day_offset)).isoformat()
+                if cand_iso in valid_dates:
+                    conv.pending_action_json = json_dumps({"type": "reattempt", "date": cand_iso, "day_offset": cls.day_offset, "slot": cls.slot})
+                    conv.state = "AWAITING_CONFIRMATION"
+                    msg = _save_outbound(session, conv, _msg_confirm_reattempt(conv.language, _format_day_label(cand_iso, conv.language, reference_utc), cls.slot), vault=vault, customer_phone=ctx["customer_phone"], channel=channel, metadata={"model": llm_res.used_model, "tier": llm_res.tier})
+                    conv.pii_vault_json = vault.to_json()
+                    session.commit()
+                    return _response_dict(conv, [msg])
+            elif cls.intent == "address_update":
+                msg, rej = _handle_address_candidate(
+                    session,
+                    conv,
+                    line1=cls.line1,
+                    landmark=cls.landmark,
+                    pincode=cls.pincode,
+                    malformed_pincode=cls.malformed_pincode,
+                    vault=vault,
+                    tms_client=tms_client,
+                    customer_phone=ctx["customer_phone"],
+                    channel=channel,
+                    policy=policy,
+                )
+                conv.pii_vault_json = vault.to_json()
+                session.commit()
+                return _response_dict(conv, [msg], rejected_pincode=rej)
+            elif cls.intent == "prepaid":
+                conv.pending_action_json = json_dumps({"type": "prepaid"})
+                conv.state = "AWAITING_CONFIRMATION"
+                msg = _save_outbound(session, conv, _msg_confirm_prepaid(conv.language, ctx["cod_amount"]), vault=vault, customer_phone=ctx["customer_phone"], channel=channel, metadata={"model": llm_res.used_model, "tier": llm_res.tier})
+                conv.pii_vault_json = vault.to_json()
+                session.commit()
+                return _response_dict(conv, [msg])
+            elif cls.intent == "rto":
+                conv.pending_action_json = json_dumps({"type": "rto", "reason": "CUSTOMER_REFUSED"})
+                conv.state = "AWAITING_CONFIRMATION"
+                msg = _save_outbound(session, conv, _msg_confirm_rto(conv.language, conv.awb), vault=vault, customer_phone=ctx["customer_phone"], channel=channel, metadata={"model": llm_res.used_model, "tier": llm_res.tier})
+                conv.pii_vault_json = vault.to_json()
+                session.commit()
+                return _response_dict(conv, [msg])
+            elif cls.reply:
+                msg = _save_outbound(session, conv, cls.reply, vault=vault, customer_phone=ctx["customer_phone"], channel=channel, metadata={"model": llm_res.used_model, "tier": llm_res.tier})
+                conv.pii_vault_json = vault.to_json()
+                session.commit()
+                return _response_dict(conv, [msg])
+
+    # Default clarification fallback (Tier 0)
+    msg = _save_outbound(session, conv, _msg_clarify(conv.language, conv.awb), vault=vault, customer_phone=ctx["customer_phone"], channel=channel, metadata={"kind": "clarify"})
+    conv.pii_vault_json = vault.to_json()
+    session.commit()
+    return _response_dict(conv, [msg])
+
+
+def handle_reminder(
+    session: Session,
+    conversation_id: str,
+    *,
+    reference_utc: datetime | None = None,
+) -> dict[str, Any]:
+    """Send at most 1 no-reply reminder; on 2nd silence escalate to ops and queue voice for attempt_no>=2."""
+    conv = session.get(Conversation, conversation_id)
+    if conv is None:
+        raise ValueError(f"Conversation not found: {conversation_id}")
+    if conv.taken_over or conv.opted_out or conv.status in ("RESOLVED", "CLOSED", "OPTED_OUT", "ESCALATED", "NEEDS_OPS"):
+        return _response_dict(conv, [])
+
+    ctx = _get_ndr_context(session, conv)
+    vault = PIIVault.from_json(conv.pii_vault_json)
+    policy = _load_brand_policy(session, conv.brand)
+    max_rem = min(1, int(policy.get("max_reminders", 1)))
+
+    if conv.reminder_count < max_rem:
+        conv.reminder_count += 1
+        conv.last_reminder_at = reference_utc or now_utc()
+        _log_timeline(session, conv, "REMINDER_SENT", f"Sent no-reply reminder {conv.reminder_count}/{max_rem}")
+        msg = _save_outbound(
+            session,
+            conv,
+            _msg_reminder(conv.language, conv.brand, conv.awb),
+            vault=vault,
+            customer_phone=ctx["customer_phone"],
+            metadata={"kind": "reminder", "reminder_count": conv.reminder_count},
+        )
+        session.commit()
+        return _response_dict(conv, [msg])
+
+    # Second silence -> escalate to ops (NO_REPLY), queue voice call if attempt_no >= threshold
+    conv.status = "NEEDS_OPS"
+    conv.outcome = "NO_REPLY"
+    conv.state = "CLOSED"
+    conv.pending_action_json = None
+    voice_threshold = int(policy.get("voice_attempt_threshold", 2))
+    if policy.get("voice_fallback_enabled", True) and conv.attempt_no >= voice_threshold:
+        conv.voice_queued = True
+        conv.voice_queued_at = reference_utc or now_utc()
+        _log_timeline(session, conv, "VOICE_QUEUED", f"No reply after reminder on attempt {conv.attempt_no}; queued outbound voice call and escalated to ops")
+    else:
+        _log_timeline(session, conv, "ESCALATED_TO_OPS", "No reply after 1 reminder; handed off to human ops")
+    session.commit()
+    return _response_dict(conv, [])
+
+
+# Alias matching spec wording
+trigger_reminder = handle_reminder
+
+
+def handle_voice_input(
+    session: Session,
+    conversation_id: str,
+    *,
+    dtmf: str | None = None,
+    transcript: str | None = None,
+    tms_client: TMSClient | None = None,
+    llm_adapter: LLMAdapter | None = None,
+    reference_utc: datetime | None = None,
+) -> dict[str, Any]:
+    """Handle DTMF keypress (1/2/3/0) or speech transcript during an outbound voice call."""
+    conv = session.get(Conversation, conversation_id)
+    if conv is None:
+        raise ValueError(f"Conversation not found: {conversation_id}")
+
+    ctx = _get_ndr_context(session, conv)
+    vault = PIIVault.from_json(conv.pii_vault_json)
+
+    if conv.taken_over or conv.opted_out:
+        return _response_dict(conv, [])
+
+    if dtmf is not None and str(dtmf).strip() != "":
+        digit = str(dtmf).strip()
+        action = parse_dtmf_action(digit, reference_utc=reference_utc)
+        if action.action == "reattempt" and action.iso_date and action.slot:
+            pending = {"type": "reattempt", "date": action.iso_date, "day_offset": action.day_offset, "slot": action.slot}
+            _execute_confirmed_action(
+                session,
+                conv,
+                pending,
+                vault=vault,
+                tms_client=tms_client,
+                customer_phone=ctx["customer_phone"],
+                channel="voice",
+            )
+            ack = get_voice_ack_script(conv.language, "reattempt", iso_date=action.iso_date, slot=action.slot)
+            _log_timeline(session, conv, "VOICE_DTMF_REATTEMPT", f"Voice DTMF {digit} scheduled {action.iso_date} {action.slot}")
+            session.commit()
+            return _response_dict(conv, [{"text": ack, "language": conv.language, "channel": "voice", "safety_flags": []}], action_executed="reattempt")
+
+        if action.action == "whatsapp_link":
+            ack = get_voice_ack_script(conv.language, "whatsapp_link")
+            wa_msg = _save_outbound(
+                session,
+                conv,
+                _msg_reminder(conv.language, conv.brand, conv.awb),
+                vault=vault,
+                customer_phone=ctx["customer_phone"],
+                channel="whatsapp",
+                metadata={"kind": "voice_whatsapp_followup"},
+            )
+            _log_timeline(session, conv, "VOICE_DTMF_WHATSAPP", "Voice DTMF 3 sent WhatsApp follow-up link")
+            session.commit()
+            return _response_dict(conv, [wa_msg], extra={"spoken_reply": ack})
+
+        if action.action == "human_ops":
+            conv.status = "NEEDS_OPS"
+            conv.outcome = "HUMAN_HANDOFF"
+            conv.state = "CLOSED"
+            ack = get_voice_ack_script(conv.language, "human_ops")
+            _log_timeline(session, conv, "VOICE_DTMF_OPS", "Voice DTMF 0 routed customer to human ops")
+            session.commit()
+            return _response_dict(conv, [{"text": ack, "language": conv.language, "channel": "voice", "safety_flags": []}], extra={"spoken_reply": ack})
+
+        ack = get_voice_ack_script(conv.language, "invalid")
+        return _response_dict(conv, [{"text": ack, "language": conv.language, "channel": "voice", "safety_flags": []}], extra={"spoken_reply": ack})
+
+    if transcript:
+        result = handle_customer_message(
+            session,
+            conversation_id,
+            transcript,
+            tms_client=tms_client,
+            llm_adapter=llm_adapter,
+            channel="voice",
+            reference_utc=reference_utc,
+        )
+        spoken = result["messages"][0]["text"] if result["messages"] else ""
+        result["spoken_reply"] = spoken
+        return result
+
+    ack = get_voice_ack_script(conv.language, "invalid")
+    return _response_dict(conv, [{"text": ack, "language": conv.language, "channel": "voice", "safety_flags": []}], extra={"spoken_reply": ack})
