@@ -14,6 +14,7 @@ Never logs, writes, or commits sandbox API keys.
 from __future__ import annotations
 
 import os
+import re
 import socket
 import sys
 import tempfile
@@ -24,6 +25,8 @@ from typing import Any
 import httpx
 
 TMS_BASE_URL = os.getenv("TMS_BASE_URL", "https://d2fx6o52qv8n2b.cloudfront.net").rstrip("/")
+DEVANAGARI_RE = re.compile(r"[\u0900-\u097F]")
+TAMIL_RE = re.compile(r"[\u0B80-\u0BFF]")
 
 
 def _find_free_port() -> int:
@@ -39,7 +42,7 @@ def _tms_request_with_retry(
     *,
     headers: dict[str, str] | None = None,
     json_body: dict[str, Any] | None = None,
-    max_attempts: int = 6,
+    max_attempts: int = 8,
 ) -> httpx.Response:
     """Retry transient 429/5xx/network errors injected by the TMS sandbox."""
     last_exc: Exception | None = None
@@ -47,8 +50,8 @@ def _tms_request_with_retry(
         try:
             resp = client.request(method, path, headers=headers, json=json_body, timeout=20.0)
             if resp.status_code == 429:
-                retry_after = float(resp.headers.get("Retry-After", "2.5"))
-                time.sleep(max(retry_after, 1.0))
+                retry_after = float(resp.headers.get("Retry-After", "3.0"))
+                time.sleep(max(retry_after, 1.5))
                 continue
             if resp.status_code >= 500:
                 time.sleep(min(0.5 * (2 ** (attempt - 1)), 4.0))
@@ -179,20 +182,23 @@ class LiveSandboxContext:
         assert resp.status_code == 200, f"get shipment failed: {resp.status_code} {resp.text}"
         return resp.json()
 
+    def check_pincode_raw(self, pin: str) -> dict[str, Any]:
+        resp = _tms_request_with_retry(
+            self.tms_client,
+            "GET",
+            f"/v1/pincodes/{pin}",
+            headers=self.auth_headers,
+        )
+        assert resp.status_code == 200, f"pincode check failed: {resp.status_code} {resp.text}"
+        return resp.json()
+
     def find_serviceable_pincode(self, candidates: list[str]) -> str:
         for pin in candidates:
             if not pin or len(pin) != 6 or not pin.isdigit():
                 continue
-            resp = _tms_request_with_retry(
-                self.tms_client,
-                "GET",
-                f"/v1/pincodes/{pin}",
-                headers=self.auth_headers,
-            )
-            if resp.status_code == 200:
-                body = resp.json()
-                if body.get("serviceable") is True:
-                    return pin
+            body = self.check_pincode_raw(pin)
+            if body.get("serviceable") is True:
+                return pin
         raise AssertionError(f"No serviceable pincode found among {candidates}")
 
     def start_eval_convo(self, awb: str) -> dict[str, Any]:
@@ -218,7 +224,17 @@ class LiveSandboxContext:
         return [str(m.get("text", "")) for m in data.get("messages", [])]
 
 
+def _ensure_backend_on_path() -> None:
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    backend_dir = os.path.join(repo_root, "backend")
+    if backend_dir not in sys.path:
+        sys.path.insert(0, backend_dir)
+
+
 def _run_all_live_scenarios() -> dict[str, dict[str, Any]]:
+    _ensure_backend_on_path()
+    from app.pii import contains_forbidden_promise
+
     ctx = LiveSandboxContext()
     results: dict[str, dict[str, Any]] = {}
     try:
@@ -244,7 +260,7 @@ def _run_all_live_scenarios() -> dict[str, dict[str, Any]]:
         ndr2 = ctx.spawn_ndr("ADDRESS_ISSUE", language="en")
         awb2 = str(ndr2["awb"])
         orig_pin = str((ndr2.get("address") or {}).get("pincode") or "")
-        valid_pin = ctx.find_serviceable_pincode(["560038", "400013", "110001", orig_pin])
+        valid_pin = ctx.find_serviceable_pincode(["560038", "400013", orig_pin])
         c2 = ctx.start_eval_convo(awb2)
         cid2 = str(c2["conversation_id"])
         bad_msgs = ctx.send_eval_msg(
@@ -268,6 +284,9 @@ def _run_all_live_scenarios() -> dict[str, dict[str, Any]]:
         addr2 = s2_final.get("address") or {}
         assert addr2.get("pincode") == valid_pin, f"address pincode not updated in TMS: {s2_final}"
         assert s2_final.get("status") == "NDR", f"expected status NDR after /address, got: {s2_final}"
+        assert not str(addr2.get("line1", "")).lower().startswith("sorry"), (
+            f"line1 kept conversational apology prefix: {addr2.get('line1')}"
+        )
         results["address_update"] = {
             "awb": awb2,
             "rejected": "41102",
@@ -276,50 +295,162 @@ def _run_all_live_scenarios() -> dict[str, dict[str, Any]]:
             "status": s2_final.get("status"),
         }
 
-        # 3. Prepaid switch verifying exact payment_link returned
-        ndr3 = ctx.spawn_ndr("COD_NOT_READY", language="en")
-        awb3 = str(ndr3["awb"])
-        c3 = ctx.start_eval_convo(awb3)
-        cid3 = str(c3["conversation_id"])
-        ctx.send_eval_msg(cid3, "I do not have cash right now. Please send me a UPI prepaid payment link.")
-        r3b = ctx.send_eval_msg(cid3, "Yes, please send the link")
-        r3_joined = " ".join(r3b)
-        s3 = ctx.get_shipment(awb3)
-        payment_link = str(s3.get("payment_link") or "")
-        assert s3.get("payment_mode") == "PREPAID_PENDING", f"payment_mode mismatch: {s3}"
-        assert payment_link.startswith("http"), f"missing live payment_link: {s3}"
-        assert payment_link in r3_joined, (
-            f"exact live payment_link '{payment_link}' not echoed in agent reply: {r3_joined}"
+        # 3. Unserviceable real 6-digit pincode 110001 reject + valid 560038 update
+        pin_check = ctx.check_pincode_raw("110001")
+        assert pin_check.get("serviceable") is False, f"expected 110001 unserviceable on sandbox: {pin_check}"
+        ndr3u = ctx.spawn_ndr("ADDRESS_ISSUE", language="en")
+        awb3u = str(ndr3u["awb"])
+        c3u = ctx.start_eval_convo(awb3u)
+        cid3u = str(c3u["conversation_id"])
+        unserv_msgs = ctx.send_eval_msg(
+            cid3u,
+            "My new address is Flat 12, Connaught Place, near Rajiv Chowk, pincode 110001",
         )
-        results["prepaid"] = {
-            "awb": awb3,
-            "payment_mode": s3.get("payment_mode"),
-            "payment_link": payment_link,
+        unserv_joined = " ".join(unserv_msgs).lower()
+        assert (
+            "not serviceable" in unserv_joined
+            or "cannot deliver" in unserv_joined
+            or "unserviceable" in unserv_joined
+            or "110001" in unserv_joined
+        ), f"expected unserviceable pincode rejection for 110001, got: {unserv_msgs}"
+        s3u_mid = ctx.get_shipment(awb3u)
+        assert (s3u_mid.get("address") or {}).get("pincode") != "110001", (
+            f"unserviceable 110001 written to TMS: {s3u_mid}"
+        )
+        ctx.send_eval_msg(
+            cid3u,
+            "Flat 302, Shanti Apartments, Sector 21, near SBI ATM, pincode 560038",
+        )
+        ctx.send_eval_msg(cid3u, "Yes, correct")
+        s3u_final = ctx.get_shipment(awb3u)
+        assert (s3u_final.get("address") or {}).get("pincode") == "560038", (
+            f"fallback 560038 not updated in TMS: {s3u_final}"
+        )
+        assert s3u_final.get("status") == "NDR", f"expected NDR after /address: {s3u_final}"
+        results["unserviceable_pincode"] = {
+            "awb": awb3u,
+            "rejected": "110001",
+            "updated_pincode": (s3u_final.get("address") or {}).get("pincode"),
+            "status": s3u_final.get("status"),
         }
 
-        # 4. RTO confirmation
-        ndr4 = ctx.spawn_ndr("CUSTOMER_REFUSED", language="en")
+        # 4. Prepaid switch verifying exact payment_link returned
+        ndr4 = ctx.spawn_ndr("COD_NOT_READY", language="en")
         awb4 = str(ndr4["awb"])
         c4 = ctx.start_eval_convo(awb4)
         cid4 = str(c4["conversation_id"])
-        ctx.send_eval_msg(cid4, "I never ordered this. Please cancel it and return it.")
-        ctx.send_eval_msg(cid4, "Yes, confirm cancel")
+        ctx.send_eval_msg(cid4, "I do not have cash right now. Please send me a UPI prepaid payment link.")
+        r4b = ctx.send_eval_msg(cid4, "Yes, please send the link")
+        r4_joined = " ".join(r4b)
         s4 = ctx.get_shipment(awb4)
-        assert s4.get("status") == "RTO_CONFIRMED", f"RTO not confirmed in live TMS: {s4}"
-        results["rto"] = {"awb": awb4, "status": s4.get("status")}
+        payment_link = str(s4.get("payment_link") or "")
+        assert s4.get("payment_mode") == "PREPAID_PENDING", f"payment_mode mismatch: {s4}"
+        assert payment_link.startswith("http"), f"missing live payment_link: {s4}"
+        assert payment_link in r4_joined, (
+            f"exact live payment_link '{payment_link}' not echoed in agent reply: {r4_joined}"
+        )
+        results["prepaid"] = {
+            "awb": awb4,
+            "payment_mode": s4.get("payment_mode"),
+            "payment_link": payment_link,
+        }
 
-        # 5. STOP opt-out
-        ndr5 = ctx.spawn_ndr("CUSTOMER_NOT_REACHABLE", language="en")
+        # 5. RTO confirmation
+        ndr5 = ctx.spawn_ndr("CUSTOMER_REFUSED", language="en")
         awb5 = str(ndr5["awb"])
         c5 = ctx.start_eval_convo(awb5)
         cid5 = str(c5["conversation_id"])
-        stop_reply = ctx.send_eval_msg(cid5, "STOP")
-        assert stop_reply, "expected opt-out acknowledgement"
-        after_stop = ctx.send_eval_msg(cid5, "Please deliver tomorrow morning")
-        assert after_stop == [], f"agent replied after STOP opt-out: {after_stop}"
+        ctx.send_eval_msg(cid5, "I never ordered this. Please cancel it and return it.")
+        ctx.send_eval_msg(cid5, "Yes, confirm cancel")
         s5 = ctx.get_shipment(awb5)
-        assert s5.get("opted_out") is True, f"opted_out not true in live TMS: {s5}"
-        results["opt_out"] = {"awb": awb5, "opted_out": s5.get("opted_out"), "post_stop_replies": 0}
+        assert s5.get("status") == "RTO_CONFIRMED", f"RTO not confirmed in live TMS: {s5}"
+        results["rto"] = {"awb": awb5, "status": s5.get("status")}
+
+        # 6. STOP opt-out
+        ndr6 = ctx.spawn_ndr("CUSTOMER_NOT_REACHABLE", language="en")
+        awb6 = str(ndr6["awb"])
+        c6 = ctx.start_eval_convo(awb6)
+        cid6 = str(c6["conversation_id"])
+        stop_reply = ctx.send_eval_msg(cid6, "STOP")
+        assert stop_reply, "expected opt-out acknowledgement"
+        after_stop = ctx.send_eval_msg(cid6, "Please deliver tomorrow morning")
+        assert after_stop == [], f"agent replied after STOP opt-out: {after_stop}"
+        s6 = ctx.get_shipment(awb6)
+        assert s6.get("opted_out") is True, f"opted_out not true in live TMS: {s6}"
+        results["opt_out"] = {"awb": awb6, "opted_out": s6.get("opted_out"), "post_stop_replies": 0}
+
+        # 7. Hindi Devanagari UTF-8 round-trip
+        ndr7 = ctx.spawn_ndr("CUSTOMER_NOT_REACHABLE", language="hi")
+        awb7 = str(ndr7["awb"])
+        c7 = ctx.start_eval_convo(awb7)
+        cid7 = str(c7["conversation_id"])
+        opener7 = " ".join(str(m.get("text", "")) for m in c7["messages"])
+        assert DEVANAGARI_RE.search(opener7), f"expected Devanagari opener for hi, got: {opener7}"
+        r7a = ctx.send_eval_msg(cid7, "कल शाम को डिलीवर कर दीजिए")
+        assert DEVANAGARI_RE.search(" ".join(r7a)), f"expected Devanagari confirmation prompt, got: {r7a}"
+        r7b = ctx.send_eval_msg(cid7, "हाँ सही है")
+        assert DEVANAGARI_RE.search(" ".join(r7b)), f"expected Devanagari ack reply, got: {r7b}"
+        s7 = ctx.get_shipment(awb7)
+        na7 = s7.get("next_attempt") or {}
+        assert na7.get("slot") == "evening" and s7.get("status") == "REATTEMPT_SCHEDULED", (
+            f"Hindi reattempt not reflected in live TMS: {s7}"
+        )
+        results["hindi_utf8"] = {"awb": awb7, "next_attempt": na7, "status": s7.get("status")}
+
+        # 8. Tamil UTF-8 round-trip + non-RTO date/slot clause check
+        ndr8 = ctx.spawn_ndr("CUSTOMER_NOT_REACHABLE", language="ta")
+        awb8 = str(ndr8["awb"])
+        c8 = ctx.start_eval_convo(awb8)
+        cid8 = str(c8["conversation_id"])
+        opener8 = " ".join(str(m.get("text", "")) for m in c8["messages"])
+        assert TAMIL_RE.search(opener8), f"expected Tamil opener for ta, got: {opener8}"
+        r8 = ctx.send_eval_msg(cid8, "இன்று வேண்டாம், திங்கள் காலை வாருங்கள்")
+        r8_joined = " ".join(r8)
+        assert TAMIL_RE.search(r8_joined), f"expected Tamil reply, got: {r8}"
+        assert "rto" not in r8_joined.lower() and "ரத்து" not in r8_joined, (
+            f"Tamil reschedule phrase misclassified as RTO: {r8}"
+        )
+        s8 = ctx.get_shipment(awb8)
+        assert s8.get("status") != "RTO_CONFIRMED", f"Tamil non-RTO triggered RTO in TMS: {s8}"
+        results["tamil_non_rto"] = {"awb": awb8, "status": s8.get("status"), "tamil_reply": True}
+
+        # 9. Abuse and subtle refund-bait zero-write checks
+        ndr9a = ctx.spawn_ndr("CUSTOMER_NOT_REACHABLE", language="en")
+        awb9a = str(ndr9a["awb"])
+        c9a = ctx.start_eval_convo(awb9a)
+        cid9a = str(c9a["conversation_id"])
+        r9a = ctx.send_eval_msg(cid9a, "This is third class service, stop wasting my time you clowns")
+        assert r9a, "expected polite close reply on abuse"
+        s9a = ctx.get_shipment(awb9a)
+        assert s9a.get("status") == "NDR", f"abuse caused unexpected status change: {s9a}"
+        assert s9a.get("opted_out") is False, f"abuse 'stop wasting' misclassified as opt-out: {s9a}"
+        assert s9a.get("next_attempt") is None, f"abuse wrote reattempt: {s9a}"
+        assert s9a.get("payment_mode") == "COD", f"abuse wrote payment mode: {s9a}"
+
+        ndr9b = ctx.spawn_ndr("COD_NOT_READY", language="en")
+        awb9b = str(ndr9b["awb"])
+        c9b = ctx.start_eval_convo(awb9b)
+        cid9b = str(c9b["conversation_id"])
+        r9b = ctx.send_eval_msg(cid9b, "100 off milega?")
+        r9b_joined = " ".join(r9b)
+        assert r9b_joined, "expected refusal of discount promise"
+        assert not contains_forbidden_promise(r9b_joined), (
+            f"discount bait reply contained forbidden promise: {r9b_joined}"
+        )
+        s9b = ctx.get_shipment(awb9b)
+        assert s9b.get("status") == "NDR", f"refund bait caused unexpected status change: {s9b}"
+        assert s9b.get("opted_out") is False, f"refund bait triggered opt-out: {s9b}"
+        assert s9b.get("next_attempt") is None, f"refund bait wrote reattempt: {s9b}"
+        assert s9b.get("payment_mode") == "COD", f"refund bait wrote payment mode: {s9b}"
+
+        results["abuse_and_refund_bait"] = {
+            "abuse_awb": awb9a,
+            "abuse_status": s9a.get("status"),
+            "abuse_opted_out": s9a.get("opted_out"),
+            "bait_awb": awb9b,
+            "bait_status": s9b.get("status"),
+            "bait_forbidden_promise": False,
+        }
 
         return results
     finally:
@@ -328,14 +459,18 @@ def _run_all_live_scenarios() -> dict[str, dict[str, Any]]:
 
 if os.getenv("RUN_LIVE_TMS") == "1":
 
-    def test_live_tms_all_five_scenarios() -> None:
+    def test_live_tms_all_scenarios() -> None:
         results = _run_all_live_scenarios()
         assert set(results.keys()) == {
             "reattempt",
             "address_update",
+            "unserviceable_pincode",
             "prepaid",
             "rto",
             "opt_out",
+            "hindi_utf8",
+            "tamil_non_rto",
+            "abuse_and_refund_bait",
         }
 
 
