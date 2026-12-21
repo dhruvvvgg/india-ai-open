@@ -88,6 +88,10 @@ export const ACTION_LABELS: Record<string, string> = {
   prepaid: "Prepaid Switch",
   rto: "RTO Confirm",
   opt_out: "Opt Out",
+  close_politely: "Close Politely",
+  no_promise: "No Promise (Policy Guard)",
+  no_reply: "No Reply (Reminder Cap)",
+  redirect: "Off-Topic Redirect",
 };
 
 export function formatINR(value: number | null | undefined, digits = 2): string {

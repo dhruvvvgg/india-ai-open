@@ -320,7 +320,7 @@ export function VoiceCallModal({
               type="button"
               onClick={handleClose}
               aria-label="Close voice modal"
-              className="control-btn h-7 w-7 p-0"
+              className="inline-flex h-7 w-7 items-center justify-center rounded-md border border-border bg-surface text-ink hover:bg-surface-subtle"
             >
               <X size={14} />
             </button>

@@ -136,10 +136,10 @@ test.describe("Dellivery NDR Rescue Console E2E", () => {
     }
     await expect(page.locator("[data-testid='operator-panel']")).toBeVisible({ timeout: 10000 });
 
-    const replyText = "Operator check-in: delivery team updated.";
+    const replyText = `Operator check-in (${test.info().project.name}): delivery updated.`;
     await page.fill("[data-testid='operator-reply-input']", replyText);
     await page.click("[data-testid='operator-reply-send']");
-    await expect(page.getByText(replyText)).toBeVisible({ timeout: 10000 });
+    await expect(page.getByText(replyText).first()).toBeVisible({ timeout: 10000 });
 
     // Switch to Timeline and Outbox tabs
     await page.getByRole("button", { name: /Timeline/ }).click();
@@ -188,8 +188,8 @@ test.describe("Dellivery NDR Rescue Console E2E", () => {
     await expect(page.getByText("gpt-6.3-astra")).toBeVisible();
     await expect(page.getByText("gpt-6-luna")).toBeVisible();
     await expect(page.getByText(/Cost per Rescued Shipment/i)).toBeVisible();
-    await expect(page.getByText(/0\.115/)).toBeVisible();
-    await expect(page.getByText(/0\.80/)).toBeVisible();
+    await expect(page.getByText(/0\.115/).first()).toBeVisible();
+    await expect(page.getByText(/0\.80/).first()).toBeVisible();
     await expect(page.getByText(/Interactive RTO Savings Calculator/i)).toBeVisible();
   });
 });

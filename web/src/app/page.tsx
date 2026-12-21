@@ -957,7 +957,7 @@ export default function ControlTowerPage() {
               <button
                 type="button"
                 onClick={() => setShowSyncModal(false)}
-                className="control-btn h-7 w-7 p-0"
+                className="inline-flex h-7 w-7 items-center justify-center rounded-md border border-border bg-surface text-ink hover:bg-surface-subtle"
                 aria-label="Close sync modal"
               >
                 <X size={14} />

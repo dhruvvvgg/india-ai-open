@@ -18,10 +18,10 @@ import type { HealthResponse } from "@/lib/types";
 import { useTheme } from "./ThemeProvider";
 
 const NAV_ITEMS = [
-  { href: "/", label: "Control Tower", icon: SquaresFour },
-  { href: "/chat/", label: "Chat & Voice", icon: ChatCircleText },
-  { href: "/brands/", label: "Brand Policy", icon: SlidersHorizontal },
-  { href: "/analytics/", label: "Eval & Economics", icon: ChartBar },
+  { href: "/", label: "Control Tower", mobileLabel: "Tower", icon: SquaresFour },
+  { href: "/chat/", label: "Chat & Voice", mobileLabel: "Chat", icon: ChatCircleText },
+  { href: "/brands/", label: "Brand Policy", mobileLabel: "Brands", icon: SlidersHorizontal },
+  { href: "/analytics/", label: "Eval & Economics", mobileLabel: "Eval", icon: ChartBar },
 ];
 
 export function AppShell({ children }: { children: React.ReactNode }) {
@@ -109,18 +109,18 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               type="button"
               onClick={toggleTheme}
               aria-label={theme === "light" ? "Switch to dark theme" : "Switch to light theme"}
-              className="control-btn h-8 w-8 p-0"
+              className="inline-flex h-8 w-8 items-center justify-center rounded-md border border-border bg-surface text-ink transition-colors hover:bg-surface-subtle"
               title={theme === "light" ? "Dark mode" : "Light mode"}
             >
-              {theme === "light" ? <Moon size={15} /> : <Sun size={15} />}
+              {theme === "light" ? <Moon size={16} /> : <Sun size={16} />}
             </button>
           </div>
         </div>
 
-        {/* Mobile navigation row */}
+        {/* Mobile navigation row fitting all 4 routes cleanly inside 390px */}
         <nav
           aria-label="Mobile navigation"
-          className="flex items-center gap-1 overflow-x-auto border-t border-border bg-surface px-2 py-1.5 md:hidden"
+          className="grid grid-cols-4 gap-1 border-t border-border bg-surface px-2 py-1.5 md:hidden"
         >
           {NAV_ITEMS.map((item) => {
             const Icon = item.icon;
@@ -129,14 +129,14 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               <Link
                 key={item.href}
                 href={item.href}
-                className={`inline-flex shrink-0 items-center gap-1.5 rounded-md px-2.5 py-1 text-[11px] font-medium ${
+                className={`inline-flex items-center justify-center gap-1 rounded-md px-2 py-1.5 text-[11px] font-medium ${
                   active
                     ? "bg-accent-soft text-accent-text border border-accent-border"
                     : "border border-transparent text-ink-muted hover:bg-surface-subtle"
                 }`}
               >
                 <Icon size={14} weight={active ? "bold" : "regular"} />
-                {item.label}
+                {item.mobileLabel}
               </Link>
             );
           })}
