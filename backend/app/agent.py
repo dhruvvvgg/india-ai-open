@@ -666,6 +666,10 @@ def _execute_confirmed_action(
     details: dict[str, Any] = dict(pending)
     tms_resp: dict[str, Any] = {}
 
+    if tms_client is not None:
+        conv.pii_vault_json = vault.to_json()
+        session.commit()
+
     if action_type == "reattempt":
         date_iso = str(pending.get("date"))
         slot = str(pending.get("slot") or "afternoon")
@@ -762,6 +766,8 @@ def _handle_address_candidate(
     if malformed_pincode and not pincode:
         # Validate locally / via TMS client (0 HTTP calls for malformed pincodes)
         if tms_client is not None:
+            conv.pii_vault_json = vault.to_json()
+            session.commit()
             tms_client.check_pincode(malformed_pincode)
         draft = {
             "type": "address_draft",
@@ -787,6 +793,8 @@ def _handle_address_candidate(
 
     if pincode:
         if tms_client is not None:
+            conv.pii_vault_json = vault.to_json()
+            session.commit()
             pin_check = tms_client.check_pincode(pincode)
             if not pin_check.get("serviceable"):
                 draft = {
@@ -930,6 +938,8 @@ def handle_customer_message(
         conv.state = "CLOSED"
         conv.pending_action_json = None
         conv.resolved_at = now_utc()
+        conv.pii_vault_json = vault.to_json()
+        session.commit()
         if tms_client is not None:
             try:
                 tms_client.opt_out(conv.awb, conversation_id=conv.id)

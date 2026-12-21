@@ -300,3 +300,32 @@ def test_reminders_cap_at_one_and_voice_escalation_attempt_two():
         rv0 = handle_voice_input(session, s4["conversation_id"], dtmf="0", tms_client=tms)
         assert rv0["status"] == "NEEDS_OPS"
         assert rv0["outcome"] == "HUMAN_HANDOFF"
+
+
+def test_file_sqlite_no_deadlock_with_tms_client(tmp_path):
+    """Regression test: agent must commit before TMSClient opens a second writer session on file SQLite."""
+    db_file = tmp_path / "lock_check.db"
+    configure_database(f"sqlite:///{db_file}", create_tables=True)
+    sf = get_session_factory()
+    tms, calls = _make_mock_tms(sf)
+
+    with sf() as session:
+        # 1. Address update (check_pincode + update_address)
+        s_addr = start_conversation(session, _sample_ndr("DLV_LOCK_A", "ADDRESS_ISSUE", "Pincode mismatch", city="Mumbai"), tms_client=tms)
+        cid_a = s_addr["conversation_id"]
+        handle_customer_message(session, cid_a, "Address galat hai. Flat 302, Shanti Apartments, Sector 21, SBI ATM ke paas, pincode 40002", tms_client=tms)
+        handle_customer_message(session, cid_a, "Sorry, 400021 hai", tms_client=tms)
+        res_a = handle_customer_message(session, cid_a, "Haan sahi hai", tms_client=tms)
+        assert res_a["action_executed"] == "address_update"
+
+        # 2. Opt-out (tms_client.opt_out)
+        s_opt = start_conversation(session, _sample_ndr("DLV_LOCK_O"), tms_client=tms)
+        res_o = handle_customer_message(session, s_opt["conversation_id"], "STOP", tms_client=tms)
+        assert res_o["status"] == "OPTED_OUT"
+
+        # 3. Reattempt confirm
+        s_re = start_conversation(session, _sample_ndr("DLV_LOCK_R"), tms_client=tms)
+        handle_customer_message(session, s_re["conversation_id"], "Deliver tomorrow morning", tms_client=tms)
+        res_r = handle_customer_message(session, s_re["conversation_id"], "Yes, correct", tms_client=tms)
+        assert res_r["action_executed"] == "reattempt"
+        assert any(c[1].endswith("/reattempt") for c in calls)
