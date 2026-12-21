@@ -1,0 +1,1025 @@
+"use client";
+
+import React, { useCallback, useEffect, useMemo, useState } from "react";
+import Link from "next/link";
+import {
+  ArrowClockwise,
+  ArrowsLeftRight,
+  BellRinging,
+  ChatCircleText,
+  CheckCircle,
+  Clock,
+  Eye,
+  EyeSlash,
+  Gauge,
+  Key,
+  MagnifyingGlass,
+  PaperPlaneRight,
+  PhoneCall,
+  ShieldCheck,
+  UserSwitch,
+  Warning,
+  X,
+} from "@phosphor-icons/react";
+import { api, type ConversationFilterParams } from "@/lib/api";
+import type { ConversationDetail, ConversationSummary, MetricsResponse } from "@/lib/types";
+import {
+  ALL_BRANDS,
+  ALL_CITIES,
+  ALL_LANGUAGES,
+  ALL_REASONS,
+  formatAgeHours,
+  formatINR,
+  formatINRWhole,
+  formatIST,
+  formatUSD,
+  LANGUAGE_LABELS,
+  maskName,
+  maskPhone,
+  REASON_LABELS,
+} from "@/lib/format";
+import {
+  AttemptBadge,
+  LanguageBadge,
+  OutboxStatusBadge,
+  ReasonBadge,
+  StatusBadge,
+} from "@/components/Badges";
+import { WhatsAppThread } from "@/components/WhatsAppThread";
+import { VoiceCallModal } from "@/components/VoiceCallModal";
+import { useToast } from "@/components/Toast";
+
+type DetailTab = "conversation" | "timeline" | "outbox";
+
+function computeUrgencyScore(c: ConversationSummary): number {
+  if (typeof c.urgency_score === "number") return c.urgency_score;
+  const attemptWeight = c.attempt_no >= 2 ? 100000 : 0;
+  const ref = c.sla_due_at || c.attempted_at || c.created_at;
+  const ageMin = ref ? Math.max(0, (Date.now() - new Date(ref).getTime()) / 60000) : 0;
+  return attemptWeight + Math.min(ageMin, 50000);
+}
+
+export default function ControlTowerPage() {
+  const { pushToast } = useToast();
+
+  const [metrics, setMetrics] = useState<MetricsResponse | null>(null);
+  const [conversations, setConversations] = useState<ConversationSummary[]>([]);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [detail, setDetail] = useState<ConversationDetail | null>(null);
+  const [activeTab, setActiveTab] = useState<DetailTab>("conversation");
+  const [unmaskPII, setUnmaskPII] = useState(false);
+
+  const [loadingList, setLoadingList] = useState(true);
+  const [loadingDetail, setLoadingDetail] = useState(false);
+  const [syncing, setSyncing] = useState(false);
+  const [showSyncModal, setShowSyncModal] = useState(false);
+  const [syncApiKey, setSyncApiKey] = useState("");
+  const [syncLimit, setSyncLimit] = useState(25);
+
+  const [voiceModalOpen, setVoiceModalOpen] = useState(false);
+
+  // Filters
+  const [search, setSearch] = useState("");
+  const [filterStatus, setFilterStatus] = useState("all");
+  const [filterReason, setFilterReason] = useState("all");
+  const [filterBrand, setFilterBrand] = useState("all");
+  const [filterCity, setFilterCity] = useState("all");
+  const [filterLang, setFilterLang] = useState("all");
+  const [filterAttempt, setFilterAttempt] = useState("all");
+
+  // Operator controls
+  const [opReply, setOpReply] = useState("");
+  const [sendingOp, setSendingOp] = useState(false);
+  const [manualActionType, setManualActionType] = useState("reattempt");
+  const [manualDate, setManualDate] = useState(() => {
+    const d = new Date(Date.now() + 86400000);
+    if (d.getDay() === 0) d.setDate(d.getDate() + 1);
+    return d.toISOString().slice(0, 10);
+  });
+  const [manualSlot, setManualSlot] = useState("morning");
+  const [manualLine1, setManualLine1] = useState("");
+  const [manualLandmark, setManualLandmark] = useState("");
+  const [manualPincode, setManualPincode] = useState("");
+  const [manualRtoReason, setManualRtoReason] = useState("CUSTOMER_REFUSED");
+  const [submittingAction, setSubmittingAction] = useState(false);
+
+  const loadMetrics = useCallback(async () => {
+    try {
+      const m = await api.metrics();
+      setMetrics(m);
+    } catch {
+      // Metrics errors keep existing state cleanly
+    }
+  }, []);
+
+  const loadConversations = useCallback(async () => {
+    setLoadingList(true);
+    try {
+      const params: ConversationFilterParams = {
+        status: filterStatus,
+        reason_code: filterReason,
+        brand: filterBrand,
+        city: filterCity,
+        language: filterLang,
+        attempt_no: filterAttempt,
+        search: search.trim() || undefined,
+      };
+      const rows = await api.listConversations(params);
+      const sorted = [...rows].sort((a, b) => computeUrgencyScore(b) - computeUrgencyScore(a));
+      setConversations(sorted);
+      setSelectedId((prev) => {
+        if (prev && sorted.some((r) => r.id === prev)) return prev;
+        return sorted[0]?.id ?? null;
+      });
+    } catch (err) {
+      pushToast("error", err instanceof Error ? err.message : "Failed to load NDR queue.");
+    } finally {
+      setLoadingList(false);
+    }
+  }, [filterAttempt, filterBrand, filterCity, filterLang, filterReason, filterStatus, pushToast, search]);
+
+  const loadDetail = useCallback(
+    async (id: string, unmask: boolean) => {
+      setLoadingDetail(true);
+      try {
+        const data = await api.getConversation(id, unmask);
+        setDetail(data);
+        setManualLine1(data.address?.line1 || "");
+        setManualLandmark(data.address?.landmark || "");
+        setManualPincode(data.address?.pincode || data.pincode || "");
+      } catch (err) {
+        pushToast("error", err instanceof Error ? err.message : "Failed to load conversation detail.");
+      } finally {
+        setLoadingDetail(false);
+      }
+    },
+    [pushToast]
+  );
+
+  useEffect(() => {
+    void loadMetrics();
+  }, [loadMetrics]);
+
+  useEffect(() => {
+    void loadConversations();
+  }, [loadConversations]);
+
+  useEffect(() => {
+    if (selectedId) {
+      void loadDetail(selectedId, unmaskPII);
+    } else {
+      setDetail(null);
+    }
+  }, [selectedId, unmaskPII, loadDetail]);
+
+  const refreshAll = useCallback(async () => {
+    await Promise.all([loadMetrics(), loadConversations()]);
+    if (selectedId) {
+      await loadDetail(selectedId, unmaskPII);
+    }
+  }, [loadConversations, loadDetail, loadMetrics, selectedId, unmaskPII]);
+
+  const handleSync = async () => {
+    setSyncing(true);
+    try {
+      const payload: { tms_api_key?: string; limit?: number } = { limit: syncLimit };
+      if (syncApiKey.trim()) payload.tms_api_key = syncApiKey.trim();
+      const res = await api.syncTms(payload);
+      const count = res.synced ?? res.created ?? 0;
+      pushToast("success", `Synced ${count} NDR record(s) from TMS.`);
+      setShowSyncModal(false);
+      setSyncApiKey("");
+      await refreshAll();
+    } catch (err) {
+      pushToast("error", err instanceof Error ? err.message : "TMS sync failed.");
+    } finally {
+      setSyncing(false);
+    }
+  };
+
+  const handleTakeover = async () => {
+    if (!detail) return;
+    const next = !detail.taken_over;
+    try {
+      await api.takeover(detail.id, next, "Ops Lead");
+      pushToast("success", next ? "Human takeover enabled. Bot paused." : "Returned conversation to AI bot.");
+      await refreshAll();
+    } catch (err) {
+      pushToast("error", err instanceof Error ? err.message : "Failed to toggle takeover.");
+    }
+  };
+
+  const handleOperatorReply = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!detail || !opReply.trim()) return;
+    setSendingOp(true);
+    try {
+      await api.operatorReply(detail.id, opReply.trim(), "Ops Lead");
+      setOpReply("");
+      pushToast("success", "Operator reply sent.");
+      await loadDetail(detail.id, unmaskPII);
+      await loadConversations();
+    } catch (err) {
+      pushToast("error", err instanceof Error ? err.message : "Failed to send operator reply.");
+    } finally {
+      setSendingOp(false);
+    }
+  };
+
+  const handleManualAction = async () => {
+    if (!detail) return;
+    setSubmittingAction(true);
+    try {
+      let payload: Record<string, unknown> = {};
+      if (manualActionType === "reattempt") {
+        payload = { date: manualDate, slot: manualSlot };
+      } else if (manualActionType === "address_update") {
+        payload = { line1: manualLine1, landmark: manualLandmark, pincode: manualPincode };
+      } else if (manualActionType === "prepaid") {
+        payload = { mode: "prepaid" };
+      } else if (manualActionType === "rto") {
+        payload = { reason: manualRtoReason };
+      } else if (manualActionType === "opt_out") {
+        payload = { reason: "ops_manual_opt_out" };
+      }
+      await api.manualAction(detail.id, manualActionType, payload);
+      pushToast("success", `Manual action "${manualActionType}" submitted to TMS outbox.`);
+      await refreshAll();
+    } catch (err) {
+      pushToast("error", err instanceof Error ? err.message : "Manual TMS action failed.");
+    } finally {
+      setSubmittingAction(false);
+    }
+  };
+
+  const handleTriggerReminder = async () => {
+    if (!detail) return;
+    try {
+      await api.triggerReminder(detail.id);
+      pushToast("success", "Reminder step executed.");
+      await refreshAll();
+    } catch (err) {
+      pushToast("error", err instanceof Error ? err.message : "Reminder action failed.");
+    }
+  };
+
+  const clearFilters = () => {
+    setSearch("");
+    setFilterStatus("all");
+    setFilterReason("all");
+    setFilterBrand("all");
+    setFilterCity("all");
+    setFilterLang("all");
+    setFilterAttempt("all");
+  };
+
+  const hasActiveFilters = useMemo(
+    () =>
+      search.trim() !== "" ||
+      filterStatus !== "all" ||
+      filterReason !== "all" ||
+      filterBrand !== "all" ||
+      filterCity !== "all" ||
+      filterLang !== "all" ||
+      filterAttempt !== "all",
+    [filterAttempt, filterBrand, filterCity, filterLang, filterReason, filterStatus, search]
+  );
+
+  const budgetPct = metrics ? Math.min(100, metrics.budget.pct_used) : 0;
+
+  return (
+    <div className="flex flex-col gap-3">
+      {/* Page toolbar */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h1 className="text-lg font-semibold tracking-tight text-ink">Ops Control Tower</h1>
+          <p className="text-xs text-ink-subtle">
+            Live NDR rescue queue ordered by attempt urgency and SLA age, with TMS idempotency outbox.
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <button type="button" onClick={() => void refreshAll()} className="control-btn">
+            <ArrowClockwise size={14} />
+            Refresh
+          </button>
+          <button type="button" onClick={() => setShowSyncModal(true)} className="control-btn-primary">
+            <ArrowsLeftRight size={14} weight="bold" />
+            Sync NDRs from TMS
+          </button>
+        </div>
+      </div>
+
+      {/* Top compact KPI strip */}
+      <section aria-label="Operational KPIs" className="grid grid-cols-2 gap-2.5 sm:grid-cols-4 xl:grid-cols-8">
+        <div className="control-card px-3 py-2.5">
+          <div className="text-[10px] font-medium uppercase tracking-wider text-ink-subtle">Contacted</div>
+          <div className="mt-1 font-mono text-lg font-semibold tabular-nums text-ink">
+            {metrics ? metrics.total_contacted : "..."}
+          </div>
+          <div className="text-[10px] text-ink-subtle">{metrics ? `${metrics.active_count} active` : ""}</div>
+        </div>
+
+        <div className="control-card px-3 py-2.5">
+          <div className="text-[10px] font-medium uppercase tracking-wider text-ink-subtle">Resolved</div>
+          <div className="mt-1 font-mono text-lg font-semibold tabular-nums text-ink">
+            {metrics ? metrics.total_resolved : "..."}
+          </div>
+          <div className="text-[10px] text-ink-subtle">{metrics ? `${metrics.needs_ops_count} needs ops` : ""}</div>
+        </div>
+
+        <div className="control-card px-3 py-2.5">
+          <div className="text-[10px] font-medium uppercase tracking-wider text-ink-subtle">Rescued %</div>
+          <div className="mt-1 font-mono text-lg font-semibold tabular-nums text-emerald-700 dark:text-emerald-400">
+            {metrics ? `${metrics.rescued_pct.toFixed(1)}%` : "..."}
+          </div>
+          <div className="text-[10px] text-ink-subtle">{metrics ? `${metrics.rescued_count} rescued` : ""}</div>
+        </div>
+
+        <div className="control-card px-3 py-2.5">
+          <div className="text-[10px] font-medium uppercase tracking-wider text-ink-subtle">RTO %</div>
+          <div className="mt-1 font-mono text-lg font-semibold tabular-nums text-ink">
+            {metrics ? `${metrics.rto_pct.toFixed(1)}%` : "..."}
+          </div>
+          <div className="text-[10px] text-ink-subtle">{metrics ? `${metrics.rto_count} RTO` : ""}</div>
+        </div>
+
+        <div className="control-card px-3 py-2.5">
+          <div className="text-[10px] font-medium uppercase tracking-wider text-ink-subtle">Median Resolve</div>
+          <div className="mt-1 font-mono text-lg font-semibold tabular-nums text-ink">
+            {metrics
+              ? metrics.median_time_to_resolve_min !== null
+                ? `${metrics.median_time_to_resolve_min.toFixed(1)}m`
+                : "n/a"
+              : "..."}
+          </div>
+          <div className="text-[10px] text-ink-subtle">minutes</div>
+        </div>
+
+        <div className="control-card px-3 py-2.5">
+          <div className="text-[10px] font-medium uppercase tracking-wider text-ink-subtle">Human Takeover</div>
+          <div className="mt-1 font-mono text-lg font-semibold tabular-nums text-accent-text">
+            {metrics ? `${metrics.human_takeover_pct.toFixed(1)}%` : "..."}
+          </div>
+          <div className="text-[10px] text-ink-subtle">{metrics ? `${metrics.human_takeover_count} paused` : ""}</div>
+        </div>
+
+        <div className="control-card px-3 py-2.5">
+          <div className="text-[10px] font-medium uppercase tracking-wider text-ink-subtle">Cost / Rescued</div>
+          <div className="mt-1 font-mono text-lg font-semibold tabular-nums text-ink">
+            {metrics ? formatINR(metrics.cost.cost_per_rescued_inr, 2) : "..."}
+          </div>
+          <div className="text-[10px] text-ink-subtle">
+            cap {metrics ? formatINRWhole(metrics.cost.ceiling_inr) : "₹10"}
+          </div>
+        </div>
+
+        <div className="control-card px-3 py-2.5">
+          <div className="flex items-center justify-between text-[10px] font-medium uppercase tracking-wider text-ink-subtle">
+            <span>LLM Budget</span>
+            <Gauge size={12} />
+          </div>
+          <div className="mt-1 font-mono text-sm font-semibold tabular-nums text-ink">
+            {metrics ? `${formatUSD(metrics.budget.spent_usd, 3)} / ${formatUSD(metrics.budget.cap_usd, 2)}` : "..."}
+          </div>
+          <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-surface-subtle">
+            <div
+              className={`h-full transition-all ${
+                metrics?.budget.tripped
+                  ? "bg-red-600"
+                  : budgetPct > 75
+                    ? "bg-amber-500"
+                    : "bg-accent"
+              }`}
+              style={{ width: `${Math.max(2, budgetPct)}%` }}
+            />
+          </div>
+        </div>
+      </section>
+
+      {/* Main split workspace */}
+      <div className="grid grid-cols-1 gap-3 lg:grid-cols-12">
+        {/* Left NDR Queue */}
+        <section className="control-card flex flex-col lg:col-span-5 xl:col-span-4">
+          <div className="border-b border-border p-3">
+            <div className="relative">
+              <MagnifyingGlass
+                size={14}
+                className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-ink-subtle"
+              />
+              <input
+                type="text"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="Search AWB, customer, pincode, brand..."
+                aria-label="Search NDR queue"
+                className="control-input pl-8"
+              />
+            </div>
+
+            <div className="mt-2 grid grid-cols-2 gap-1.5 sm:grid-cols-3">
+              <select
+                value={filterStatus}
+                onChange={(e) => setFilterStatus(e.target.value)}
+                aria-label="Filter by status"
+                className="control-select"
+              >
+                <option value="all">All Status</option>
+                <option value="OPEN">Open</option>
+                <option value="PENDING_CONFIRM">Awaiting Confirm</option>
+                <option value="RESCHEDULED">Rescheduled</option>
+                <option value="ADDRESS_UPDATED">Address Updated</option>
+                <option value="PREPAID_PENDING">Prepaid Pending</option>
+                <option value="RTO_CONFIRMED">RTO Confirmed</option>
+                <option value="OPTED_OUT">Opted Out</option>
+                <option value="NEEDS_OPS">Needs Ops</option>
+              </select>
+
+              <select
+                value={filterReason}
+                onChange={(e) => setFilterReason(e.target.value)}
+                aria-label="Filter by reason code"
+                className="control-select"
+              >
+                <option value="all">All Reasons</option>
+                {ALL_REASONS.map((r) => (
+                  <option key={r} value={r}>
+                    {REASON_LABELS[r] || r}
+                  </option>
+                ))}
+              </select>
+
+              <select
+                value={filterAttempt}
+                onChange={(e) => setFilterAttempt(e.target.value)}
+                aria-label="Filter by attempt number"
+                className="control-select"
+              >
+                <option value="all">All Attempts</option>
+                <option value="2">Attempt 2 (Urgent)</option>
+                <option value="1">Attempt 1</option>
+              </select>
+
+              <select
+                value={filterBrand}
+                onChange={(e) => setFilterBrand(e.target.value)}
+                aria-label="Filter by brand"
+                className="control-select"
+              >
+                <option value="all">All Brands</option>
+                {ALL_BRANDS.filter((b) => b !== "default").map((b) => (
+                  <option key={b} value={b}>
+                    {b}
+                  </option>
+                ))}
+              </select>
+
+              <select
+                value={filterCity}
+                onChange={(e) => setFilterCity(e.target.value)}
+                aria-label="Filter by city"
+                className="control-select"
+              >
+                <option value="all">All Cities</option>
+                {ALL_CITIES.map((c) => (
+                  <option key={c} value={c}>
+                    {c}
+                  </option>
+                ))}
+              </select>
+
+              <select
+                value={filterLang}
+                onChange={(e) => setFilterLang(e.target.value)}
+                aria-label="Filter by language"
+                className="control-select"
+              >
+                <option value="all">All Languages</option>
+                {ALL_LANGUAGES.map((l) => (
+                  <option key={l} value={l}>
+                    {LANGUAGE_LABELS[l] || l}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="mt-2 flex items-center justify-between text-[11px] text-ink-subtle">
+              <span>{conversations.length} NDR case(s) sorted by urgency</span>
+              {hasActiveFilters && (
+                <button type="button" onClick={clearFilters} className="font-medium text-accent-text hover:underline">
+                  Clear filters
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div className="ops-scroll max-h-[580px] divide-y divide-border overflow-y-auto">
+            {loadingList ? (
+              <div className="p-6 text-center text-xs text-ink-subtle">Loading NDR queue...</div>
+            ) : conversations.length === 0 ? (
+              <div className="flex flex-col items-center justify-center gap-3 px-5 py-10 text-center">
+                <ShieldCheck size={28} className="text-ink-subtle" />
+                <div>
+                  <div className="text-sm font-medium text-ink">No NDR conversations yet</div>
+                  <p className="mt-1 text-xs text-ink-subtle">
+                    Sync live NDRs from the TMS sandbox or open the Chat &amp; Voice simulator to spawn a fresh sandbox NDR.
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center justify-center gap-2">
+                  <button type="button" onClick={() => setShowSyncModal(true)} className="control-btn-primary">
+                    Sync NDRs
+                  </button>
+                  <Link href="/chat/" className="control-btn">
+                    <ChatCircleText size={14} />
+                    Open Simulator
+                  </Link>
+                </div>
+              </div>
+            ) : (
+              conversations.map((item) => {
+                const selected = item.id === selectedId;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => setSelectedId(item.id)}
+                    data-testid={`queue-item-${item.awb}`}
+                    className={`w-full px-3 py-2.5 text-left transition-colors ${
+                      selected
+                        ? "border-l-2 border-l-accent bg-accent-soft/60"
+                        : "border-l-2 border-l-transparent hover:bg-surface-subtle"
+                    }`}
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="font-mono text-xs font-semibold text-ink">{item.awb}</span>
+                          <AttemptBadge attemptNo={item.attempt_no} />
+                          <LanguageBadge language={item.language} />
+                        </div>
+                        <div className="mt-0.5 truncate text-[11px] text-ink-muted">
+                          {item.brand} / {item.city || "India"} / {formatINRWhole(item.cod_amount)}
+                        </div>
+                      </div>
+                      <span className="shrink-0 font-mono text-[10px] tabular-nums text-ink-subtle">
+                        {formatAgeHours(item.attempted_at || item.created_at)}
+                      </span>
+                    </div>
+
+                    <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                      <StatusBadge status={item.status} takenOver={item.taken_over} />
+                      <ReasonBadge reason={item.reason_code} />
+                      {item.voice_queued && (
+                        <span className="inline-flex items-center gap-1 rounded border border-sla-amber-border bg-sla-amber-bg px-1.5 py-0.5 text-[10px] font-medium text-amber-800 dark:text-amber-300">
+                          <PhoneCall size={10} weight="bold" />
+                          Voice Queued
+                        </span>
+                      )}
+                    </div>
+                  </button>
+                );
+              })
+            )}
+          </div>
+        </section>
+
+        {/* Right Detail Panel */}
+        <section className="control-card flex min-h-[600px] flex-col lg:col-span-7 xl:col-span-8">
+          {!selectedId || (!detail && !loadingDetail) ? (
+            <div className="flex flex-1 flex-col items-center justify-center p-8 text-center">
+              <div className="text-sm font-medium text-ink">Select an NDR case</div>
+              <p className="mt-1 max-w-sm text-xs text-ink-subtle">
+                Inspect WhatsApp messages, merged TMS timeline events, idempotency outbox keys, or trigger human takeover and voice fallback.
+              </p>
+            </div>
+          ) : loadingDetail && !detail ? (
+            <div className="flex flex-1 items-center justify-center p-8 text-xs text-ink-subtle">
+              Loading shipment detail...
+            </div>
+          ) : detail ? (
+            <>
+              {/* Detail header */}
+              <div className="border-b border-border p-3.5">
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-mono text-sm font-bold text-ink">{detail.awb}</span>
+                      <AttemptBadge attemptNo={detail.attempt_no} />
+                      <StatusBadge status={detail.status} takenOver={detail.taken_over} />
+                      <ReasonBadge reason={detail.reason_code} />
+                      <LanguageBadge language={detail.language} />
+                    </div>
+                    <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-ink-muted">
+                      <span>
+                        <strong className="font-medium text-ink">
+                          {unmaskPII ? detail.customer_name : maskName(detail.customer_name)}
+                        </strong>{" "}
+                        <span className="font-mono text-[11px]">
+                          ({unmaskPII ? detail.customer_phone : maskPhone(detail.customer_phone)})
+                        </span>
+                      </span>
+                      <span className="text-border-strong">|</span>
+                      <span>{detail.brand}</span>
+                      <span className="text-border-strong">|</span>
+                      <span className="font-mono text-[11px]">
+                        {detail.payment_mode} {formatINRWhole(detail.cod_amount)}
+                      </span>
+                      <span className="text-border-strong">|</span>
+                      <span className="font-mono text-[11px]">
+                        {detail.city} {detail.pincode || ""}
+                      </span>
+                    </div>
+                    {detail.courier_remark && (
+                      <div className="mt-1 text-[11px] text-ink-subtle">
+                        Courier remark: <span className="text-ink-muted">{detail.courier_remark}</span>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Quick ops controls */}
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setUnmaskPII((v) => !v)}
+                      className="control-btn"
+                      data-testid="pii-toggle"
+                    >
+                      {unmaskPII ? <EyeSlash size={13} /> : <Eye size={13} />}
+                      {unmaskPII ? "Mask PII" : "Unmask PII"}
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => void handleTakeover()}
+                      data-testid="takeover-button"
+                      className={
+                        detail.taken_over
+                          ? "control-btn border-accent-border bg-accent-soft text-accent-text"
+                          : "control-btn"
+                      }
+                    >
+                      <UserSwitch size={13} weight="bold" />
+                      {detail.taken_over ? "Resume Bot" : "Human Takeover"}
+                    </button>
+
+                    <button type="button" onClick={() => void handleTriggerReminder()} className="control-btn">
+                      <BellRinging size={13} />
+                      Trigger Reminder
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setVoiceModalOpen(true)}
+                      data-testid="launch-voice-button"
+                      className="control-btn-primary"
+                    >
+                      <PhoneCall size={13} weight="bold" />
+                      Launch Voice Call
+                    </button>
+                  </div>
+                </div>
+
+                {/* Tabs */}
+                <div className="mt-3 flex items-center gap-1 border-t border-border pt-2.5">
+                  {[
+                    { id: "conversation", label: `Conversation (${detail.messages.length})` },
+                    { id: "timeline", label: `Timeline (${detail.timeline.length})` },
+                    { id: "outbox", label: `Idempotency Outbox (${detail.tms_actions.length})` },
+                  ].map((tab) => (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      onClick={() => setActiveTab(tab.id as DetailTab)}
+                      className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
+                        activeTab === tab.id
+                          ? "bg-accent-soft text-accent-text border border-accent-border"
+                          : "border border-transparent text-ink-muted hover:bg-surface-subtle"
+                      }`}
+                    >
+                      {tab.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Tab content */}
+              <div className="flex flex-1 flex-col gap-3 p-3.5">
+                {activeTab === "conversation" && (
+                  <>
+                    <div className="min-h-[300px] max-h-[420px] flex-1 overflow-hidden">
+                      <WhatsAppThread
+                        messages={detail.messages}
+                        fallbackPaymentLink={detail.payment_link}
+                        compact
+                      />
+                    </div>
+
+                    {detail.taken_over && (
+                      <div
+                        data-testid="operator-panel"
+                        className="rounded-md border border-accent-border bg-accent-soft/40 p-3"
+                      >
+                        <div className="mb-2 flex items-center justify-between text-xs font-semibold text-accent-text">
+                          <span className="inline-flex items-center gap-1.5">
+                            <UserSwitch size={14} weight="bold" />
+                            Human Takeover Active (AI Bot Paused)
+                          </span>
+                          <span className="font-mono text-[10px] text-ink-subtle">
+                            Operator: {detail.taken_over_by || "Ops Lead"}
+                          </span>
+                        </div>
+
+                        <form onSubmit={(e) => void handleOperatorReply(e)} className="flex gap-2">
+                          <input
+                            type="text"
+                            value={opReply}
+                            onChange={(e) => setOpReply(e.target.value)}
+                            placeholder="Write manual WhatsApp reply as Ops Lead..."
+                            data-testid="operator-reply-input"
+                            className="control-input flex-1"
+                          />
+                          <button
+                            type="submit"
+                            disabled={sendingOp || !opReply.trim()}
+                            data-testid="operator-reply-send"
+                            className="control-btn-primary shrink-0"
+                          >
+                            <PaperPlaneRight size={13} weight="bold" />
+                            Send Reply
+                          </button>
+                        </form>
+
+                        {/* Manual TMS action controls */}
+                        <div className="mt-3 border-t border-accent-border/60 pt-2.5">
+                          <div className="mb-1.5 text-[10px] font-semibold uppercase tracking-wider text-ink-subtle">
+                            Manual TMS Write-Back
+                          </div>
+                          <div className="grid grid-cols-1 gap-2 sm:grid-cols-12">
+                            <select
+                              value={manualActionType}
+                              onChange={(e) => setManualActionType(e.target.value)}
+                              className="control-select sm:col-span-3"
+                            >
+                              <option value="reattempt">Reattempt</option>
+                              <option value="address_update">Address Update</option>
+                              <option value="prepaid">Prepaid Switch</option>
+                              <option value="rto">RTO Confirm</option>
+                              <option value="opt_out">Opt Out</option>
+                            </select>
+
+                            {manualActionType === "reattempt" && (
+                              <>
+                                <input
+                                  type="date"
+                                  value={manualDate}
+                                  onChange={(e) => setManualDate(e.target.value)}
+                                  className="control-input sm:col-span-3"
+                                />
+                                <select
+                                  value={manualSlot}
+                                  onChange={(e) => setManualSlot(e.target.value)}
+                                  className="control-select sm:col-span-3"
+                                >
+                                  <option value="morning">Morning (9 AM to 12 PM)</option>
+                                  <option value="afternoon">Afternoon (12 PM to 4 PM)</option>
+                                  <option value="evening">Evening (4 PM to 8 PM)</option>
+                                </select>
+                              </>
+                            )}
+
+                            {manualActionType === "address_update" && (
+                              <>
+                                <input
+                                  type="text"
+                                  value={manualLine1}
+                                  onChange={(e) => setManualLine1(e.target.value)}
+                                  placeholder="Line 1"
+                                  className="control-input sm:col-span-3"
+                                />
+                                <input
+                                  type="text"
+                                  value={manualLandmark}
+                                  onChange={(e) => setManualLandmark(e.target.value)}
+                                  placeholder="Landmark"
+                                  className="control-input sm:col-span-2"
+                                />
+                                <input
+                                  type="text"
+                                  value={manualPincode}
+                                  onChange={(e) => setManualPincode(e.target.value)}
+                                  placeholder="6-digit PIN"
+                                  className="control-input font-mono sm:col-span-2"
+                                />
+                              </>
+                            )}
+
+                            {manualActionType === "rto" && (
+                              <input
+                                type="text"
+                                value={manualRtoReason}
+                                onChange={(e) => setManualRtoReason(e.target.value)}
+                                placeholder="RTO reason"
+                                className="control-input sm:col-span-6"
+                              />
+                            )}
+
+                            {(manualActionType === "prepaid" || manualActionType === "opt_out") && (
+                              <div className="flex items-center text-[11px] text-ink-muted sm:col-span-6">
+                                {manualActionType === "prepaid"
+                                  ? "Calls POST /v1/shipments/{awb}/payment-mode idempotently."
+                                  : "Marks customer opted out and blocks future outreach."}
+                              </div>
+                            )}
+
+                            <button
+                              type="button"
+                              disabled={submittingAction}
+                              onClick={() => void handleManualAction()}
+                              className="control-btn-primary sm:col-span-2 sm:col-start-11"
+                            >
+                              Apply
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    )}
+                  </>
+                )}
+
+                {activeTab === "timeline" && (
+                  <div className="ops-scroll max-h-[480px] overflow-y-auto rounded-md border border-border bg-canvas p-3">
+                    {detail.timeline.length === 0 ? (
+                      <div className="py-8 text-center text-xs text-ink-subtle">No timeline events recorded.</div>
+                    ) : (
+                      <ol className="divide-y divide-border">
+                        {detail.timeline.map((ev, idx) => (
+                          <li key={ev.id ?? idx} className="flex flex-col gap-1 py-2.5 text-xs">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="flex items-center gap-2">
+                                <span
+                                  className={`rounded border px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase ${
+                                    ev.source === "tms"
+                                      ? "border-accent-border bg-accent-soft text-accent-text"
+                                      : "border-border bg-surface text-ink-muted"
+                                  }`}
+                                >
+                                  {ev.source}
+                                </span>
+                                <span className="font-mono text-[11px] font-medium text-ink">{ev.event_type}</span>
+                              </div>
+                              <span className="font-mono text-[10px] tabular-nums text-ink-subtle">
+                                {formatIST(ev.timestamp)}
+                              </span>
+                            </div>
+                            <p className="text-ink-muted">{ev.summary}</p>
+                            {ev.details && Object.keys(ev.details).length > 0 && (
+                              <pre className="overflow-x-auto rounded border border-border bg-surface p-2 font-mono text-[10px] text-ink-subtle">
+                                {JSON.stringify(ev.details, null, 2)}
+                              </pre>
+                            )}
+                          </li>
+                        ))}
+                      </ol>
+                    )}
+                    {detail.tms_sync_note && (
+                      <div className="mt-2 flex items-center gap-1.5 text-[11px] text-ink-subtle">
+                        <Clock size={12} />
+                        {detail.tms_sync_note}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {activeTab === "outbox" && (
+                  <div className="ops-scroll max-h-[480px] overflow-y-auto rounded-md border border-border bg-canvas p-3">
+                    {detail.tms_actions.length === 0 ? (
+                      <div className="py-8 text-center text-xs text-ink-subtle">
+                        No TMS write-back mutations in outbox yet.
+                      </div>
+                    ) : (
+                      <div className="flex flex-col gap-2.5">
+                        {detail.tms_actions.map((act, idx) => (
+                          <div key={act.id ?? idx} className="rounded-md border border-border bg-surface p-3 text-xs">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="flex items-center gap-2">
+                                <Key size={13} className="text-ink-subtle" />
+                                <span className="font-mono font-semibold text-ink">{act.action_type}</span>
+                                <OutboxStatusBadge status={act.status} />
+                              </div>
+                              <span className="font-mono text-[10px] text-ink-subtle">
+                                attempts: {act.attempts ?? 1} | {formatIST(act.updated_at || act.created_at)}
+                              </span>
+                            </div>
+                            <div className="mt-1.5 break-all font-mono text-[10px] text-ink-subtle">
+                              Idempotency-Key: {act.idempotency_key}
+                            </div>
+                            {act.last_error && (
+                              <div className="mt-1.5 flex items-center gap-1 text-[11px] text-red-700 dark:text-red-300">
+                                <Warning size={12} weight="bold" />
+                                {act.last_error}
+                              </div>
+                            )}
+                            <div className="mt-2 grid grid-cols-1 gap-2 md:grid-cols-2">
+                              <div>
+                                <div className="mb-1 text-[10px] font-semibold uppercase text-ink-subtle">Request</div>
+                                <pre className="max-h-28 overflow-auto rounded border border-border bg-surface-subtle p-2 font-mono text-[10px] text-ink">
+                                  {JSON.stringify(act.request_payload || {}, null, 2)}
+                                </pre>
+                              </div>
+                              <div>
+                                <div className="mb-1 text-[10px] font-semibold uppercase text-ink-subtle">Response</div>
+                                <pre className="max-h-28 overflow-auto rounded border border-border bg-surface-subtle p-2 font-mono text-[10px] text-ink">
+                                  {JSON.stringify(act.response_payload || {}, null, 2)}
+                                </pre>
+                              </div>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            </>
+          ) : null}
+        </section>
+      </div>
+
+      {/* Sync NDRs Modal */}
+      {showSyncModal && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4"
+          role="dialog"
+          aria-modal="true"
+        >
+          <div className="w-full max-w-md rounded-lg border border-border bg-surface shadow-xl">
+            <div className="flex items-center justify-between border-b border-border px-4 py-3">
+              <h2 className="text-sm font-semibold text-ink">Sync NDRs from TMS</h2>
+              <button
+                type="button"
+                onClick={() => setShowSyncModal(false)}
+                className="control-btn h-7 w-7 p-0"
+                aria-label="Close sync modal"
+              >
+                <X size={14} />
+              </button>
+            </div>
+            <div className="flex flex-col gap-3 p-4 text-xs">
+              <p className="text-ink-muted">
+                Pulls pending NDR events via paginated <code className="font-mono text-[11px]">GET /v1/ndr</code>. Leave the API key blank to use the server default <code className="font-mono text-[11px]">TMS_API_KEY</code>.
+              </p>
+              <label className="flex flex-col gap-1">
+                <span className="font-medium text-ink">TMS API Key (optional override)</span>
+                <input
+                  type="password"
+                  value={syncApiKey}
+                  onChange={(e) => setSyncApiKey(e.target.value)}
+                  placeholder="Optional tenant key (not stored in browser)"
+                  className="control-input font-mono"
+                />
+              </label>
+              <label className="flex flex-col gap-1">
+                <span className="font-medium text-ink">Max records to sync</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={200}
+                  value={syncLimit}
+                  onChange={(e) => setSyncLimit(Number(e.target.value) || 25)}
+                  className="control-input font-mono"
+                />
+              </label>
+            </div>
+            <div className="flex items-center justify-end gap-2 border-t border-border bg-surface-subtle px-4 py-2.5">
+              <button type="button" onClick={() => setShowSyncModal(false)} className="control-btn">
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={syncing}
+                onClick={() => void handleSync()}
+                className="control-btn-primary"
+              >
+                <CheckCircle size={13} weight="bold" />
+                {syncing ? "Syncing..." : "Run Sync"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Voice Call Modal */}
+      {detail && (
+        <VoiceCallModal
+          open={voiceModalOpen}
+          onClose={() => setVoiceModalOpen(false)}
+          conversationId={detail.id}
+          awb={detail.awb}
+          customerName={unmaskPII ? detail.customer_name : maskName(detail.customer_name)}
+          language={detail.language}
+          codAmount={detail.cod_amount}
+          onCallUpdated={() => void loadDetail(detail.id, unmaskPII)}
+        />
+      )}
+    </div>
+  );
+}

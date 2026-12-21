@@ -1,0 +1,115 @@
+@import "@fontsource/inter/400.css";
+@import "@fontsource/inter/500.css";
+@import "@fontsource/inter/600.css";
+@import "@fontsource/inter/700.css";
+@import "@fontsource/jetbrains-mono/400.css";
+@import "@fontsource/jetbrains-mono/500.css";
+@import "@fontsource/jetbrains-mono/600.css";
+
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --canvas: #F6F7F9;
+  --surface: #FFFFFF;
+  --surface-subtle: #F1F5F9;
+  --surface-elevated: #FFFFFF;
+  --border: #E2E8F0;
+  --border-strong: #CBD5E1;
+  --ink: #0F172A;
+  --ink-muted: #475569;
+  --ink-subtle: #64748B;
+  --accent-soft: #EFF6FF;
+  --accent-border: #BFDBFE;
+  --accent-text: #1D4ED8;
+  --wa-bubble: #E7FCE8;
+  --wa-bubble-border: #BBF7D0;
+  --wa-in: #FFFFFF;
+  --wa-bg: #EFEAE2;
+  --sla-amber-bg: #FFFBEB;
+  --sla-amber-border: #FDE68A;
+  --sla-red-bg: #FEF2F2;
+  --sla-red-border: #FECACA;
+}
+
+.dark {
+  --canvas: #0B0F17;
+  --surface: #111827;
+  --surface-subtle: #1E293B;
+  --surface-elevated: #172033;
+  --border: #1E293B;
+  --border-strong: #334155;
+  --ink: #F1F5F9;
+  --ink-muted: #CBD5E1;
+  --ink-subtle: #94A3B8;
+  --accent-soft: #172554;
+  --accent-border: #1E40AF;
+  --accent-text: #93C5FD;
+  --wa-bubble: #064E3B;
+  --wa-bubble-border: #047857;
+  --wa-in: #1E293B;
+  --wa-bg: #0D1418;
+  --sla-amber-bg: #451A03;
+  --sla-amber-border: #92400E;
+  --sla-red-bg: #450A0A;
+  --sla-red-border: #991B1B;
+}
+
+html,
+body {
+  background-color: var(--canvas);
+  color: var(--ink);
+  font-family: "Inter", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+/* Subtle industrial grid for WhatsApp chat container */
+.wa-canvas {
+  background-color: var(--wa-bg);
+  background-image: radial-gradient(rgba(15, 23, 42, 0.05) 1px, transparent 1px);
+  background-size: 18px 18px;
+}
+
+.dark .wa-canvas {
+  background-image: radial-gradient(rgba(241, 245, 249, 0.04) 1px, transparent 1px);
+}
+
+/* Slim scrollbars for dense ops panels */
+.ops-scroll::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.ops-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.ops-scroll::-webkit-scrollbar-thumb {
+  background-color: var(--border-strong);
+  border-radius: 9999px;
+}
+
+/* Tabular numbers everywhere for aligned KPIs and AWBs */
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+@layer utilities {
+  .control-card {
+    @apply bg-surface border border-border rounded-lg shadow-[0_1px_2px_rgba(15,23,42,0.04)];
+  }
+  .control-btn {
+    @apply inline-flex items-center justify-center gap-1.5 rounded-md border border-border bg-surface px-3 py-1.5 text-xs font-medium text-ink transition-colors hover:bg-surface-subtle disabled:opacity-50 disabled:cursor-not-allowed;
+  }
+  .control-btn-primary {
+    @apply inline-flex items-center justify-center gap-1.5 rounded-md bg-accent px-3 py-1.5 text-xs font-medium text-white transition-colors hover:bg-accent-hover disabled:opacity-50 disabled:cursor-not-allowed;
+  }
+  .control-input {
+    @apply w-full rounded-md border border-border bg-surface px-2.5 py-1.5 text-xs text-ink placeholder:text-ink-subtle focus:border-accent focus:outline-none focus:ring-1 focus:ring-accent;
+  }
+  .control-select {
+    @apply rounded-md border border-border bg-surface px-2.5 py-1.5 text-xs text-ink focus:border-accent focus:outline-none focus:ring-1 focus:ring-accent;
+  }
+}
