@@ -22,7 +22,13 @@ export function StatusBadge({ status, takenOver }: { status: string; takenOver?:
     );
   }
   const label = STATUS_LABELS[s] || s.replace(/_/g, " ");
-  if (s === "RESCHEDULED" || s === "REATTEMPT_SCHEDULED" || s === "ADDRESS_UPDATED" || s === "PREPAID_PENDING") {
+  if (
+    s === "RESOLVED" ||
+    s === "RESCHEDULED" ||
+    s === "REATTEMPT_SCHEDULED" ||
+    s === "ADDRESS_UPDATED" ||
+    s === "PREPAID_PENDING"
+  ) {
     return (
       <span className="inline-flex items-center gap-1 rounded border border-emerald-200 bg-emerald-50 px-1.5 py-0.5 text-[11px] font-medium text-emerald-700 dark:border-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300">
         <CheckCircle size={12} weight="bold" />
@@ -92,19 +98,27 @@ export function LanguageBadge({ language }: { language: string }) {
 export function PincodePill({ status, pincode }: { status?: string | null; pincode?: string | null }) {
   if (!status && !pincode) return null;
   const st = (status || "").toLowerCase();
-  if (st === "valid" || st === "serviceable") {
+  if (st === "valid" || st === "serviceable" || st === "verified") {
     return (
       <span className="inline-flex items-center gap-1 rounded border border-emerald-200 bg-emerald-50 px-2 py-0.5 font-mono text-[11px] font-medium text-emerald-700 dark:border-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300">
         <CheckCircle size={12} weight="bold" />
-        PIN {pincode || ""} Serviceable
+        PIN {pincode || ""} Verified
       </span>
     );
   }
-  if (st === "unserviceable" || st === "malformed" || st === "invalid") {
+  if (st === "unserviceable" || st === "malformed" || st === "invalid" || st === "rejected") {
     return (
       <span className="inline-flex items-center gap-1 rounded border border-sla-red-border bg-sla-red-bg px-2 py-0.5 font-mono text-[11px] font-medium text-red-700 dark:text-red-300">
         <Warning size={12} weight="bold" />
-        PIN {pincode || ""} {st === "malformed" ? "Invalid (6 digits req.)" : "Unserviceable"}
+        PIN {pincode || ""} {st === "malformed" ? "Invalid (6 digits req.)" : "Rejected"}
+      </span>
+    );
+  }
+  if (st === "pending") {
+    return (
+      <span className="inline-flex items-center gap-1 rounded border border-sla-amber-border bg-sla-amber-bg px-2 py-0.5 font-mono text-[11px] font-medium text-amber-800 dark:text-amber-300">
+        <Clock size={12} weight="bold" />
+        PIN {pincode || ""} Pending
       </span>
     );
   }
@@ -122,6 +136,14 @@ export function OutboxStatusBadge({ status }: { status: string }) {
       <span className="inline-flex items-center gap-1 rounded border border-emerald-200 bg-emerald-50 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-emerald-700 dark:border-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300">
         <CheckCircle size={11} weight="bold" />
         {s}
+      </span>
+    );
+  }
+  if (s === "DEMO_SIMULATED") {
+    return (
+      <span className="inline-flex items-center gap-1 rounded border border-accent-border bg-accent-soft px-1.5 py-0.5 font-mono text-[10px] font-semibold text-accent-text">
+        <CheckCircle size={11} weight="bold" />
+        DEMO SIMULATED
       </span>
     );
   }

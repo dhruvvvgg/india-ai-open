@@ -126,6 +126,7 @@ function normalizeConversationDetail(raw: Record<string, unknown>): Conversation
     address: (convObj.address ?? raw.address ?? null) as ConversationDetail["address"],
     items: (convObj.items ?? raw.items ?? []) as ConversationDetail["items"],
     pending_action: (convObj.pending_action ?? raw.pending_action ?? null) as Record<string, unknown> | null,
+    rejected_pincode: raw.rejected_pincode ? String(raw.rejected_pincode) : convObj.rejected_pincode ? String(convObj.rejected_pincode) : null,
     masked: raw.masked !== undefined ? Boolean(raw.masked) : true,
     tms_sync_note: raw.tms_sync_note ? String(raw.tms_sync_note) : null,
     messages: rawMsgs.map((m: Record<string, unknown>) => ({

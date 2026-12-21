@@ -33,9 +33,8 @@ import {
   formatINRWhole,
   formatIST,
   formatUSD,
+  getNextValidISTDateInfo,
   LANGUAGE_LABELS,
-  maskName,
-  maskPhone,
   REASON_LABELS,
 } from "@/lib/format";
 import {
@@ -51,6 +50,11 @@ import { useToast } from "@/components/Toast";
 
 type DetailTab = "conversation" | "timeline" | "outbox";
 
+function isMaskedValue(val: string | null | undefined): boolean {
+  if (!val) return false;
+  return val.includes("****") || val.toLowerCase().includes("(masked)");
+}
+
 function computeUrgencyScore(c: ConversationSummary): number {
   if (typeof c.urgency_score === "number") return c.urgency_score;
   const attemptWeight = c.attempt_no >= 2 ? 100000 : 0;
@@ -63,6 +67,7 @@ export default function ControlTowerPage() {
   const { pushToast } = useToast();
 
   const [metrics, setMetrics] = useState<MetricsResponse | null>(null);
+  const [metricsError, setMetricsError] = useState<string | null>(null);
   const [conversations, setConversations] = useState<ConversationSummary[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [detail, setDetail] = useState<ConversationDetail | null>(null);
@@ -91,11 +96,7 @@ export default function ControlTowerPage() {
   const [opReply, setOpReply] = useState("");
   const [sendingOp, setSendingOp] = useState(false);
   const [manualActionType, setManualActionType] = useState("reattempt");
-  const [manualDate, setManualDate] = useState(() => {
-    const d = new Date(Date.now() + 86400000);
-    if (d.getDay() === 0) d.setDate(d.getDate() + 1);
-    return d.toISOString().slice(0, 10);
-  });
+  const [manualDate, setManualDate] = useState(() => getNextValidISTDateInfo().isoDate);
   const [manualSlot, setManualSlot] = useState("morning");
   const [manualLine1, setManualLine1] = useState("");
   const [manualLandmark, setManualLandmark] = useState("");
@@ -107,8 +108,9 @@ export default function ControlTowerPage() {
     try {
       const m = await api.metrics();
       setMetrics(m);
-    } catch {
-      // Metrics errors keep existing state cleanly
+      setMetricsError(null);
+    } catch (err) {
+      setMetricsError(err instanceof Error ? err.message : "Failed to load operational KPIs.");
     }
   }, []);
 
@@ -144,8 +146,10 @@ export default function ControlTowerPage() {
       try {
         const data = await api.getConversation(id, unmask);
         setDetail(data);
-        setManualLine1(data.address?.line1 || "");
-        setManualLandmark(data.address?.landmark || "");
+        const rawLine1 = data.address?.line1 || "";
+        const rawLandmark = data.address?.landmark || "";
+        setManualLine1(!unmask || isMaskedValue(rawLine1) ? "" : rawLine1);
+        setManualLandmark(!unmask || isMaskedValue(rawLandmark) ? "" : rawLandmark);
         setManualPincode(data.address?.pincode || data.pincode || "");
       } catch (err) {
         pushToast("error", err instanceof Error ? err.message : "Failed to load conversation detail.");
@@ -228,13 +232,27 @@ export default function ControlTowerPage() {
 
   const handleManualAction = async () => {
     if (!detail) return;
+    if (manualActionType === "address_update") {
+      if (!manualLine1.trim() || isMaskedValue(manualLine1)) {
+        pushToast("error", "Enter a real unmasked address line 1 before applying.");
+        return;
+      }
+      if (!/^\d{6}$/.test(manualPincode.trim())) {
+        pushToast("error", "Enter a valid 6-digit Indian pincode.");
+        return;
+      }
+    }
     setSubmittingAction(true);
     try {
       let payload: Record<string, unknown> = {};
       if (manualActionType === "reattempt") {
         payload = { date: manualDate, slot: manualSlot };
       } else if (manualActionType === "address_update") {
-        payload = { line1: manualLine1, landmark: manualLandmark, pincode: manualPincode };
+        payload = {
+          line1: manualLine1.trim(),
+          landmark: manualLandmark.trim(),
+          pincode: manualPincode.trim(),
+        };
       } else if (manualActionType === "prepaid") {
         payload = { mode: "prepaid" };
       } else if (manualActionType === "rto") {
@@ -255,8 +273,17 @@ export default function ControlTowerPage() {
   const handleTriggerReminder = async () => {
     if (!detail) return;
     try {
-      await api.triggerReminder(detail.id);
-      pushToast("success", "Reminder step executed.");
+      const res = await api.triggerReminder(detail.id);
+      const msgs = Array.isArray(res.messages) ? res.messages : [];
+      const status = String(res.status || "").toUpperCase();
+      const outcome = String(res.outcome || "").toLowerCase();
+      if (status === "NEEDS_OPS" || status === "ESCALATED" || outcome === "escalated" || res.voice_queued) {
+        pushToast("info", "Escalated to human ops (max 1 reminder cap reached).");
+      } else if (msgs.length > 0) {
+        pushToast("success", "Reminder sent.");
+      } else {
+        pushToast("info", "No reminder needed for this conversation.");
+      }
       await refreshAll();
     } catch (err) {
       pushToast("error", err instanceof Error ? err.message : "Reminder action failed.");
@@ -309,12 +336,28 @@ export default function ControlTowerPage() {
         </div>
       </div>
 
+      {metricsError && (
+        <div
+          role="alert"
+          data-testid="metrics-error-banner"
+          className="flex items-center justify-between gap-2 rounded-md border border-sla-red-border bg-sla-red-bg px-3 py-2 text-xs text-red-700 dark:text-red-300"
+        >
+          <span className="inline-flex items-center gap-1.5">
+            <Warning size={14} weight="bold" className="shrink-0" />
+            KPI metrics unavailable: {metricsError}
+          </span>
+          <button type="button" onClick={() => void loadMetrics()} className="font-medium underline">
+            Retry
+          </button>
+        </div>
+      )}
+
       {/* Top compact KPI strip */}
       <section aria-label="Operational KPIs" className="grid grid-cols-2 gap-2.5 sm:grid-cols-4 xl:grid-cols-8">
         <div className="control-card px-3 py-2.5">
           <div className="text-[10px] font-medium uppercase tracking-wider text-ink-subtle">Contacted</div>
           <div className="mt-1 font-mono text-lg font-semibold tabular-nums text-ink">
-            {metrics ? metrics.total_contacted : "..."}
+            {metrics ? metrics.total_contacted : metricsError ? "n/a" : "..."}
           </div>
           <div className="text-[10px] text-ink-subtle">{metrics ? `${metrics.active_count} active` : ""}</div>
         </div>
@@ -322,7 +365,7 @@ export default function ControlTowerPage() {
         <div className="control-card px-3 py-2.5">
           <div className="text-[10px] font-medium uppercase tracking-wider text-ink-subtle">Resolved</div>
           <div className="mt-1 font-mono text-lg font-semibold tabular-nums text-ink">
-            {metrics ? metrics.total_resolved : "..."}
+            {metrics ? metrics.total_resolved : metricsError ? "n/a" : "..."}
           </div>
           <div className="text-[10px] text-ink-subtle">{metrics ? `${metrics.needs_ops_count} needs ops` : ""}</div>
         </div>
@@ -330,7 +373,7 @@ export default function ControlTowerPage() {
         <div className="control-card px-3 py-2.5">
           <div className="text-[10px] font-medium uppercase tracking-wider text-ink-subtle">Rescued %</div>
           <div className="mt-1 font-mono text-lg font-semibold tabular-nums text-emerald-700 dark:text-emerald-400">
-            {metrics ? `${metrics.rescued_pct.toFixed(1)}%` : "..."}
+            {metrics ? `${metrics.rescued_pct.toFixed(1)}%` : metricsError ? "n/a" : "..."}
           </div>
           <div className="text-[10px] text-ink-subtle">{metrics ? `${metrics.rescued_count} rescued` : ""}</div>
         </div>
@@ -338,7 +381,7 @@ export default function ControlTowerPage() {
         <div className="control-card px-3 py-2.5">
           <div className="text-[10px] font-medium uppercase tracking-wider text-ink-subtle">RTO %</div>
           <div className="mt-1 font-mono text-lg font-semibold tabular-nums text-ink">
-            {metrics ? `${metrics.rto_pct.toFixed(1)}%` : "..."}
+            {metrics ? `${metrics.rto_pct.toFixed(1)}%` : metricsError ? "n/a" : "..."}
           </div>
           <div className="text-[10px] text-ink-subtle">{metrics ? `${metrics.rto_count} RTO` : ""}</div>
         </div>
@@ -350,7 +393,9 @@ export default function ControlTowerPage() {
               ? metrics.median_time_to_resolve_min !== null
                 ? `${metrics.median_time_to_resolve_min.toFixed(1)}m`
                 : "n/a"
-              : "..."}
+              : metricsError
+                ? "n/a"
+                : "..."}
           </div>
           <div className="text-[10px] text-ink-subtle">minutes</div>
         </div>
@@ -358,7 +403,7 @@ export default function ControlTowerPage() {
         <div className="control-card px-3 py-2.5">
           <div className="text-[10px] font-medium uppercase tracking-wider text-ink-subtle">Human Takeover</div>
           <div className="mt-1 font-mono text-lg font-semibold tabular-nums text-accent-text">
-            {metrics ? `${metrics.human_takeover_pct.toFixed(1)}%` : "..."}
+            {metrics ? `${metrics.human_takeover_pct.toFixed(1)}%` : metricsError ? "n/a" : "..."}
           </div>
           <div className="text-[10px] text-ink-subtle">{metrics ? `${metrics.human_takeover_count} paused` : ""}</div>
         </div>
@@ -366,7 +411,7 @@ export default function ControlTowerPage() {
         <div className="control-card px-3 py-2.5">
           <div className="text-[10px] font-medium uppercase tracking-wider text-ink-subtle">Cost / Rescued</div>
           <div className="mt-1 font-mono text-lg font-semibold tabular-nums text-ink">
-            {metrics ? formatINR(metrics.cost.cost_per_rescued_inr, 2) : "..."}
+            {metrics ? formatINR(metrics.cost.cost_per_rescued_inr, 2) : metricsError ? "n/a" : "..."}
           </div>
           <div className="text-[10px] text-ink-subtle">
             cap {metrics ? formatINRWhole(metrics.cost.ceiling_inr) : "₹10"}
@@ -379,7 +424,11 @@ export default function ControlTowerPage() {
             <Gauge size={12} />
           </div>
           <div className="mt-1 font-mono text-sm font-semibold tabular-nums text-ink">
-            {metrics ? `${formatUSD(metrics.budget.spent_usd, 3)} / ${formatUSD(metrics.budget.cap_usd, 2)}` : "..."}
+            {metrics
+              ? `${formatUSD(metrics.budget.spent_usd, 3)} / ${formatUSD(metrics.budget.cap_usd, 2)}`
+              : metricsError
+                ? "n/a"
+                : "..."}
           </div>
           <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-surface-subtle">
             <div
@@ -425,12 +474,10 @@ export default function ControlTowerPage() {
               >
                 <option value="all">All Status</option>
                 <option value="OPEN">Open</option>
-                <option value="PENDING_CONFIRM">Awaiting Confirm</option>
-                <option value="RESCHEDULED">Rescheduled</option>
-                <option value="ADDRESS_UPDATED">Address Updated</option>
-                <option value="PREPAID_PENDING">Prepaid Pending</option>
+                <option value="RESOLVED">Resolved</option>
                 <option value="RTO_CONFIRMED">RTO Confirmed</option>
                 <option value="OPTED_OUT">Opted Out</option>
+                <option value="ESCALATED">Escalated</option>
                 <option value="NEEDS_OPS">Needs Ops</option>
               </select>
 
@@ -610,11 +657,11 @@ export default function ControlTowerPage() {
                     </div>
                     <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-ink-muted">
                       <span>
-                        <strong className="font-medium text-ink">
-                          {unmaskPII ? detail.customer_name : maskName(detail.customer_name)}
+                        <strong className="font-medium text-ink" data-testid="detail-customer-name">
+                          {detail.customer_name}
                         </strong>{" "}
-                        <span className="font-mono text-[11px]">
-                          ({unmaskPII ? detail.customer_phone : maskPhone(detail.customer_phone)})
+                        <span className="font-mono text-[11px]" data-testid="detail-customer-phone">
+                          ({detail.customer_phone})
                         </span>
                       </span>
                       <span className="text-border-strong">|</span>
@@ -792,7 +839,7 @@ export default function ControlTowerPage() {
                                   type="text"
                                   value={manualLine1}
                                   onChange={(e) => setManualLine1(e.target.value)}
-                                  placeholder="Line 1"
+                                  placeholder={unmaskPII ? "Line 1" : "Enter unmasked line 1"}
                                   className="control-input sm:col-span-3"
                                 />
                                 <input
@@ -1014,10 +1061,10 @@ export default function ControlTowerPage() {
           onClose={() => setVoiceModalOpen(false)}
           conversationId={detail.id}
           awb={detail.awb}
-          customerName={unmaskPII ? detail.customer_name : maskName(detail.customer_name)}
+          customerName={detail.customer_name}
           language={detail.language}
           codAmount={detail.cod_amount}
-          onCallUpdated={() => void loadDetail(detail.id, unmaskPII)}
+          onCallUpdated={() => void refreshAll()}
         />
       )}
     </div>

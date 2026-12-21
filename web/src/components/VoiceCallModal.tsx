@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   CheckCircle,
   Microphone,
@@ -14,7 +14,7 @@ import {
   X,
 } from "@phosphor-icons/react";
 import { api } from "@/lib/api";
-import { formatINRWhole, LANGUAGE_LABELS } from "@/lib/format";
+import { formatINRWhole, getNextValidISTDateInfo, LANGUAGE_LABELS } from "@/lib/format";
 import { useToast } from "./Toast";
 
 interface TranscriptEntry {
@@ -35,19 +35,48 @@ interface SpeechRecognitionInstance {
   onend: (() => void) | null;
 }
 
-const DTMF_KEYS = [
-  { key: "1", label: "Tomorrow AM", desc: "Reattempt morning" },
-  { key: "2", label: "Tomorrow PM", desc: "Reattempt evening" },
-  { key: "3", label: "WhatsApp Link", desc: "Send link / callback" },
-  { key: "0", label: "Human Ops", desc: "Escalate to agent" },
-];
-
 const SPEECH_LANG_MAP: Record<string, string> = {
   en: "en-IN",
   hinglish: "en-IN",
   hi: "hi-IN",
   ta: "ta-IN",
 };
+
+function parseActionFields(action: Record<string, unknown> | string | null): Array<{ label: string; value: string }> {
+  if (!action) return [];
+  if (typeof action === "string") {
+    try {
+      const parsed = JSON.parse(action) as unknown;
+      if (parsed && typeof parsed === "object") {
+        return parseActionFields(parsed as Record<string, unknown>);
+      }
+    } catch {
+      return [{ label: "Action", value: action.replace(/_/g, " ") }];
+    }
+    return [{ label: "Action", value: action.replace(/_/g, " ") }];
+  }
+  const fields: Array<{ label: string; value: string }> = [];
+  const labelMap: Record<string, string> = {
+    action: "Action",
+    action_type: "Action",
+    type: "Action",
+    status: "Status",
+    date: "Date (IST)",
+    iso_date: "Date (IST)",
+    slot: "Slot",
+    pincode: "Pincode",
+    payment_link: "Payment Link",
+    reason: "Reason",
+    mode: "Mode",
+  };
+  for (const [key, val] of Object.entries(action)) {
+    if (val === null || val === undefined || val === "") continue;
+    const label = labelMap[key] || key.replace(/_/g, " ");
+    const display = typeof val === "object" ? JSON.stringify(val) : String(val);
+    fields.push({ label, value: display });
+  }
+  return fields;
+}
 
 export function VoiceCallModal({
   open,
@@ -74,28 +103,64 @@ export function VoiceCallModal({
   const [callLang, setCallLang] = useState(language || "en");
   const [transcript, setTranscript] = useState<TranscriptEntry[]>([]);
   const [spokenScript, setSpokenScript] = useState<string>("");
-  const [tmsAction, setTmsAction] = useState<Record<string, unknown> | null>(null);
+  const [nextDateLabel, setNextDateLabel] = useState<string>("");
+  const [nextIsoDate, setNextIsoDate] = useState<string>("");
+  const [tmsAction, setTmsAction] = useState<Record<string, unknown> | string | null>(null);
   const [outcome, setOutcome] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [ttsMuted, setTtsMuted] = useState(false);
-  const [ttsSupported, setTtsSupported] = useState(false);
+  const [ttsAvailable, setTtsAvailable] = useState(false);
   const [inputText, setInputText] = useState("");
   const [sending, setSending] = useState(false);
   const [listening, setListening] = useState(false);
   const recognitionRef = useRef<SpeechRecognitionInstance | null>(null);
   const startedRef = useRef(false);
 
+  const fallbackDateInfo = useMemo(() => getNextValidISTDateInfo(), []);
+  const rawDateLabel = nextDateLabel || fallbackDateInfo.label;
+  const effectiveDateLabel = rawDateLabel ? rawDateLabel.charAt(0).toUpperCase() + rawDateLabel.slice(1) : rawDateLabel;
+  const effectiveIsoDate = nextIsoDate || fallbackDateInfo.isoDate;
+
+  const dtmfKeys = useMemo(
+    () => [
+      { key: "1", label: `${effectiveDateLabel} AM`, desc: `Morning (${effectiveIsoDate})` },
+      { key: "2", label: `${effectiveDateLabel} PM`, desc: `Evening (${effectiveIsoDate})` },
+      { key: "3", label: "WhatsApp Link", desc: "Send link / callback" },
+      { key: "0", label: "Human Ops", desc: "Escalate to agent" },
+    ],
+    [effectiveDateLabel, effectiveIsoDate]
+  );
+
   useEffect(() => {
     setCallLang(language || "en");
   }, [language]);
 
   useEffect(() => {
-    setTtsSupported(typeof window !== "undefined" && "speechSynthesis" in window);
+    if (typeof window === "undefined" || !("speechSynthesis" in window)) {
+      setTtsAvailable(false);
+      return;
+    }
+    const updateVoices = () => {
+      try {
+        const voices = window.speechSynthesis.getVoices();
+        setTtsAvailable(Array.isArray(voices) && voices.length > 0);
+      } catch {
+        setTtsAvailable(false);
+      }
+    };
+    updateVoices();
+    const prevHandler = window.speechSynthesis.onvoiceschanged;
+    window.speechSynthesis.onvoiceschanged = updateVoices;
+    return () => {
+      if ("speechSynthesis" in window) {
+        window.speechSynthesis.onvoiceschanged = prevHandler ?? null;
+      }
+    };
   }, []);
 
   const speakText = useCallback(
     (text: string, lang: string) => {
-      if (ttsMuted || !text || typeof window === "undefined" || !("speechSynthesis" in window)) {
+      if (ttsMuted || !ttsAvailable || !text || typeof window === "undefined" || !("speechSynthesis" in window)) {
         return;
       }
       try {
@@ -108,7 +173,7 @@ export function VoiceCallModal({
         // Graceful text fallback when synthesis is blocked or unsupported
       }
     },
-    [ttsMuted]
+    [ttsAvailable, ttsMuted]
   );
 
   const stopSpeech = useCallback(() => {
@@ -141,6 +206,9 @@ export function VoiceCallModal({
       const res = await api.startVoiceCall(conversationId, callLang);
       const id = String(res.id || res.call_id || "");
       setCallId(id);
+
+      if (res.next_date_label) setNextDateLabel(String(res.next_date_label));
+      if (res.next_iso_date) setNextIsoDate(String(res.next_iso_date));
 
       const initialScript = String(
         res.spoken_script ||
@@ -177,7 +245,7 @@ export function VoiceCallModal({
   }, [open, initiateCall, stopSpeech]);
 
   const sendTurn = async (payload: { dtmf?: string; text?: string }) => {
-    if (!callId || sending) return;
+    if (!callId || sending || callState === "ended" || callState === "error") return;
     setSending(true);
     setErrorMsg(null);
 
@@ -199,7 +267,7 @@ export function VoiceCallModal({
         speakText(replyText, res.language || callLang);
       }
       if (res.tms_action) {
-        setTmsAction(res.tms_action);
+        setTmsAction(res.tms_action as Record<string, unknown> | string);
         pushToast("success", "Voice turn synced to TMS.");
       }
       if (res.outcome) {
@@ -211,6 +279,8 @@ export function VoiceCallModal({
       setInputText("");
       onCallUpdated?.();
     } catch (err) {
+      // Roll back optimistic transcript entry on failure
+      setTranscript((prev) => prev.filter((item) => item !== localEntry));
       setErrorMsg(err instanceof Error ? err.message : "Voice turn failed.");
     } finally {
       setSending(false);
@@ -256,8 +326,12 @@ export function VoiceCallModal({
 
   const handleClose = () => {
     stopSpeech();
+    onCallUpdated?.();
     onClose();
   };
+
+  const confirmationFields = useMemo(() => parseActionFields(tmsAction), [tmsAction]);
+  const controlsDisabled = !callId || sending || callState === "error" || callState === "ended";
 
   if (!open) return null;
 
@@ -296,6 +370,7 @@ export function VoiceCallModal({
 
           <div className="flex items-center gap-2">
             <span
+              data-testid="voice-call-status"
               className={`rounded border px-2 py-0.5 font-mono text-[10px] font-semibold uppercase ${
                 callState === "connected"
                   ? "border-emerald-300 bg-emerald-50 text-emerald-700 dark:border-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300"
@@ -331,15 +406,21 @@ export function VoiceCallModal({
         <div className="ops-scroll flex flex-1 flex-col gap-3 overflow-y-auto p-4">
           {/* Audio controls & language */}
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-surface-subtle px-3 py-2 text-xs">
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <span className="font-medium text-ink-muted">Script language:</span>
               <span className="rounded border border-border bg-surface px-2 py-0.5 font-mono text-[11px] font-medium text-ink">
                 {LANGUAGE_LABELS[callLang] || callLang}
               </span>
+              {!ttsAvailable && (
+                <span className="text-[11px] font-medium text-amber-800 dark:text-amber-300">
+                  Audio unavailable in browser - text transcript active
+                </span>
+              )}
             </div>
             <div className="flex items-center gap-2">
               <button
                 type="button"
+                disabled={!ttsAvailable}
                 onClick={() => {
                   const next = !ttsMuted;
                   setTtsMuted(next);
@@ -347,10 +428,10 @@ export function VoiceCallModal({
                 }}
                 className="control-btn py-1"
               >
-                {ttsMuted ? <SpeakerSlash size={13} /> : <SpeakerHigh size={13} />}
-                {ttsMuted ? "Audio Muted" : ttsSupported ? "TTS On" : "Text Fallback"}
+                {ttsMuted || !ttsAvailable ? <SpeakerSlash size={13} /> : <SpeakerHigh size={13} />}
+                {!ttsAvailable ? "Text Only" : ttsMuted ? "Audio Muted" : "TTS On"}
               </button>
-              {spokenScript && (
+              {spokenScript && ttsAvailable && (
                 <button type="button" onClick={() => speakText(spokenScript, callLang)} className="control-btn py-1">
                   Replay Script
                 </button>
@@ -398,17 +479,17 @@ export function VoiceCallModal({
           {/* DTMF Keypad */}
           <div>
             <div className="mb-1.5 text-[10px] font-semibold uppercase tracking-wider text-ink-subtle">
-              DTMF Keypad
+              DTMF Keypad {callState === "ended" ? "(Call ended - press Redial to start again)" : ""}
             </div>
             <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
-              {DTMF_KEYS.map((item) => (
+              {dtmfKeys.map((item) => (
                 <button
                   key={item.key}
                   type="button"
-                  disabled={!callId || sending || callState === "error"}
+                  disabled={controlsDisabled}
                   onClick={() => void sendTurn({ dtmf: item.key })}
                   data-testid={`dtmf-${item.key}`}
-                  className="flex flex-col items-start rounded-md border border-border bg-surface px-3 py-2 text-left transition-colors hover:border-accent hover:bg-accent-soft disabled:opacity-50"
+                  className="flex flex-col items-start rounded-md border border-border bg-surface px-3 py-2 text-left transition-colors hover:border-accent hover:bg-accent-soft disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   <span className="font-mono text-sm font-bold text-accent-text">{item.key}</span>
                   <span className="text-[11px] font-medium text-ink">{item.label}</span>
@@ -431,7 +512,8 @@ export function VoiceCallModal({
             <button
               type="button"
               onClick={toggleMic}
-              className={`control-btn h-9 w-9 shrink-0 p-0 ${
+              disabled={controlsDisabled}
+              className={`inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-md border border-border bg-surface text-ink hover:bg-surface-subtle disabled:opacity-50 ${
                 listening ? "border-red-400 bg-sla-red-bg text-red-700" : ""
               }`}
               title={listening ? "Stop microphone" : "Speak reply"}
@@ -444,12 +526,12 @@ export function VoiceCallModal({
               value={inputText}
               onChange={(e) => setInputText(e.target.value)}
               placeholder="Or type spoken response (English, Hinglish, Hindi, Tamil)..."
-              disabled={!callId || sending || callState === "error"}
+              disabled={controlsDisabled}
               className="control-input h-9 flex-1 text-xs"
             />
             <button
               type="submit"
-              disabled={!callId || sending || !inputText.trim()}
+              disabled={controlsDisabled || !inputText.trim()}
               className="control-btn-primary h-9 shrink-0 px-3"
             >
               <PaperPlaneRight size={14} weight="bold" />
@@ -457,20 +539,34 @@ export function VoiceCallModal({
             </button>
           </form>
 
-          {/* TMS Write-Back Confirmation */}
+          {/* Structured TMS Write-Back Confirmation */}
           {(tmsAction || outcome) && (
             <div
               data-testid="voice-tms-confirmation"
               className="rounded-md border border-emerald-300 bg-emerald-50 p-3 text-xs text-emerald-900 dark:border-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-200"
             >
-              <div className="flex items-center gap-1.5 font-semibold">
-                <CheckCircle size={15} weight="bold" />
-                Call Outcome Recorded {outcome ? `(${outcome})` : ""}
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 font-semibold">
+                  <CheckCircle size={15} weight="bold" />
+                  Call Outcome Recorded
+                </div>
+                {outcome && (
+                  <span className="rounded border border-emerald-300 bg-surface px-2 py-0.5 font-mono text-[10px] font-semibold uppercase text-emerald-800 dark:border-emerald-700 dark:text-emerald-300">
+                    {outcome.replace(/_/g, " ")}
+                  </span>
+                )}
               </div>
-              {tmsAction && (
-                <pre className="mt-1.5 overflow-x-auto rounded border border-emerald-200 bg-surface/80 p-2 font-mono text-[10px] text-ink dark:border-emerald-800">
-                  {JSON.stringify(tmsAction, null, 2)}
-                </pre>
+              {confirmationFields.length > 0 && (
+                <dl className="mt-2 grid grid-cols-1 gap-1.5 rounded border border-emerald-200 bg-surface/90 p-2.5 sm:grid-cols-2 dark:border-emerald-800">
+                  {confirmationFields.map((field) => (
+                    <div key={`${field.label}-${field.value}`} className="flex flex-col">
+                      <dt className="text-[10px] font-semibold uppercase tracking-wide text-ink-subtle">
+                        {field.label}
+                      </dt>
+                      <dd className="break-words font-mono text-[11px] font-medium text-ink">{field.value}</dd>
+                    </div>
+                  ))}
+                </dl>
               )}
             </div>
           )}

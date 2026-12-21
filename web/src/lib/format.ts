@@ -69,6 +69,7 @@ export const REASON_LABELS: Record<string, string> = {
 
 export const STATUS_LABELS: Record<string, string> = {
   OPEN: "Open",
+  RESOLVED: "Resolved",
   PENDING_CONFIRM: "Awaiting Confirm",
   AWAITING_CONFIRMATION: "Awaiting Confirm",
   RESCHEDULED: "Rescheduled",
@@ -93,6 +94,38 @@ export const ACTION_LABELS: Record<string, string> = {
   no_reply: "No Reply (Reminder Cap)",
   redirect: "Off-Topic Redirect",
 };
+
+export function getISTDateParts(date: Date = new Date()): { year: number; month: number; day: number; weekday: number } {
+  const iso = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Kolkata",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).format(date);
+  const [year, month, day] = iso.split("-").map(Number);
+  const utcDay = new Date(Date.UTC(year, month - 1, day)).getUTCDay();
+  return { year, month, day, weekday: utcDay };
+}
+
+export function getNextValidISTDateInfo(date: Date = new Date()): { isoDate: string; label: string } {
+  const parts = getISTDateParts(date);
+  const candidate = new Date(Date.UTC(parts.year, parts.month - 1, parts.day + 1));
+  let offsetDays = 1;
+  if (candidate.getUTCDay() === 0) {
+    // Skip Sunday in IST
+    candidate.setUTCDate(candidate.getUTCDate() + 1);
+    offsetDays = 2;
+  }
+  const isoDate = candidate.toISOString().slice(0, 10);
+  const dayLabel = new Intl.DateTimeFormat("en-IN", {
+    timeZone: "UTC",
+    weekday: "short",
+    day: "2-digit",
+    month: "short",
+  }).format(candidate);
+  const label = offsetDays === 1 ? `Tomorrow (${dayLabel})` : dayLabel;
+  return { isoDate, label };
+}
 
 export function formatINR(value: number | null | undefined, digits = 2): string {
   if (value === null || value === undefined || Number.isNaN(value)) {

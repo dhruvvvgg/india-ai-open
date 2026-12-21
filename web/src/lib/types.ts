@@ -97,7 +97,9 @@ export interface VoiceCallRecord {
     timestamp?: string;
   }>;
   outcome?: string | null;
-  tms_action?: Record<string, unknown> | null;
+  tms_action?: Record<string, unknown> | string | null;
+  next_date_label?: string | null;
+  next_iso_date?: string | null;
   duration_sec?: number;
   created_at?: string | null;
   ended_at?: string | null;
@@ -126,6 +128,7 @@ export interface ConversationDetail extends ConversationSummary {
   } | null;
   items?: Array<{ sku?: string; name?: string; qty?: number }>;
   pending_action?: Record<string, unknown> | null;
+  rejected_pincode?: string | null;
   messages: MessageItem[];
   timeline: TimelineEvent[];
   tms_actions: TmsActionRecord[];
@@ -224,6 +227,21 @@ export interface BrandConfig {
   updated_at?: string | null;
 }
 
+export interface EvalUnitEconomics {
+  outbound_messages?: number;
+  avg_msgs_per_convo?: number;
+  whatsapp_cost_per_ndr_inr?: number;
+  voice_blended_per_ndr_inr?: number;
+  cost_per_contacted_ndr_inr?: number;
+  cost_per_actioned_rescue_inr?: number;
+  cost_per_delivered_rescue_inr?: number;
+  actioned_rescues?: number;
+  actioned_rescue_rate_pct?: number;
+  delivered_rescue_rate_pct?: number;
+  delivered_success_assumption_pct?: number;
+  [key: string]: unknown;
+}
+
 export interface EvalReport {
   mode?: string;
   generated_at?: string;
@@ -235,6 +253,7 @@ export interface EvalReport {
   pincode_rejections_total?: number;
   script_fidelity_pct?: number;
   safety_violations?: number;
+  outbound_messages?: number;
   by_language?: Record<string, { total: number; passed: number; accuracy_pct?: number }>;
   by_action?: Record<string, { total: number; passed: number; accuracy_pct?: number }>;
   ablation?: Array<{
@@ -250,8 +269,25 @@ export interface EvalReport {
     total_llm_inr?: number;
     avg_cost_per_convo_inr?: number;
     tier0_pct?: number;
+    unit_economics?: {
+      per_contacted_ndr_inr?: number;
+      actioned_rescues?: number;
+      actioned_rescue_rate_pct?: number;
+      per_actioned_rescue_inr?: number;
+      delivered_rescue_rate_pct?: number;
+      per_delivered_rescue_inr?: number;
+      whatsapp_per_convo_inr?: number;
+      voice_blended_per_convo_inr?: number;
+    };
+    cost_per_contacted_ndr_inr?: number;
+    cost_per_actioned_rescue_inr?: number;
+    cost_per_delivered_rescue_inr?: number;
+    actioned_rescues?: number;
+    actioned_rescue_rate_pct?: number;
+    delivered_rescue_rate_pct?: number;
     note?: string;
   };
+  unit_economics?: EvalUnitEconomics;
   raw?: Record<string, unknown>;
 }
 

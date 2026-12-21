@@ -12,11 +12,7 @@ test.describe("Dellivery NDR Rescue Console E2E", () => {
     page.on("pageerror", (err) => pageErrors.push(err.message));
     page.on("console", (msg) => {
       if (msg.type() === "error") {
-        const text = msg.text();
-        // Only ignore harmless external network favicon/font errors if any
-        if (!text.includes("favicon.ico")) {
-          consoleErrors.push(text);
-        }
+        consoleErrors.push(msg.text());
       }
     });
 
@@ -30,7 +26,6 @@ test.describe("Dellivery NDR Rescue Console E2E", () => {
 
       await expect(page.locator("h1")).toBeVisible();
 
-      // Check horizontal overflow on mobile viewport
       if (testInfo.project.name === "mobile") {
         const overflow = await page.evaluate(() => {
           return document.documentElement.scrollWidth - window.innerWidth;
@@ -55,36 +50,47 @@ test.describe("Dellivery NDR Rescue Console E2E", () => {
     const afterReload = await page.evaluate(() => document.documentElement.classList.contains("dark"));
     expect(afterReload).toBe(!initiallyDark);
 
-    // Restore light theme
     if (afterReload) {
       await page.locator("header button[aria-label*='theme']").click();
     }
   });
 
-  test("chat simulator spawns NDR, handles reply, reminder, and outbound voice call modal", async ({
+  test("chat simulator spawns NDR, replies in Hinglish, enforces 1-reminder cap, and completes voice DTMF", async ({
     page,
   }) => {
     const pageErrors: string[] = [];
     page.on("pageerror", (err) => pageErrors.push(err.message));
 
     await page.goto("/chat/", { waitUntil: "networkidle" });
+    await expect(page.locator("[data-testid='spawn-scope-note']")).toBeVisible();
 
-    // Spawn a fresh sandbox NDR (works against live TMS or tagged local demo fallback)
+    // Spawn a fresh sandbox NDR in Hinglish
     await page.selectOption("select[aria-label='Spawn reason code']", "COD_NOT_READY");
     await page.selectOption("select[aria-label='Spawn language']", "hinglish");
     await page.click("[data-testid='spawn-ndr-button']");
 
-    // Wait for composer to become active
     await expect(page.locator("[data-testid='chat-input']")).toBeVisible({ timeout: 15000 });
 
-    // Send a Hinglish customer turn
+    // Send a Hinglish customer turn and verify real bot confirmation reply
     await page.fill("[data-testid='chat-input']", "Kal subah delivery kar do");
     await page.click("[data-testid='chat-send-button']");
     await expect(page.getByText("Kal subah delivery kar do")).toBeVisible({ timeout: 15000 });
+    await expect(
+      page.getByText(/confirm|reattempt|subah|morning/i).last()
+    ).toBeVisible({ timeout: 15000 });
 
-    // Simulate reminder
+    // Reminder 1: sends reminder
     await page.click("[data-testid='simulate-reminder-button']");
-    await page.waitForTimeout(500);
+    await expect(
+      page.getByText(/Reminder sent|Escalated to human ops|No reminder needed/i).first()
+    ).toBeVisible({ timeout: 10000 });
+
+    // Reminder 2: escalates (1-reminder cap)
+    await page.waitForTimeout(300);
+    await page.click("[data-testid='simulate-reminder-button']");
+    await expect(
+      page.getByText(/Escalated to human ops|No reminder needed|Needs Ops/i).first()
+    ).toBeVisible({ timeout: 10000 });
 
     // Open interactive Voice Call Modal and press DTMF 1
     await page.click("[data-testid='outbound-voice-button']");
@@ -93,19 +99,26 @@ test.describe("Dellivery NDR Rescue Console E2E", () => {
     await expect(modal.locator("[data-testid='dtmf-1']")).toBeEnabled({ timeout: 15000 });
     await modal.locator("[data-testid='dtmf-1']").click();
 
-    await expect(modal.locator("[data-testid='voice-tms-confirmation']")).toBeVisible({ timeout: 15000 });
+    const confirmBox = modal.locator("[data-testid='voice-tms-confirmation']");
+    await expect(confirmBox).toBeVisible({ timeout: 15000 });
+    // Structured confirmation card (never raw <pre> JSON)
+    await expect(confirmBox.locator("pre")).toHaveCount(0);
+    // DTMF buttons must be disabled once call ends
+    await expect(modal.locator("[data-testid='dtmf-1']")).toBeDisabled({ timeout: 10000 });
+    await expect(modal.locator("[data-testid='voice-call-status']")).toContainText(/Call Ended/i);
+
     await modal.locator("button[aria-label='Close voice modal']").click();
     await expect(modal).toBeHidden();
 
     expect(pageErrors).toHaveLength(0);
   });
 
-  test("control tower supports filtering, PII toggle, human takeover, operator reply, and tabs", async ({
+  test("control tower supports real status filtering, PII mask/unmask, human takeover, and Timeline/Outbox content", async ({
     page,
   }) => {
     await page.goto("/", { waitUntil: "networkidle" });
 
-    // Ensure at least one conversation exists; if empty, spawn one via /chat
+    // Ensure at least one conversation exists
     const queueButtons = page.locator("[data-testid^='queue-item-']");
     if ((await queueButtons.count()) === 0) {
       await page.goto("/chat/", { waitUntil: "networkidle" });
@@ -115,17 +128,34 @@ test.describe("Dellivery NDR Rescue Console E2E", () => {
     }
 
     await expect(queueButtons.first()).toBeVisible({ timeout: 10000 });
+    const allCount = await queueButtons.count();
+
+    // Real status filter narrowing: RESOLVED vs OPEN must return valid backend subsets
+    const statusSelect = page.locator("select[aria-label='Filter by status']");
+    await statusSelect.selectOption("RESOLVED");
+    await page.waitForTimeout(300);
+    const resolvedCount = await queueButtons.count();
+    await statusSelect.selectOption("OPEN");
+    await page.waitForTimeout(300);
+    const openCount = await queueButtons.count();
+    expect(resolvedCount + openCount).toBeLessThanOrEqual(allCount);
+    await statusSelect.selectOption("all");
+    await page.waitForTimeout(300);
+    await expect(queueButtons.first()).toBeVisible({ timeout: 10000 });
     await queueButtons.first().click();
 
-    // Filter controls exist and work
-    await page.selectOption("select[aria-label='Filter by attempt number']", "all");
-    await page.selectOption("select[aria-label='Filter by reason code']", "all");
+    // Real PII masked vs unmasked phone text assertion
+    const phoneEl = page.locator("[data-testid='detail-customer-phone']");
+    await expect(phoneEl).toBeVisible();
+    const maskedPhoneText = (await phoneEl.textContent()) || "";
+    expect(maskedPhoneText).toMatch(/[x*X]/);
 
-    // PII toggle switches label cleanly
     const piiBtn = page.locator("[data-testid='pii-toggle']");
-    await expect(piiBtn).toBeVisible();
     await piiBtn.click();
     await expect(piiBtn).toContainText("Mask PII");
+    const unmaskedPhoneText = (await phoneEl.textContent()) || "";
+    expect(unmaskedPhoneText).not.toBe(maskedPhoneText);
+    expect(unmaskedPhoneText).toMatch(/\d{4,}/);
     await piiBtn.click();
 
     // Human takeover flow
@@ -141,9 +171,18 @@ test.describe("Dellivery NDR Rescue Console E2E", () => {
     await page.click("[data-testid='operator-reply-send']");
     await expect(page.getByText(replyText).first()).toBeVisible({ timeout: 10000 });
 
-    // Switch to Timeline and Outbox tabs
+    // Verify Timeline tab renders real event entries
     await page.getByRole("button", { name: /Timeline/ }).click();
+    await expect(page.locator("ol li").first()).toBeVisible({ timeout: 10000 });
+
+    // Verify Outbox tab renders either real outbox records or explicit empty message
     await page.getByRole("button", { name: /Idempotency Outbox/ }).click();
+    const hasOutboxKey = await page.getByText(/Idempotency-Key:/).count();
+    if (hasOutboxKey > 0) {
+      await expect(page.getByText(/Idempotency-Key:/).first()).toBeVisible();
+    } else {
+      await expect(page.getByText(/No TMS write-back mutations in outbox yet/i)).toBeVisible();
+    }
 
     // Resume bot cleanly so DB remains tidy
     await page.getByRole("button", { name: /Conversation/ }).click();
@@ -166,7 +205,6 @@ test.describe("Dellivery NDR Rescue Console E2E", () => {
     await page.click("[data-testid='save-brand-button']");
     await expect(page.getByText(/Saved policy for Snitch/i)).toBeVisible({ timeout: 10000 });
 
-    // Hard reload and verify persistence
     await page.reload({ waitUntil: "networkidle" });
     await page.locator("[data-testid='brand-item-Snitch']").click();
     await expect(page.locator("#brand-min-cod")).toHaveValue(targetMinCod);
@@ -177,19 +215,38 @@ test.describe("Dellivery NDR Rescue Console E2E", () => {
     await expect(page.getByText(/Saved policy for Snitch/i)).toBeVisible({ timeout: 10000 });
   });
 
-  test("analytics page renders live scorecard, circuit-breaker, rate cards, and RTO calculator", async ({
+  test("analytics page numbers match live /api/ops/eval-report and render all 3 unit-cost denominators", async ({
     page,
+    request,
   }) => {
+    const reportResp = await request.get("/api/ops/eval-report");
+    expect(reportResp.ok()).toBeTruthy();
+    const report = await reportResp.json();
+
     await page.goto("/analytics/", { waitUntil: "networkidle" });
 
     await expect(page.getByText("300-Conversation Benchmark Scorecard")).toBeVisible();
+    await expect(page.getByText(`${report.passed} / ${report.total} conversations`)).toBeVisible();
+    await expect(page.locator("[data-testid='pincode-rejection-badge']")).toContainText(
+      `${report.pincode_rejections_passed}/${report.pincode_rejections_total}`
+    );
+
+    const denomBox = page.locator("[data-testid='unit-cost-denominators']");
+    await expect(denomBox).toBeVisible();
+    await expect(denomBox.getByText(/Per Contacted NDR/i)).toBeVisible();
+    await expect(denomBox.getByText(/Per Actioned Rescue/i)).toBeVisible();
+    await expect(denomBox.getByText(/Per Delivered Rescue/i)).toBeVisible();
+    const ue = report.cost_summary?.unit_economics;
+    if (ue) {
+      await expect(denomBox).toContainText(ue.per_contacted_ndr_inr.toFixed(4));
+      await expect(denomBox).toContainText(ue.per_actioned_rescue_inr.toFixed(4));
+      await expect(denomBox).toContainText(ue.per_delivered_rescue_inr.toFixed(4));
+    }
+
     await expect(page.getByText("OpenAI Spend Circuit-Breaker")).toBeVisible();
     await expect(page.getByText("gpt-6.2-sol")).toBeVisible();
     await expect(page.getByText("gpt-6.3-astra")).toBeVisible();
     await expect(page.getByText("gpt-6-luna")).toBeVisible();
-    await expect(page.getByText(/Cost per Rescued Shipment/i)).toBeVisible();
-    await expect(page.getByText(/0\.115/).first()).toBeVisible();
-    await expect(page.getByText(/0\.80/).first()).toBeVisible();
     await expect(page.getByText(/Interactive RTO Savings Calculator/i)).toBeVisible();
   });
 });

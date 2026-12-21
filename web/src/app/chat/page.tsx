@@ -180,8 +180,17 @@ export default function ChatSimulatorPage() {
     if (!selectedId || reminding) return;
     setReminding(true);
     try {
-      await api.triggerChatReminder(selectedId);
-      pushToast("success", "No-reply reminder simulated.");
+      const res = await api.triggerChatReminder(selectedId);
+      const msgs = Array.isArray(res.messages) ? res.messages : [];
+      const status = String(res.status || "").toUpperCase();
+      const outcome = String(res.outcome || "").toLowerCase();
+      if (status === "NEEDS_OPS" || status === "ESCALATED" || outcome === "escalated" || res.voice_queued) {
+        pushToast("info", "Escalated to human ops (max 1 reminder cap reached).");
+      } else if (msgs.length > 0) {
+        pushToast("success", "Reminder sent.");
+      } else {
+        pushToast("info", "No reminder needed for this conversation.");
+      }
       await loadDetail(selectedId);
       await loadList();
     } catch (err) {
@@ -297,12 +306,16 @@ export default function ChatSimulatorPage() {
               </label>
             </div>
 
+            <p className="mt-2 text-[10px] leading-relaxed text-ink-subtle" data-testid="spawn-scope-note">
+              Reason code and language apply to both modes. Brand, city, and attempt selectors apply to local demo fallback only (live TMS <code className="font-mono">/v1/sandbox/ndr</code> assigns them).
+            </p>
+
             <button
               type="button"
               onClick={() => void handleSpawn()}
               disabled={spawning}
               data-testid="spawn-ndr-button"
-              className="control-btn-primary mt-3 w-full py-2"
+              className="control-btn-primary mt-2.5 w-full py-2"
             >
               <Plus size={14} weight="bold" />
               {spawning ? "Spawning NDR..." : "Spawn Fresh Sandbox NDR"}
@@ -503,7 +516,10 @@ export default function ChatSimulatorPage() {
           customerName={detail.customer_name}
           language={detail.language}
           codAmount={detail.cod_amount}
-          onCallUpdated={() => void loadDetail(detail.id)}
+          onCallUpdated={() => {
+            void loadDetail(detail.id);
+            void loadList();
+          }}
         />
       )}
     </div>

@@ -23,6 +23,7 @@ function extractPct(entry: { total: number; passed: number; accuracy_pct?: numbe
 export default function AnalyticsPage() {
   const [report, setReport] = useState<EvalReport | null>(null);
   const [metrics, setMetrics] = useState<MetricsResponse | null>(null);
+  const [metricsError, setMetricsError] = useState<string | null>(null);
   const [reportError, setReportError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
 
@@ -35,9 +36,15 @@ export default function AnalyticsPage() {
   const loadData = useCallback(async () => {
     setLoading(true);
     setReportError(null);
+    setMetricsError(null);
     const [mRes, rRes] = await Promise.allSettled([api.metrics(), api.evalReport()]);
     if (mRes.status === "fulfilled") {
       setMetrics(mRes.value);
+    } else {
+      setMetrics(null);
+      setMetricsError(
+        mRes.reason instanceof Error ? mRes.reason.message : "Live spend metrics unavailable."
+      );
     }
     if (rRes.status === "fulfilled") {
       setReport(rRes.value);
@@ -68,17 +75,98 @@ export default function AnalyticsPage() {
     return null;
   }, [report]);
 
+  const unitCosts = useMemo(() => {
+    const csUe = report?.cost_summary?.unit_economics;
+    const ue = report?.unit_economics;
+    const cs = report?.cost_summary;
+    const gstMsgInr = metrics?.cost.rate_cards.whatsapp_utility_gst_inr ?? 0.1357;
+    const totalEval = report?.total && report.total > 0 ? report.total : 300;
+    const outboundMsgs = ue?.outbound_messages ?? report?.outbound_messages ?? 0;
+    const avgMsgs =
+      typeof ue?.avg_msgs_per_convo === "number"
+        ? ue.avg_msgs_per_convo
+        : outboundMsgs > 0
+          ? outboundMsgs / totalEval
+          : 2.73;
+
+    const waPerNdr =
+      csUe?.whatsapp_per_convo_inr ??
+      ue?.whatsapp_cost_per_ndr_inr ??
+      avgMsgs * gstMsgInr;
+    const voicePerNdr =
+      csUe?.voice_blended_per_convo_inr ??
+      ue?.voice_blended_per_ndr_inr ??
+      0.084;
+    const llmPerNdr = typeof cs?.avg_cost_per_convo_inr === "number" ? cs.avg_cost_per_convo_inr : 0;
+
+    const perContactedNdr =
+      csUe?.per_contacted_ndr_inr ??
+      ue?.cost_per_contacted_ndr_inr ??
+      cs?.cost_per_contacted_ndr_inr ??
+      (waPerNdr + voicePerNdr + llmPerNdr);
+
+    const actionedRescues =
+      csUe?.actioned_rescues ??
+      ue?.actioned_rescues ??
+      cs?.actioned_rescues ??
+      ((report?.by_action?.reattempt?.passed ?? 0) +
+        (report?.by_action?.address_update?.passed ?? 0) +
+        (report?.by_action?.prepaid?.passed ?? 0));
+
+    const actionedRate =
+      csUe?.actioned_rescue_rate_pct !== undefined
+        ? csUe.actioned_rescue_rate_pct / 100
+        : ue?.actioned_rescue_rate_pct !== undefined
+          ? ue.actioned_rescue_rate_pct / 100
+          : cs?.actioned_rescue_rate_pct !== undefined
+            ? cs.actioned_rescue_rate_pct / 100
+            : actionedRescues > 0
+              ? actionedRescues / totalEval
+              : 0.61;
+
+    const deliveredAssumption =
+      ue?.delivered_success_assumption_pct !== undefined
+        ? ue.delivered_success_assumption_pct / 100
+        : 0.7;
+
+    const deliveredRate =
+      csUe?.delivered_rescue_rate_pct !== undefined
+        ? csUe.delivered_rescue_rate_pct / 100
+        : ue?.delivered_rescue_rate_pct !== undefined
+          ? ue.delivered_rescue_rate_pct / 100
+          : cs?.delivered_rescue_rate_pct !== undefined
+            ? cs.delivered_rescue_rate_pct / 100
+            : actionedRate * deliveredAssumption;
+
+    const perActionedRescue =
+      csUe?.per_actioned_rescue_inr ??
+      ue?.cost_per_actioned_rescue_inr ??
+      cs?.cost_per_actioned_rescue_inr ??
+      (actionedRate > 0 ? perContactedNdr / actionedRate : null);
+
+    const perDeliveredRescue =
+      csUe?.per_delivered_rescue_inr ??
+      ue?.cost_per_delivered_rescue_inr ??
+      cs?.cost_per_delivered_rescue_inr ??
+      (deliveredRate > 0 ? perContactedNdr / deliveredRate : null);
+
+    return {
+      perContactedNdr,
+      perActionedRescue,
+      perDeliveredRescue,
+      actionedRescueRatePct: actionedRate * 100,
+      deliveredRescueRatePct: deliveredRate * 100,
+    };
+  }, [metrics, report]);
+
   const calc = useMemo(() => {
     const dropPctPoints = Math.max(0, baselineRtoPct - targetRtoPct);
     const rtosSaved = Math.round((ndrVolume * dropPctPoints) / 100);
     const savingsInrLow = rtosSaved * 150;
     const savingsInrHigh = rtosSaved * 200;
     const savingsInrSelected = rtosSaved * rtoCostPerOrder;
-    const unitCostInr =
-      metrics?.cost.cost_per_rescued_inr !== null && metrics?.cost.cost_per_rescued_inr !== undefined
-        ? metrics.cost.cost_per_rescued_inr
-        : (metrics?.cost.rate_cards.whatsapp_utility_gst_inr ?? 0.1357) * 3;
-    const programCostEst = ndrVolume * unitCostInr;
+    // Always multiply total NDR volume by per-contacted-NDR cost (never per-rescued cost)
+    const programCostEst = ndrVolume * unitCosts.perContactedNdr;
     const netSavings = savingsInrSelected - programCostEst;
     return {
       dropPctPoints,
@@ -88,8 +176,9 @@ export default function AnalyticsPage() {
       savingsInrSelected,
       programCostEst,
       netSavings,
+      costPerNdrUsed: unitCosts.perContactedNdr,
     };
-  }, [baselineRtoPct, metrics, ndrVolume, rtoCostPerOrder, targetRtoPct]);
+  }, [baselineRtoPct, ndrVolume, rtoCostPerOrder, targetRtoPct, unitCosts.perContactedNdr]);
 
   const budget = metrics?.budget;
   const cost = metrics?.cost;
@@ -112,6 +201,22 @@ export default function AnalyticsPage() {
           Refresh Report
         </button>
       </div>
+
+      {metricsError && (
+        <div
+          role="alert"
+          data-testid="metrics-error-banner"
+          className="flex items-center justify-between gap-2 rounded-md border border-sla-red-border bg-sla-red-bg px-3 py-2 text-xs text-red-700 dark:text-red-300"
+        >
+          <span className="inline-flex items-center gap-1.5">
+            <WarningCircle size={15} weight="bold" className="shrink-0" />
+            Live ops metrics unavailable: {metricsError}
+          </span>
+          <button type="button" onClick={() => void loadData()} className="font-medium underline">
+            Retry
+          </button>
+        </div>
+      )}
 
       {/* Benchmark Scorecard */}
       <section className="control-card p-4">
@@ -459,6 +564,36 @@ export default function AnalyticsPage() {
             </div>
           </div>
 
+          <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-3" data-testid="unit-cost-denominators">
+            <div className="rounded-md border border-border bg-canvas px-2.5 py-2">
+              <div className="text-[10px] font-semibold uppercase text-ink-subtle">Per Contacted NDR</div>
+              <div className="mt-0.5 font-mono text-sm font-bold tabular-nums text-ink">
+                {formatINR(unitCosts.perContactedNdr, 4)}
+              </div>
+              <div className="text-[10px] text-ink-subtle">100% of NDRs (n={report?.total ?? 300})</div>
+            </div>
+            <div className="rounded-md border border-border bg-canvas px-2.5 py-2">
+              <div className="text-[10px] font-semibold uppercase text-ink-subtle">Per Actioned Rescue</div>
+              <div className="mt-0.5 font-mono text-sm font-bold tabular-nums text-emerald-700 dark:text-emerald-400">
+                {formatINR(unitCosts.perActionedRescue, 4)}
+              </div>
+              <div className="text-[10px] text-ink-subtle">
+                {unitCosts.actionedRescueRatePct.toFixed(1)}% actioned
+              </div>
+            </div>
+            <div className="rounded-md border border-emerald-200 bg-emerald-50 px-2.5 py-2 dark:border-emerald-800 dark:bg-emerald-950/40">
+              <div className="text-[10px] font-semibold uppercase text-emerald-700 dark:text-emerald-300">
+                Per Delivered Rescue
+              </div>
+              <div className="mt-0.5 font-mono text-sm font-bold tabular-nums text-emerald-800 dark:text-emerald-200">
+                {formatINR(unitCosts.perDeliveredRescue, 4)}
+              </div>
+              <div className="text-[10px] text-emerald-700 dark:text-emerald-300">
+                {unitCosts.deliveredRescueRatePct.toFixed(1)}% delivered est.
+              </div>
+            </div>
+          </div>
+
           <p className="mt-2.5 text-[11px] leading-relaxed text-ink-subtle">
             {cost?.rate_cards.source_note ||
               "Dec 2026 verified rate cards separated strictly from measured LLM spend."}
@@ -549,7 +684,9 @@ export default function AnalyticsPage() {
               <div className="mt-1 font-mono text-lg font-bold tabular-nums text-ink">
                 {formatINRWhole(calc.programCostEst)}
               </div>
-              <div className="text-[10px] text-ink-subtle">based on live/rate card</div>
+              <div className="text-[10px] text-ink-subtle">
+                {formatINR(calc.costPerNdrUsed, 4)} / NDR
+              </div>
             </div>
             <div className="rounded-md border border-emerald-200 bg-emerald-50 p-3 dark:border-emerald-800 dark:bg-emerald-950/40">
               <div className="text-[10px] font-semibold uppercase text-emerald-700 dark:text-emerald-300">
