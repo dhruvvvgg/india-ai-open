@@ -43,6 +43,7 @@ _ENC_PREFIX = "enc:v1:"
 _DB_LOCK = Lock()
 _ENGINE: Engine | None = None
 _ENGINE_URL: str | None = None
+_EXPLICIT_CONFIG: bool = False
 _SESSION_FACTORY: sessionmaker[Session] | None = None
 
 
@@ -361,7 +362,7 @@ def _build_engine(database_url: str) -> Engine:
 
 def configure_database(database_url: str, create_tables: bool = True) -> Engine:
     """Point the global SQLAlchemy engine at a specific URL (useful for tests or startup)."""
-    global _ENGINE, _ENGINE_URL, _SESSION_FACTORY
+    global _ENGINE, _ENGINE_URL, _EXPLICIT_CONFIG, _SESSION_FACTORY
     url = database_url.strip()
     if url.startswith("postgres://"):
         url = "postgresql://" + url[len("postgres://") :]
@@ -370,6 +371,7 @@ def configure_database(database_url: str, create_tables: bool = True) -> Engine:
             _ENGINE.dispose()
         _ENGINE = _build_engine(url)
         _ENGINE_URL = url
+        _EXPLICIT_CONFIG = True
         _SESSION_FACTORY = sessionmaker(
             bind=_ENGINE,
             autoflush=False,
@@ -382,10 +384,27 @@ def configure_database(database_url: str, create_tables: bool = True) -> Engine:
         return _ENGINE
 
 
+def reset_database() -> None:
+    """Clear any explicitly configured engine so get_engine() reloads from env settings."""
+    global _ENGINE, _ENGINE_URL, _EXPLICIT_CONFIG, _SESSION_FACTORY
+    with _DB_LOCK:
+        if _ENGINE is not None:
+            _ENGINE.dispose()
+        _ENGINE = None
+        _ENGINE_URL = None
+        _EXPLICIT_CONFIG = False
+        _SESSION_FACTORY = None
+
+
 def get_engine() -> Engine:
     global _ENGINE, _ENGINE_URL, _SESSION_FACTORY
+    with _DB_LOCK:
+        if _ENGINE is not None and _EXPLICIT_CONFIG:
+            return _ENGINE
     target_url = load_settings().database_url
     with _DB_LOCK:
+        if _ENGINE is not None and _EXPLICIT_CONFIG:
+            return _ENGINE
         if _ENGINE is None or _ENGINE_URL != target_url:
             if _ENGINE is not None:
                 _ENGINE.dispose()
