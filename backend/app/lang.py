@@ -159,7 +159,8 @@ PINCODE_MALFORMED_TRAILING_RE = re.compile(
 
 # Address intent lead-in prefixes to strip from line1
 ADDRESS_PREFIX_RE = re.compile(
-    r"(?i)^\s*(?:the\s+address\s+is\s+wrong\.?\s*(?:it\s+is\s+)?|"
+    r"(?i)^\s*(?:sorry[,.\s]+|apologies[,.\s]+|maaf\s+kijiye[,.\s]+|माफ़\s+कीजिए[,।.\s]+|மன்னிக்கவும்[,.\s]+|"
+    r"the\s+address\s+is\s+wrong\.?\s*(?:it\s+is\s+)?|"
     r"address\s+is\s+wrong\.?\s*(?:it\s+is\s+)?|"
     r"wrong\s+address\.?\s*(?:it\s+is\s+)?|"
     r"house\s*(?:no\.?|number)\s+(?:is\s+)?missing\.?\s*(?:full\s+address\s*:\s*)?|"
@@ -167,6 +168,7 @@ ADDRESS_PREFIX_RE = re.compile(
     r"new\s+address\s*:\s*|"
     r"full\s+address\s*:\s*|"
     r"address\s*:\s*|"
+    r"it\s+is\s+|"
     r"deliver\s+to\s+|"
     r"send\s+to\s+|"
     r"address\s+galat\s+hai\.?\s*(?:mera\s+address\s+)?|"

@@ -158,6 +158,12 @@ def test_multilingual_address_and_malformed_pincode():
     assert is_only_pincode_update("माफ़ कीजिए, 800012 है") == ("800012", None)
     assert is_only_pincode_update("மன்னிக்கவும், 641012") == ("641012", None)
 
+    # Conversational apology lead-in stripped cleanly from line1
+    sorry_addr = parse_address("Sorry, Flat 302, Shanti Apartments, near SBI ATM, 560038")
+    assert sorry_addr.line1 == "Flat 302, Shanti Apartments"
+    assert sorry_addr.landmark == "SBI ATM"
+    assert sorry_addr.pincode == "560038"
+
 
 def test_intent_classifiers_four_languages():
     assert is_confirm("Yes, correct")
