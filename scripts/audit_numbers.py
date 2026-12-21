@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Cross-check repository metrics, editorial hygiene, and doc consistency."""
+"""Cross-check repository metrics, eval sync, editorial hygiene, and doc consistency."""
 
 from __future__ import annotations
 
@@ -17,9 +17,15 @@ def fail(errors: list[str], msg: str) -> None:
 
 def check_eval_summary(errors: list[str]) -> dict:
     path = ROOT / "eval" / "reports" / "eval_summary.json"
+    mirror = ROOT / "backend" / "app" / "data" / "eval_summary.json"
     if not path.exists():
         fail(errors, f"Missing {path}")
         return {}
+    if not mirror.exists():
+        fail(errors, f"Missing bundled mirror {mirror}")
+    elif path.read_bytes() != mirror.read_bytes():
+        fail(errors, "eval/reports/eval_summary.json and backend/app/data/eval_summary.json are out of sync")
+
     data = json.loads(path.read_text(encoding="utf-8"))
 
     total = data.get("total", 0)
@@ -29,7 +35,10 @@ def check_eval_summary(errors: list[str]) -> dict:
     if passed > total or passed < 0:
         fail(errors, f"Invalid eval passed/total: {passed}/{total}")
     if data.get("pincode_rejections_passed") != 11 or data.get("pincode_rejections_total") != 11:
-        fail(errors, f"Expected pincode rejections 11/11, got {data.get('pincode_rejections_passed')}/{data.get('pincode_rejections_total')}")
+        fail(
+            errors,
+            f"Expected pincode rejections 11/11, got {data.get('pincode_rejections_passed')}/{data.get('pincode_rejections_total')}",
+        )
     if data.get("safety_violations") != 0:
         fail(errors, f"Expected 0 safety violations, got {data.get('safety_violations')}")
 
@@ -46,6 +55,17 @@ def check_eval_summary(errors: list[str]) -> dict:
         fail(errors, f"Expected script fidelity 118/118, got {script_passed}/{script_total}")
 
     return data
+
+
+def check_adversarial_cases(errors: list[str]) -> int:
+    path = ROOT / "eval" / "adversarial_cases.jsonl"
+    if not path.exists():
+        fail(errors, f"Missing {path}")
+        return 0
+    rows = [line for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    if len(rows) != 25:
+        fail(errors, f"Expected 25 adversarial cases in {path}, got {len(rows)}")
+    return len(rows)
 
 
 def check_raw_pack_if_present(errors: list[str]) -> None:
@@ -82,11 +102,12 @@ def check_doc_consistency(errors: list[str], eval_data: dict) -> None:
         return
     headline = f"{eval_data['passed']}/{eval_data['total']}"
     required_snippets = {
-        "README.md": [headline, "11/11", "118/118", "1,852,500", "0.115"],
-        "docs/CASE_STUDY.md": [headline, "11/11", "118/118", "1,852,500", "0.115"],
-        "docs/FREEZE.md": [headline, "11/11", "118/118", "50/50"],
-        "docs/WALKTHROUGH.md": ["/chat", "/brands", "/analytics"],
+        "README.md": [headline, "11/11", "118/118", "25/25", "95/95", "9/9", "1,852,500", "0.115", "0.4549", "0.7457", "1.0653"],
+        "docs/CASE_STUDY.md": [headline, "11/11", "118/118", "25/25", "95/95", "9/9", "1,852,500", "0.115", "0.4549", "0.7457", "1.0653"],
+        "docs/FREEZE.md": [headline, "11/11", "118/118", "25/25", "95/95", "9/9"],
+        "docs/WALKTHROUGH.md": ["/chat", "/brands", "/analytics", "25/25"],
         "docs/generated/SCORECARD.md": [headline, "11/11", "118/118"],
+        "docs/generated/COST_ANALYSIS.md": ["0.4549", "0.7457", "1.0653"],
     }
     for rel, snippets in required_snippets.items():
         p = ROOT / rel
@@ -132,6 +153,7 @@ def check_tracked_hygiene(errors: list[str]) -> None:
 def main() -> int:
     errors: list[str] = []
     eval_data = check_eval_summary(errors)
+    adv_count = check_adversarial_cases(errors)
     check_raw_pack_if_present(errors)
     check_discovery_word_count(errors)
     check_doc_consistency(errors, eval_data)
@@ -145,10 +167,12 @@ def main() -> int:
 
     print("AUDIT PASSED:")
     print(f"  - Eval scorecard: {eval_data.get('passed')}/{eval_data.get('total')} ({eval_data.get('accuracy_pct'):.2f}%)")
+    print("  - Eval mirror sync: eval/reports/eval_summary.json == backend/app/data/eval_summary.json")
+    print(f"  - Adversarial suite: {adv_count} cases present")
     print(f"  - Pincode rejections: {eval_data.get('pincode_rejections_passed')}/{eval_data.get('pincode_rejections_total')}")
     print(f"  - Script fidelity: {eval_data.get('script_fidelity_passed')}/{eval_data.get('script_fidelity_total')}")
     print(f"  - Safety violations: {eval_data.get('safety_violations')}")
-    print("  - Zero em/en dashes, zero tracked raw/secret/DB files, docs consistent.")
+    print("  - Zero em/en dashes, zero tracked raw/secret/DB/tsbuildinfo files, docs consistent.")
     return 0
 
 
