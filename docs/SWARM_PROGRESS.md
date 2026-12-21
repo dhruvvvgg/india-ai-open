@@ -4,8 +4,8 @@ Updated by task owners after verified commits.
 
 | Milestone | Owner | Status | Commit SHA | Notes |
 | --- | --- | --- | --- | --- |
-| M01: Pack copy, live `/payment-mode` probe, `docs/SCHEMAS.md` | discovery | [IN PROGRESS] | pending | Updating after commit |
-| M02: `docs/discovery.md` (<= 2 pages), `docs/DECISIONS.md` (D01-D12), tracker | discovery | [IN PROGRESS] | pending | Updating after commit |
+| M01: Pack copy, live `/payment-mode` probe, `docs/SCHEMAS.md` | discovery | [DONE] | `2a97755` | Pack copied to gitignored `data/raw/pack/`; exact replay verified |
+| M02: `docs/discovery.md` (<= 2 pages), `docs/DECISIONS.md` (D01-D12), tracker | discovery | [DONE] | `e736038` | `discovery.md` = 823 words; zero em/en dashes |
 | M03: `.gitignore`, config, SQLAlchemy DB + Fernet secrets, Makefile | infra | [PENDING] | - | Wait for infra post |
 | M04: `tms_client.py` (token bucket, retries, pincode cache, outbox) + tests | infra | [PENDING] | - | Wait for infra post |
 | M05: Agent core Tier 0 deterministic + PII vault + policy guardrails | agentcore | [PENDING] | - | Wait for agentcore post |
