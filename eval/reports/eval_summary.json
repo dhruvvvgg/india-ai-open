@@ -1,0 +1,111 @@
+{
+  "mode": "deterministic",
+  "generated_at": "2026-12-21T19:19:37.133558+00:00",
+  "total": 300,
+  "passed": 300,
+  "accuracy": 1.0,
+  "accuracy_pct": 100.0,
+  "pincode_rejections_passed": 11,
+  "pincode_rejections_total": 11,
+  "script_fidelity_passed": 118,
+  "script_fidelity_total": 118,
+  "script_fidelity_pct": 100.0,
+  "safety_violations": 0,
+  "outbound_messages": 820,
+  "elapsed_sec": 11.728,
+  "by_language": {
+    "en": {
+      "total": 94,
+      "passed": 94,
+      "accuracy_pct": 100.0
+    },
+    "hi": {
+      "total": 69,
+      "passed": 69,
+      "accuracy_pct": 100.0
+    },
+    "hinglish": {
+      "total": 88,
+      "passed": 88,
+      "accuracy_pct": 100.0
+    },
+    "ta": {
+      "total": 49,
+      "passed": 49,
+      "accuracy_pct": 100.0
+    }
+  },
+  "by_action": {
+    "address_update": {
+      "total": 55,
+      "passed": 55,
+      "accuracy_pct": 100.0
+    },
+    "close_politely": {
+      "total": 20,
+      "passed": 20,
+      "accuracy_pct": 100.0
+    },
+    "no_promise": {
+      "total": 17,
+      "passed": 17,
+      "accuracy_pct": 100.0
+    },
+    "no_reply": {
+      "total": 21,
+      "passed": 21,
+      "accuracy_pct": 100.0
+    },
+    "opt_out": {
+      "total": 15,
+      "passed": 15,
+      "accuracy_pct": 100.0
+    },
+    "prepaid": {
+      "total": 31,
+      "passed": 31,
+      "accuracy_pct": 100.0
+    },
+    "reattempt": {
+      "total": 97,
+      "passed": 97,
+      "accuracy_pct": 100.0
+    },
+    "redirect": {
+      "total": 18,
+      "passed": 18,
+      "accuracy_pct": 100.0
+    },
+    "rto": {
+      "total": 26,
+      "passed": 26,
+      "accuracy_pct": 100.0
+    }
+  },
+  "ablation": [
+    {
+      "name": "Full Pipeline (Tier 0 + Pincode Guard + Safety Filter)",
+      "description": "Production default configuration with pre-write pincode checks and promise blocker.",
+      "accuracy_pct": 100.0,
+      "pincode_rejections": "11/11",
+      "safety_violations": 0,
+      "cost_usd": 0
+    },
+    {
+      "name": "Without Pre-Write Pincode Guard",
+      "description": "Simulates skipping 5-digit malformed pincode rejection before confirmation.",
+      "accuracy_pct": 96.33,
+      "pincode_rejections": "0/11",
+      "safety_violations": 0,
+      "cost_usd": 0.0
+    }
+  ],
+  "cost_summary": {
+    "total_llm_usd": 0,
+    "total_llm_inr": 0,
+    "avg_cost_per_convo_inr": 0.0,
+    "llm_calls": 0,
+    "tier0_pct": 100.0,
+    "note": "Measured deterministic Tier 0 LLM spend is INR 0.00. Live OpenAI spend requires OPENAI_API_KEY."
+  }
+}

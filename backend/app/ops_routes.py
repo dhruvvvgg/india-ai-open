@@ -156,7 +156,7 @@ def _urgency_score(conv: Conversation, now: datetime) -> float:
     score = 0.0
     if conv.status not in _RESOLVED_STATUSES:
         score += 1000.0
-    if conv.status == "NEEDS_OPS":
+    if conv.status in ("NEEDS_OPS", "ESCALATED"):
         score += 500.0
     if conv.attempt_no >= 2:
         score += 300.0
@@ -875,7 +875,7 @@ def get_ops_metrics(db: Session = Depends(get_db)) -> dict[str, Any]:
             voice_queued_count += 1
         if c.opted_out or c.status == "OPTED_OUT":
             opted_out_count += 1
-        if c.status == "NEEDS_OPS":
+        if c.status in ("NEEDS_OPS", "ESCALATED"):
             needs_ops_count += 1
         outcome = (c.outcome or "").lower()
         if outcome in {x.lower() for x in _RESCUED_OUTCOMES} or c.status == "RESCUED":
