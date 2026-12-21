@@ -23,6 +23,7 @@ from sqlalchemy import (
     Integer,
     String,
     Text,
+    UniqueConstraint,
     create_engine,
     event,
     func,
@@ -35,8 +36,9 @@ from sqlalchemy.orm import (
     mapped_column,
     sessionmaker,
 )
+from sqlalchemy.pool import NullPool
 
-from app.config import load_settings, now_utc, resolve_eval_key_secret
+from .config import load_settings, normalize_database_url, now_utc, resolve_eval_key_secret
 
 _ENC_PREFIX = "enc:v1:"
 
@@ -111,10 +113,14 @@ class Base(DeclarativeBase):
 
 class NDREvent(Base):
     __tablename__ = "ndr_events"
+    __table_args__ = (
+        UniqueConstraint("tenant_key_hash", "awb", name="uq_ndr_tenant_awb"),
+        UniqueConstraint("tenant_key_hash", "ndr_id", name="uq_ndr_tenant_ndr_id"),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    ndr_id: Mapped[str] = mapped_column(String(64), unique=True, index=True)
-    awb: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    ndr_id: Mapped[str] = mapped_column(String(64), index=True)
+    awb: Mapped[str] = mapped_column(String(64), index=True)
     brand: Mapped[str] = mapped_column(String(128), default="default", index=True)
     reason_code: Mapped[str] = mapped_column(String(64), default="", index=True)
     courier_remark: Mapped[str] = mapped_column(Text, default="")
@@ -134,7 +140,7 @@ class NDREvent(Base):
     tms_status: Mapped[str] = mapped_column(String(32), default="NDR")
     source: Mapped[str] = mapped_column(String(32), default="tms_sync")
     is_eval: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
-    tenant_key_hash: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    tenant_key_hash: Mapped[str] = mapped_column(String(64), default="", nullable=False, index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=now_utc, onupdate=now_utc
@@ -171,12 +177,16 @@ class Conversation(Base):
     last_reminder_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
+    last_customer_or_outreach_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     voice_queued: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
     voice_queued_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
     opted_out: Mapped[bool] = mapped_column(Boolean, default=False)
     payment_link: Mapped[str | None] = mapped_column(Text, nullable=True)
+    tier0_turns_count: Mapped[int] = mapped_column(Integer, default=0)
     llm_calls_count: Mapped[int] = mapped_column(Integer, default=0)
     astra_calls_count: Mapped[int] = mapped_column(Integer, default=0)
     source: Mapped[str] = mapped_column(String(32), default="ops")
@@ -334,6 +344,15 @@ class AppMeta(Base):
     )
 
 
+def _is_serverless_db_mode() -> bool:
+    import os
+
+    for key in ("VERCEL", "SERVERLESS_DB"):
+        if os.getenv(key, "").strip().lower() in ("1", "true", "yes", "on"):
+            return True
+    return False
+
+
 def _build_engine(database_url: str) -> Engine:
     is_sqlite = database_url.startswith("sqlite:")
     connect_args: dict[str, Any] = {}
@@ -341,6 +360,8 @@ def _build_engine(database_url: str) -> Engine:
     if is_sqlite:
         connect_args["check_same_thread"] = False
         engine_kwargs["connect_args"] = connect_args
+    elif _is_serverless_db_mode():
+        engine_kwargs["poolclass"] = NullPool
     else:
         engine_kwargs["pool_pre_ping"] = True
         engine_kwargs["pool_recycle"] = 300
@@ -363,9 +384,7 @@ def _build_engine(database_url: str) -> Engine:
 def configure_database(database_url: str, create_tables: bool = True) -> Engine:
     """Point the global SQLAlchemy engine at a specific URL (useful for tests or startup)."""
     global _ENGINE, _ENGINE_URL, _EXPLICIT_CONFIG, _SESSION_FACTORY
-    url = database_url.strip()
-    if url.startswith("postgres://"):
-        url = "postgresql://" + url[len("postgres://") :]
+    url = normalize_database_url(database_url)
     with _DB_LOCK:
         if _ENGINE is not None:
             _ENGINE.dispose()

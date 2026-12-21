@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from threading import Lock
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from zoneinfo import ZoneInfo
 
 try:
@@ -52,13 +53,52 @@ def _parse_int(raw: str | None, default: int) -> int:
     return int(raw.strip())
 
 
+_PG_SCHEMES = {
+    "postgres",
+    "postgresql",
+    "postgresql+psycopg2",
+    "postgresql+asyncpg",
+    "postgresql+psycopg",
+}
+
+_SUPPORTED_PG_QUERY_PARAMS = {
+    "sslmode",
+    "channel_binding",
+    "connect_timeout",
+    "application_name",
+    "options",
+    "target_session_attrs",
+    "sslrootcert",
+    "sslcert",
+    "sslkey",
+}
+
+
 def normalize_database_url(raw: str | None) -> str:
-    """Use Postgres when configured; fall back to local SQLite (or /tmp on Vercel)."""
+    """Use Postgres (psycopg v3) when configured; fall back to local SQLite (or /tmp on Vercel)."""
     global _WARNED_EPHEMERAL_DB
     if raw and raw.strip():
         url = raw.strip()
-        if url.startswith("postgres://"):
-            url = "postgresql://" + url[len("postgres://") :]
+        parts = urlsplit(url)
+        scheme_lower = parts.scheme.lower()
+        if scheme_lower in _PG_SCHEMES:
+            query_items = parse_qsl(parts.query, keep_blank_values=False)
+            filtered: list[tuple[str, str]] = []
+            has_sslmode = False
+            for k, v in query_items:
+                kl = k.lower()
+                if kl == "sslmode":
+                    has_sslmode = True
+                    filtered.append(("sslmode", v))
+                elif kl == "ssl" and v.lower() in ("true", "1", "require", "yes"):
+                    if not has_sslmode:
+                        filtered.append(("sslmode", "require"))
+                        has_sslmode = True
+                elif kl in _SUPPORTED_PG_QUERY_PARAMS:
+                    filtered.append((kl, v))
+            return urlunsplit(
+                ("postgresql+psycopg", parts.netloc, parts.path, urlencode(filtered), parts.fragment)
+            )
         return url
     if os.getenv("VERCEL"):
         with _WARN_LOCK:
@@ -183,7 +223,7 @@ def load_settings() -> Settings:
         llm_max_astra_calls_per_convo=max(
             0, _parse_int(os.getenv("LLM_MAX_ASTRA_CALLS_PER_CONVO"), 1)
         ),
-        llm_max_output_tokens=max(64, _parse_int(os.getenv("LLM_MAX_OUTPUT_TOKENS"), 220)),
+        llm_max_output_tokens=max(64, _parse_int(os.getenv("LLM_MAX_OUTPUT_TOKENS"), 600)),
         usd_to_inr=_parse_float(os.getenv("USD_TO_INR"), 86.0),
         cron_secret=os.getenv("CRON_SECRET", "").strip(),
         webhook_base_url=os.getenv("WEBHOOK_BASE_URL", "").strip().rstrip("/"),
@@ -289,20 +329,20 @@ def compute_llm_cost_usd(
 ) -> float:
     """Compute exact USD cost for a model call.
 
-    Reasoning tokens are billed at the output token rate. Pass reasoning_tokens
-    only when not already included inside completion_tokens.
+    OpenAI usage.completion_tokens already includes reasoning_tokens, so
+    reasoning_tokens is accepted solely as optional metadata and is not added
+    a second time.
     """
+    _ = reasoning_tokens
     rates = MODEL_PRICING_USD_PER_1M.get(model, MODEL_PRICING_USD_PER_1M["gpt-6.2-sol"])
     safe_prompt = max(0, int(prompt_tokens))
     safe_cached = max(0, min(safe_prompt, int(cached_tokens)))
     safe_completion = max(0, int(completion_tokens))
-    safe_reasoning = max(0, int(reasoning_tokens))
     billable_uncached = safe_prompt - safe_cached
-    billable_output = safe_completion + safe_reasoning
     cost = (
         billable_uncached * rates["input"]
         + safe_cached * rates["cached_input"]
-        + billable_output * rates["output"]
+        + safe_completion * rates["output"]
     ) / 1_000_000.0
     return round(cost, 8)
 

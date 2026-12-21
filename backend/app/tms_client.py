@@ -15,10 +15,11 @@ from email.utils import parsedate_to_datetime
 from typing import Any
 
 import httpx
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
-from app.config import load_settings, now_utc
-from app.db import (
+from .config import load_settings, now_utc
+from .db import (
     PincodeCache,
     TMSAction,
     get_session_factory,
@@ -222,15 +223,11 @@ def _reconcile_shipment(
         got_line1 = _norm_text(addr.get("line1"))
         want_landmark = _norm_text(payload.get("landmark"))
         got_landmark = _norm_text(addr.get("landmark"))
-        line1_match = bool(want_line1) and (want_line1 == got_line1 or want_line1 in got_line1)
-        landmark_match = bool(want_landmark) and (
-            want_landmark == got_landmark or want_landmark in got_landmark
-        )
-        if line1_match or (not want_line1 and landmark_match):
-            return _recovered_response(shipment, action_type)
-        if want_landmark and landmark_match and got_pin == want_pin:
-            return _recovered_response(shipment, action_type)
-        return None
+        if not want_line1 or want_line1 != got_line1:
+            return None
+        if want_landmark and want_landmark != got_landmark:
+            return None
+        return _recovered_response(shipment, action_type)
 
     if action_type == "payment_mode":
         if str(shipment.get("payment_mode", "")).upper() == "PREPAID_PENDING":
@@ -691,8 +688,27 @@ class TMSClient:
                     tenant_key_hash=self.key_hash,
                 )
                 session.add(row)
-                session.commit()
-                action_id = row.id
+                try:
+                    session.commit()
+                    action_id = row.id
+                except IntegrityError:
+                    session.rollback()
+                    raced = (
+                        session.query(TMSAction)
+                        .filter(TMSAction.idempotency_key == idem_key)
+                        .one_or_none()
+                    )
+                    if raced is None:
+                        raise
+                    if raced.status in ("CONFIRMED", "RECONCILED") and raced.response_json:
+                        cached = json_loads(raced.response_json, {})
+                        if isinstance(cached, dict):
+                            return cached
+                    action_id = raced.id
+                    raced.status = "PENDING"
+                    raced.error_message = None
+                    raced.updated_at = now_utc()
+                    session.commit()
 
         attempt_counter = {"count": 0}
 

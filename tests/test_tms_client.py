@@ -1,14 +1,19 @@
-"""Tests for TMSClient rate limiting, retries, pagination, pincode cache, and outbox reconciliation."""
+"""Tests for TMSClient rate limiting, retries, pagination, pincode cache, stateful reconciliation, and concurrency."""
 
 from __future__ import annotations
 
+import json
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
 import httpx
 import pytest
+from sqlalchemy.exc import IntegrityError
 
 from app.db import (
+    NDREvent,
     PincodeCache,
     TMSAction,
     configure_database,
@@ -21,6 +26,7 @@ from app.tms_client import (
     TMSNonRetryableError,
     TMSRetryExhaustedError,
     TokenBucket,
+    _reconcile_shipment,
     compute_idempotency_key,
 )
 
@@ -55,6 +61,125 @@ def _make_client(
         transport=transport,
         token_bucket=token_bucket,
     )
+
+
+class StatefulMockTMS:
+    """Thread-safe stateful mock TMS server honoring Idempotency-Key and optional dropped responses."""
+
+    def __init__(self, *, drop_post_responses: bool = False) -> None:
+        self.lock = threading.Lock()
+        self.drop_post_responses = drop_post_responses
+        self.state: dict[tuple[str, str], dict[str, Any]] = {}
+        self.applied_idem_keys: dict[str, dict[str, Any]] = {}
+        self.mutation_counts: dict[tuple[str, str, str], int] = {}
+        self.post_calls: list[tuple[str, str, str]] = []
+
+    def seed(self, api_key: str, awb: str, initial: dict[str, Any] | None = None) -> None:
+        key_id = api_key
+        with self.lock:
+            self.state[(key_id, awb)] = dict(
+                initial
+                or {
+                    "awb": awb,
+                    "status": "NDR",
+                    "payment_mode": "COD",
+                    "payment_link": None,
+                    "next_attempt": None,
+                    "opted_out": False,
+                    "address": {
+                        "line1": "10 Old Lane",
+                        "landmark": "Near Metro",
+                        "city": "Bengaluru",
+                        "pincode": "560001",
+                    },
+                    "timeline": [],
+                }
+            )
+
+    def _auth_key(self, request: httpx.Request) -> str:
+        auth = request.headers.get("Authorization", "")
+        return auth.replace("Bearer ", "").strip()
+
+    def handle(self, request: httpx.Request) -> httpx.Response:
+        api_key = self._auth_key(request)
+        path = request.url.path
+
+        if request.method == "GET" and path.startswith("/v1/shipments/"):
+            awb = path.split("/")[-1]
+            with self.lock:
+                ship = self.state.get((api_key, awb))
+                if ship is None:
+                    return httpx.Response(404, json={"error": {"code": "NOT_FOUND"}})
+                return httpx.Response(200, json=json.loads(json.dumps(ship)))
+
+        if request.method == "POST" and path.startswith("/v1/shipments/"):
+            parts = path.strip("/").split("/")
+            awb, endpoint = parts[2], parts[3]
+            idem_key = request.headers.get("Idempotency-Key", "")
+            payload = json.loads(request.content.decode("utf-8") or "{}")
+
+            with self.lock:
+                self.post_calls.append((api_key, awb, endpoint))
+                ship = self.state.get((api_key, awb))
+                if ship is None:
+                    return httpx.Response(404, json={"error": {"code": "NOT_FOUND"}})
+
+                if idem_key and idem_key in self.applied_idem_keys:
+                    resp_body = json.loads(json.dumps(self.applied_idem_keys[idem_key]))
+                else:
+                    counter_key = (api_key, awb, endpoint)
+                    self.mutation_counts[counter_key] = self.mutation_counts.get(counter_key, 0) + 1
+                    if endpoint == "reattempt":
+                        ship["status"] = "REATTEMPT_SCHEDULED"
+                        ship["next_attempt"] = {
+                            "date": payload["date"],
+                            "slot": payload["slot"],
+                        }
+                        ship["timeline"].append(
+                            {
+                                "event": "REATTEMPT_SCHEDULED",
+                                "detail": f"{payload['date']} {payload['slot']}",
+                            }
+                        )
+                    elif endpoint == "address":
+                        ship["status"] = "NDR"
+                        ship["address"] = {
+                            "line1": payload["line1"],
+                            "landmark": payload.get("landmark", ""),
+                            "city": payload["city"],
+                            "pincode": payload["pincode"],
+                        }
+                        ship["timeline"].append(
+                            {"event": "ADDRESS_UPDATED", "detail": payload["pincode"]}
+                        )
+                    elif endpoint == "payment-mode":
+                        link = f"https://pay.dellivery.example/{awb}"
+                        ship["payment_mode"] = "PREPAID_PENDING"
+                        ship["payment_link"] = link
+                        ship["timeline"].append(
+                            {"event": "PAYMENT_LINK_SENT", "detail": link}
+                        )
+                    elif endpoint == "rto":
+                        ship["status"] = "RTO_CONFIRMED"
+                        ship["timeline"].append(
+                            {"event": "RTO_CONFIRMED", "detail": payload.get("reason", "")}
+                        )
+                    elif endpoint == "opt-out":
+                        ship["opted_out"] = True
+                        ship["timeline"].append({"event": "OPTED_OUT", "detail": "STOP"})
+
+                    resp_body = json.loads(json.dumps(ship))
+                    resp_body.pop("timeline", None)
+                    if idem_key:
+                        self.applied_idem_keys[idem_key] = resp_body
+
+                if self.drop_post_responses:
+                    # Server committed the mutation above, then network dropped before response.
+                    raise httpx.ReadTimeout("connection dropped after commit")
+
+                return httpx.Response(200, json=resp_body)
+
+        return httpx.Response(404, json={"error": {"code": "NOT_FOUND"}})
 
 
 def test_429_honors_retry_after(db_factory: Any) -> None:
@@ -155,7 +280,6 @@ def test_per_key_rate_limiter_isolation(db_factory: Any) -> None:
     bucket_b = RATE_LIMITER_REGISTRY.get_bucket(hash_api_key("key_b"), rate_per_minute=24)
     assert bucket_a is not bucket_b
 
-    # Test deterministic exhaustion and refill isolation using fake clocks
     now_a = [0.0]
     waits_a: list[float] = []
     tb_a = TokenBucket(
@@ -175,7 +299,6 @@ def test_per_key_rate_limiter_isolation(db_factory: Any) -> None:
         assert tb_a.acquire() == 0.0
     assert tb_a.acquire() == pytest.approx(2.5, abs=0.01)
     assert len(waits_a) == 1
-    # Key B remains completely unaffected
     assert tb_b.acquire() == 0.0
     assert waits_b == []
 
@@ -252,112 +375,199 @@ def test_idempotent_replay_returns_cached_response_without_second_post(db_factor
 
 
 @pytest.mark.parametrize(
-    ("action_type", "invoke", "shipment_state", "check"),
+    ("action_type", "endpoint", "awb", "invoke", "check"),
     [
         (
             "reattempt",
+            "reattempt",
+            "AWB_R",
             lambda c: c.schedule_reattempt("AWB_R", "2026-12-28", "morning", "Call before"),
-            {
-                "awb": "AWB_R",
-                "status": "REATTEMPT_SCHEDULED",
-                "next_attempt": {"date": "2026-12-28", "slot": "morning"},
-                "timeline": [
-                    {"event": "REATTEMPT_SCHEDULED", "detail": "2026-12-28 morning"}
-                ],
-            },
             lambda r: r["reconciled"] is True and r["next_attempt"]["date"] == "2026-12-28",
         ),
         (
             "address",
+            "address",
+            "AWB_A",
             lambda c: c.update_address(
                 "AWB_A", "42 MG Road", "Near Metro", "Bengaluru", "560001"
             ),
-            {
-                "awb": "AWB_A",
-                "status": "NDR",
-                "address": {
-                    "line1": "42 MG Road",
-                    "landmark": "Near Metro",
-                    "city": "Bengaluru",
-                    "pincode": "560001",
-                },
-                "timeline": [],
-            },
             lambda r: r["reconciled"] is True
             and r["status"] == "NDR"
+            and r["address"]["line1"] == "42 MG Road"
             and r["address"]["pincode"] == "560001",
         ),
         (
             "payment_mode",
+            "payment-mode",
+            "AWB_P",
             lambda c: c.switch_to_prepaid("AWB_P"),
-            {
-                "awb": "AWB_P",
-                "status": "NDR",
-                "payment_mode": "PREPAID_PENDING",
-                "payment_link": "https://pay.dellivery.example/AWB_P",
-                "timeline": [
-                    {
-                        "event": "PAYMENT_LINK_SENT",
-                        "detail": "https://pay.dellivery.example/AWB_P",
-                    }
-                ],
-            },
             lambda r: r["reconciled"] is True
             and r["payment_mode"] == "PREPAID_PENDING"
             and r["payment_link"] == "https://pay.dellivery.example/AWB_P",
         ),
         (
             "rto",
+            "rto",
+            "AWB_T",
             lambda c: c.confirm_rto("AWB_T", "Customer refused"),
-            {
-                "awb": "AWB_T",
-                "status": "RTO_CONFIRMED",
-                "timeline": [{"event": "RTO_CONFIRMED", "detail": "Customer refused"}],
-            },
             lambda r: r["reconciled"] is True and r["status"] == "RTO_CONFIRMED",
         ),
         (
             "opt_out",
+            "opt-out",
+            "AWB_O",
             lambda c: c.opt_out("AWB_O"),
-            {
-                "awb": "AWB_O",
-                "status": "NDR",
-                "opted_out": True,
-                "timeline": [{"event": "OPTED_OUT", "detail": "STOP"}],
-            },
             lambda r: r["reconciled"] is True and r["opted_out"] is True,
         ),
     ],
 )
-def test_lost_response_reconciliation_all_5_actions(
+def test_stateful_lost_response_reconciliation_all_5_actions(
     db_factory: Any,
     action_type: str,
+    endpoint: str,
+    awb: str,
     invoke: Any,
-    shipment_state: dict[str, Any],
     check: Any,
 ) -> None:
-    seen_post_keys: set[str] = set()
+    server = StatefulMockTMS(drop_post_responses=True)
+    server.seed("tms_key_alpha", awb)
 
-    def handler(request: httpx.Request) -> httpx.Response:
-        if request.method == "POST":
-            seen_post_keys.add(request.headers["Idempotency-Key"])
-            # Simulate dropped response after server already committed the write.
-            raise httpx.ReadTimeout("connection dropped after write")
-        if request.method == "GET" and request.url.path.startswith("/v1/shipments/"):
-            return httpx.Response(200, json=shipment_state)
-        return httpx.Response(404)
-
-    with _make_client(db_factory, handler, max_retries=2) as client:
+    with _make_client(db_factory, server.handle, max_retries=2) as client:
         result = invoke(client)
+        # Re-invoking must return cached reconciled response with zero extra POSTs.
+        replay = invoke(client)
 
-    # Exact same Idempotency-Key must be reused across all retry attempts.
-    assert len(seen_post_keys) == 1
+    assert server.mutation_counts[("tms_key_alpha", awb, endpoint)] == 1
+    assert len(server.post_calls) == 2
     assert check(result)
+    assert check(replay)
     with db_factory() as session:
         row = session.query(TMSAction).filter_by(action_type=action_type).one()
         assert row.status == "RECONCILED"
         assert row.reconciled is True
         assert row.attempts == 2
+
+
+def test_address_reconciliation_rejects_stale_line1_with_matching_landmark() -> None:
+    shipment = {
+        "awb": "AWB_ADDR",
+        "status": "NDR",
+        "address": {
+            "line1": "Flat 1A, Old Tower",
+            "landmark": "Near Metro",
+            "city": "Bengaluru",
+            "pincode": "560001",
+        },
+        "timeline": [],
+    }
+    payload = {
+        "line1": "Flat 9Z, New Tower",
+        "landmark": "Near Metro",
+        "city": "Bengaluru",
+        "pincode": "560001",
+    }
+    assert _reconcile_shipment("address", payload, shipment) is None
+
+    # Exact line1 + landmark + pincode succeeds.
+    shipment["address"]["line1"] = "Flat 9Z, New Tower"
+    rec = _reconcile_shipment("address", payload, shipment)
+    assert rec is not None and rec["reconciled"] is True
+
+    # Mismatched landmark when payload requests one must NOT reconcile.
+    shipment["address"]["landmark"] = "Opposite Mall"
+    assert _reconcile_shipment("address", payload, shipment) is None
+
+
+def test_concurrent_two_tenant_keys_isolated(db_factory: Any) -> None:
+    server = StatefulMockTMS(drop_post_responses=False)
+    server.seed("tenant_key_A", "SHARED_AWB")
+    server.seed("tenant_key_B", "SHARED_AWB")
+
+    with db_factory() as session:
+        session.add(
+            NDREvent(
+                ndr_id="NDR_SHARED",
+                awb="SHARED_AWB",
+                tenant_key_hash=hash_api_key("tenant_key_A"),
+                customer_name="Alice",
+            )
+        )
+        session.add(
+            NDREvent(
+                ndr_id="NDR_SHARED",
+                awb="SHARED_AWB",
+                tenant_key_hash=hash_api_key("tenant_key_B"),
+                customer_name="Bob",
+            )
+        )
+        session.commit()
+
+    def run_a() -> dict[str, Any]:
+        with _make_client(db_factory, server.handle, api_key="tenant_key_A") as c:
+            return c.switch_to_prepaid("SHARED_AWB")
+
+    def run_b() -> dict[str, Any]:
+        with _make_client(db_factory, server.handle, api_key="tenant_key_B") as c:
+            return c.confirm_rto("SHARED_AWB", "Refused")
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        fa = pool.submit(run_a)
+        fb = pool.submit(run_b)
+        res_a = fa.result()
+        res_b = fb.result()
+
+    assert res_a["payment_mode"] == "PREPAID_PENDING"
+    assert res_b["status"] == "RTO_CONFIRMED"
+    assert server.state[("tenant_key_A", "SHARED_AWB")]["status"] == "NDR"
+    assert server.state[("tenant_key_B", "SHARED_AWB")]["payment_mode"] == "COD"
+    with db_factory() as session:
+        assert session.query(TMSAction).count() == 2
+
+
+def test_concurrent_identical_outbox_write_handles_integrity_race(
+    db_factory: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    server = StatefulMockTMS(drop_post_responses=False)
+    server.seed("tms_key_race", "AWB_RACE")
+
+    # Seed an existing CONFIRMED row from a simulated winning writer right before commit
+    idem_key = compute_idempotency_key(
+        hash_api_key("tms_key_race"), "AWB_RACE", "payment_mode", {"mode": "prepaid"}
+    )
+    orig_session_cls = db_factory.class_
+    injected = {"done": False}
+    orig_commit = orig_session_cls.commit
+
+    def racing_commit(self_session: Any) -> None:
+        if not injected["done"] and any(
+            isinstance(obj, TMSAction) and obj.idempotency_key == idem_key
+            for obj in self_session.new
+        ):
+            injected["done"] = True
+            with db_factory() as winner:
+                winner.add(
+                    TMSAction(
+                        awb="AWB_RACE",
+                        action_type="payment_mode",
+                        idempotency_key=idem_key,
+                        status="CONFIRMED",
+                        request_json='{"mode":"prepaid"}',
+                        response_json='{"awb":"AWB_RACE","payment_mode":"PREPAID_PENDING","payment_link":"https://pay.dellivery.example/AWB_RACE"}',
+                        tenant_key_hash=hash_api_key("tms_key_race"),
+                    )
+                )
+                orig_commit(winner)
+            raise IntegrityError("INSERT", {}, Exception("UNIQUE constraint failed"))
+        orig_commit(self_session)
+
+    monkeypatch.setattr(orig_session_cls, "commit", racing_commit)
+
+    with _make_client(db_factory, server.handle, api_key="tms_key_race") as client:
+        res = client.switch_to_prepaid("AWB_RACE")
+
+    assert injected["done"] is True
+    assert res["payment_link"] == "https://pay.dellivery.example/AWB_RACE"
+    assert len(server.post_calls) == 0
 
 
 def test_misc_endpoints_create_ndr_and_webhook(db_factory: Any) -> None:
