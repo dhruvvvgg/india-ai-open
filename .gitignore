@@ -1,0 +1,35 @@
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Environment and secrets
+.env
+.env*
+!.env.example
+probe_tenant.json
+
+# Raw competition pack and local databases
+data/raw/
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.sqlite*
+
+# Node / Next.js / Playwright
+node_modules/
+web/.next/
+web/out/
+web/node_modules/
+web/playwright-report/
+web/test-results/
+
+# Logs and OS files
+*.log
+.DS_Store
+.vercel/
