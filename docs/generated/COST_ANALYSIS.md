@@ -1,6 +1,6 @@
 # Unit Economics & Cost Analysis
 
-Generated: 2026-12-21T19:19:37.133558+00:00
+Generated: 2026-12-21T19:58:00.910044+00:00
 
 This report strictly separates **measured** LLM token spend from **external Dec 2026 channel rate cards**.
 
@@ -24,13 +24,14 @@ OpenAI hybrid pricing configured for live runs (USD per 1M tokens, USD/INR = 86.
 - Meta WhatsApp India utility template: INR 0.115 per message before GST, **INR 0.1357** incl. 18% GST (inbound messages: INR 0.00).
 - Exotel outbound voice (local India): **INR 0.80** per minute.
 
-## 3. Projected Cost per NDR & per Rescued Shipment (vs INR 10 Ceiling)
+## 3. Projected Cost Across 3 Transparent Denominators (vs INR 10 Ceiling)
 
 - Outbound messages across 300 eval conversations: 820 (avg 2.73 msgs/convo)
-- Estimated WhatsApp utility spend (300 convos, if all outbound are billable utility templates): INR 111.27 (**INR 0.3709** / convo)
+- Estimated WhatsApp utility spend (if all outbound are billable utility templates): INR 111.27 (**INR 0.3709** / convo)
 - Blended voice fallback (7% no-reply rate x 1.5 min x INR 0.80/min): **INR 0.0840** / convo
-- Total projected cost per NDR (deterministic Tier 0 mode): **INR 0.4549**
-- Projected cost per rescued shipment (at 70% rescue rate): **INR 0.6499** (well under the INR 10.00 ceiling)
+- **Per contacted NDR** (`n=300`): **INR 0.4549**
+- **Per actioned rescue** (`183/300 = 61.0%` reattempt + address + prepaid): **INR 0.7457**
+- **Per delivered rescue** (`42.7%` assuming 70% delivery success on actioned rescues): **INR 1.0653**
 
 ## 4. Baseline RTO Savings Context (`n=2,000` Pilot Pack)
 

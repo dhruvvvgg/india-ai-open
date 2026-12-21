@@ -1,11 +1,14 @@
-"""Idempotent TMS webhook receiver for ndr.created events."""
+"""Idempotent TMS webhook receiver for ndr.created events with optional HMAC/secret auth."""
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import logging
+import os
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from sqlalchemy.orm import Session
 
 from .agent import start_conversation
@@ -18,13 +21,43 @@ logger = logging.getLogger("dellivery.webhook")
 router = APIRouter(prefix="/api/webhooks", tags=["webhooks"])
 
 
+def _verify_webhook_secret(
+    raw_body: bytes,
+    x_webhook_secret: str | None,
+    x_webhook_signature: str | None,
+) -> None:
+    secret = os.getenv("WEBHOOK_SECRET", "").strip()
+    if not secret:
+        return
+
+    if x_webhook_secret and hmac.compare_digest(x_webhook_secret.strip(), secret):
+        return
+
+    if x_webhook_signature:
+        sig = x_webhook_signature.strip()
+        if sig.lower().startswith("sha256="):
+            sig = sig[7:].strip()
+        expected = hmac.new(secret.encode("utf-8"), raw_body, hashlib.sha256).hexdigest()
+        if hmac.compare_digest(sig.lower(), expected.lower()):
+            return
+
+    raise HTTPException(status_code=401, detail="Invalid webhook secret or signature")
+
+
 @router.post("/tms")
 async def receive_tms_webhook(
     request: Request,
+    x_webhook_secret: str | None = Header(default=None, alias="X-Webhook-Secret"),
+    x_webhook_signature: str | None = Header(default=None, alias="X-Webhook-Signature"),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
+    raw_body = await request.body()
+    _verify_webhook_secret(raw_body, x_webhook_secret, x_webhook_signature)
+
     try:
-        body = await request.json()
+        import json
+
+        body = json.loads(raw_body.decode("utf-8"))
     except Exception as exc:
         raise HTTPException(status_code=400, detail="Invalid JSON payload") from exc
 
@@ -41,15 +74,30 @@ async def receive_tms_webhook(
     if not awb:
         raise HTTPException(status_code=400, detail="Missing awb in webhook payload")
 
+    settings = load_settings()
+    key_hash = hash_api_key(settings.tms_api_key) if settings.tms_api_key else ""
+
     existing_ndr = None
     if ndr_id:
-        existing_ndr = db.query(NDREvent).filter(NDREvent.ndr_id == ndr_id).one_or_none()
+        existing_ndr = (
+            db.query(NDREvent)
+            .filter(NDREvent.tenant_key_hash == key_hash, NDREvent.ndr_id == ndr_id)
+            .one_or_none()
+        )
     if existing_ndr is None:
-        existing_ndr = db.query(NDREvent).filter(NDREvent.awb == awb).one_or_none()
+        existing_ndr = (
+            db.query(NDREvent)
+            .filter(NDREvent.tenant_key_hash == key_hash, NDREvent.awb == awb)
+            .one_or_none()
+        )
 
     existing_conv = (
         db.query(Conversation)
-        .filter(Conversation.awb == awb, Conversation.is_eval.is_(False))
+        .filter(
+            Conversation.awb == awb,
+            Conversation.is_eval.is_(False),
+            (Conversation.tms_key_hash == key_hash) if key_hash else Conversation.tms_key_hash.is_(None),
+        )
         .order_by(Conversation.created_at.desc())
         .first()
     )
@@ -64,8 +112,6 @@ async def receive_tms_webhook(
             "conversation_id": existing_conv.id,
         }
 
-    settings = load_settings()
-    key_hash = hash_api_key(settings.tms_api_key) if settings.tms_api_key else None
     ndr_row = upsert_ndr_event(
         db,
         data,

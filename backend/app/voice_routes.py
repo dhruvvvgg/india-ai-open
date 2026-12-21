@@ -1,16 +1,19 @@
-"""Interactive outbound voice simulator and Twilio adapter routes."""
+"""Interactive outbound voice simulator and Twilio TwiML Gather adapter routes."""
 
 from __future__ import annotations
 
+import html
 import logging
+from datetime import datetime, timezone
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi.responses import Response
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from .agent import handle_voice_input
-from .config import load_settings, now_utc
+from .config import IST, load_settings, now_utc, valid_reattempt_dates_ist
 from .db import (
     Conversation,
     NDREvent,
@@ -23,9 +26,11 @@ from .db import (
     json_loads,
 )
 from .ops_routes import _iso
-from .tms_client import TMSClient
+from .tms_client import TMSClient, TMSError
 from .voice import (
+    build_twiml_gather,
     estimate_voice_cost_inr,
+    get_next_valid_delivery_info,
     get_voice_greeting_script,
     get_voice_provider,
 )
@@ -33,6 +38,18 @@ from .voice import (
 logger = logging.getLogger("dellivery.voice_routes")
 
 router = APIRouter(prefix="/api/voice", tags=["voice"])
+
+
+def _next_valid_ist_date_and_label(lang: str) -> tuple[str, str]:
+    iso_date, label, _offset, _shifted = get_next_valid_delivery_info(language=lang)
+    return iso_date, label
+
+
+def _elapsed_duration_sec(call: VoiceCall, now: datetime) -> int:
+    if call.created_at is None:
+        return 0
+    created = call.created_at if call.created_at.tzinfo else call.created_at.replace(tzinfo=timezone.utc)
+    return max(0, int(round((now - created).total_seconds())))
 
 
 def _resolve_tms_client(conv: Conversation) -> TMSClient | None:
@@ -52,6 +69,8 @@ def _resolve_tms_client(conv: Conversation) -> TMSClient | None:
 
 
 def _serialize_voice_call(call: VoiceCall) -> dict[str, Any]:
+    lang = call.language or "en"
+    next_iso, next_label = _next_valid_ist_date_and_label(lang)
     return {
         "id": call.id,
         "call_id": call.id,
@@ -60,12 +79,14 @@ def _serialize_voice_call(call: VoiceCall) -> dict[str, Any]:
         "provider": call.provider,
         "external_call_sid": call.external_call_sid,
         "status": call.status,
-        "language": call.language,
+        "language": lang,
         "transcript": json_loads(call.transcript_json, []) or [],
         "dtmf_digits": call.dtmf_digits,
         "outcome": call.outcome,
         "duration_sec": int(call.duration_sec or 0),
         "estimated_cost_inr": float(call.estimated_cost_inr or 0.0),
+        "next_iso_date": next_iso,
+        "next_date_label": next_label,
         "created_at": _iso(call.created_at),
         "ended_at": _iso(call.updated_at) if call.status == "COMPLETED" else None,
     }
@@ -91,26 +112,61 @@ def start_voice_call(
     if conv is None:
         raise HTTPException(status_code=404, detail="Conversation not found")
 
-    ndr = db.query(NDREvent).filter(NDREvent.awb == conv.awb).one_or_none()
+    key_hash = conv.tms_key_hash or ""
+    ndr = (
+        db.query(NDREvent)
+        .filter(NDREvent.tenant_key_hash == key_hash, NDREvent.awb == conv.awb)
+        .one_or_none()
+    )
+    if ndr is None:
+        ndr = db.query(NDREvent).filter(NDREvent.awb == conv.awb).first()
+
     lang = (body.language or conv.language or "en").strip().lower()
     if lang not in ("en", "hinglish", "hi", "ta"):
         lang = "en"
 
     cod_amount = float(ndr.cod_amount) if ndr else 0.0
     phone = ndr.customer_phone if ndr else ""
+    next_iso, next_label = _next_valid_ist_date_and_label(lang)
     greeting = get_voice_greeting_script(
         language=lang,
         brand=conv.brand,
         awb=conv.awb,
         cod_amount=cod_amount,
+        next_date_label=next_label,
     )
+
+    now = now_utc()
+    call = VoiceCall(
+        conversation_id=conv.id,
+        awb=conv.awb,
+        provider="simulator",
+        external_call_sid=None,
+        language=lang,
+        status="INITIATING",
+        transcript_json=json_dumps([]),
+        dtmf_digits="",
+        outcome=None,
+        duration_sec=0,
+        estimated_cost_inr=0.0,
+        created_at=now,
+        updated_at=now,
+    )
+    db.add(call)
+    db.flush()
 
     settings = load_settings()
     provider = get_voice_provider(settings)
-    callback_url = f"{settings.webhook_base_url.rstrip('/')}/api/voice/calls" if settings.webhook_base_url else None
+    callback_url = (
+        f"{settings.webhook_base_url.rstrip('/')}/api/voice/twilio/gather?call_id={call.id}"
+        if settings.webhook_base_url
+        else None
+    )
     placed = provider.place_call(phone, greeting, lang, callback_url=callback_url)
 
-    now = now_utc()
+    call.provider = str(placed.get("provider") or "simulator")
+    call.external_call_sid = placed.get("external_call_sid")
+    call.status = str(placed.get("status") or "CONNECTED")
     transcript = [
         {
             "speaker": "agent",
@@ -119,22 +175,8 @@ def start_voice_call(
             "timestamp": _iso(now),
         }
     ]
-    call = VoiceCall(
-        conversation_id=conv.id,
-        awb=conv.awb,
-        provider=str(placed.get("provider") or "simulator"),
-        external_call_sid=placed.get("external_call_sid"),
-        language=lang,
-        status=str(placed.get("status") or "CONNECTED"),
-        transcript_json=json_dumps(transcript),
-        dtmf_digits="",
-        outcome=None,
-        duration_sec=15,
-        estimated_cost_inr=estimate_voice_cost_inr(15, settings),
-        created_at=now,
-        updated_at=now,
-    )
-    db.add(call)
+    call.transcript_json = json_dumps(transcript)
+
     db.add(
         TimelineEvent(
             conversation_id=conv.id,
@@ -142,7 +184,9 @@ def start_voice_call(
             source="voice",
             event_type="VOICE_CALL_STARTED",
             summary=f"Outbound {call.provider} voice call initiated ({lang})",
-            payload_json=json_dumps({"provider": call.provider, "language": lang}),
+            payload_json=json_dumps(
+                {"provider": call.provider, "language": lang, "next_iso_date": next_iso}
+            ),
             occurred_at=now,
         )
     )
@@ -152,36 +196,32 @@ def start_voice_call(
     payload = _serialize_voice_call(call)
     payload["spoken_script"] = greeting
     payload["agent_text"] = greeting
+    payload["next_iso_date"] = next_iso
+    payload["next_date_label"] = next_label
     return payload
 
 
-@router.post("/calls/{call_id}/turn")
-def submit_voice_turn(
-    call_id: str,
-    body: VoiceTurnRequest,
-    db: Session = Depends(get_db),
+def _process_voice_turn(
+    db: Session,
+    call: VoiceCall,
+    conv: Conversation,
+    *,
+    dtmf_input: str | None,
+    spoken_input: str | None,
 ) -> dict[str, Any]:
-    call = db.get(VoiceCall, call_id)
-    if call is None:
-        raise HTTPException(status_code=404, detail="Voice call not found")
-
-    conv = db.get(Conversation, call.conversation_id)
-    if conv is None:
-        raise HTTPException(status_code=404, detail="Conversation not found")
-
-    spoken_input = (body.transcript or body.text or "").strip() or None
-    dtmf_input = (body.dtmf or "").strip() or None
-    if not spoken_input and not dtmf_input:
-        raise HTTPException(status_code=400, detail="Provide dtmf or transcript")
-
     client = _resolve_tms_client(conv)
-    result = handle_voice_input(
-        db,
-        conv.id,
-        dtmf=dtmf_input,
-        transcript=spoken_input,
-        tms_client=client,
-    )
+    try:
+        result = handle_voice_input(
+            db,
+            conv.id,
+            dtmf=dtmf_input,
+            transcript=spoken_input,
+            tms_client=client,
+        )
+    except TMSError as exc:
+        db.rollback()
+        logger.warning("Unexpected TMSError on voice turn call=%s: %s", call.id, exc)
+        raise HTTPException(status_code=502, detail=f"TMS upstream error: {exc}") from exc
 
     now = now_utc()
     transcript = json_loads(call.transcript_json, []) or []
@@ -220,7 +260,7 @@ def submit_voice_turn(
     )
 
     call.transcript_json = json_dumps(transcript)
-    call.duration_sec = int(call.duration_sec or 15) + 20
+    call.duration_sec = _elapsed_duration_sec(call, now)
     call.estimated_cost_inr = estimate_voice_cost_inr(call.duration_sec, load_settings())
     call.language = str(result.get("language") or call.language)
     if result.get("outcome"):
@@ -234,6 +274,7 @@ def submit_voice_turn(
     call.updated_at = now
     db.commit()
 
+    next_iso, next_label = _next_valid_ist_date_and_label(call.language)
     return {
         "call_id": call.id,
         "status": call.status,
@@ -246,7 +287,96 @@ def submit_voice_turn(
         "transcript": transcript,
         "duration_sec": call.duration_sec,
         "estimated_cost_inr": call.estimated_cost_inr,
+        "next_iso_date": next_iso,
+        "next_date_label": next_label,
     }
+
+
+@router.post("/calls/{call_id}/turn")
+def submit_voice_turn(
+    call_id: str,
+    body: VoiceTurnRequest,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    call = db.get(VoiceCall, call_id)
+    if call is None:
+        raise HTTPException(status_code=404, detail="Voice call not found")
+
+    conv = db.get(Conversation, call.conversation_id)
+    if conv is None:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+
+    spoken_input = (body.transcript or body.text or "").strip() or None
+    dtmf_input = (body.dtmf or "").strip() or None
+    if not spoken_input and not dtmf_input:
+        raise HTTPException(status_code=400, detail="Provide dtmf or transcript")
+
+    return _process_voice_turn(
+        db,
+        call,
+        conv,
+        dtmf_input=dtmf_input,
+        spoken_input=spoken_input,
+    )
+
+
+@router.post("/twilio/gather")
+async def twilio_gather_callback(
+    request: Request,
+    call_id: str = Query(default=""),
+    db: Session = Depends(get_db),
+) -> Response:
+    """Form-encoded Twilio TwiML Gather webhook handler."""
+    form = await request.form()
+    digits = str(form.get("Digits") or "").strip() or None
+    speech = str(form.get("SpeechResult") or "").strip() or None
+    ext_sid = str(form.get("CallSid") or "").strip() or None
+
+    call = db.get(VoiceCall, call_id) if call_id else None
+    if call is None and ext_sid:
+        call = db.query(VoiceCall).filter(VoiceCall.external_call_sid == ext_sid).first()
+
+    if call is None:
+        twiml = '<?xml version="1.0" encoding="UTF-8"?><Response><Say>Sorry, we could not locate your delivery call.</Say><Hangup/></Response>'
+        return Response(content=twiml, media_type="application/xml")
+
+    conv = db.get(Conversation, call.conversation_id)
+    if conv is None:
+        twiml = '<?xml version="1.0" encoding="UTF-8"?><Response><Say>Sorry, order details are unavailable.</Say><Hangup/></Response>'
+        return Response(content=twiml, media_type="application/xml")
+
+    settings = load_settings()
+    action_url = (
+        f"{settings.webhook_base_url.rstrip('/')}/api/voice/twilio/gather?call_id={call.id}"
+        if settings.webhook_base_url
+        else f"/api/voice/twilio/gather?call_id={call.id}"
+    )
+
+    if not digits and not speech:
+        next_iso, next_label = _next_valid_ist_date_and_label(call.language or conv.language or "en")
+        ndr = (
+            db.query(NDREvent)
+            .filter(NDREvent.tenant_key_hash == (conv.tms_key_hash or ""), NDREvent.awb == conv.awb)
+            .one_or_none()
+        )
+        greeting = get_voice_greeting_script(
+            language=call.language or conv.language or "en",
+            brand=conv.brand,
+            awb=conv.awb,
+            cod_amount=float(ndr.cod_amount) if ndr else 0.0,
+            next_date_label=next_label,
+        )
+        _ = next_iso
+        xml = build_twiml_gather(greeting, action_url, language=call.language or "en")
+        return Response(content=xml, media_type="application/xml")
+
+    turn = _process_voice_turn(db, call, conv, dtmf_input=digits, spoken_input=speech)
+    reply_text = str(turn.get("agent_text") or "Thank you.")
+    if turn.get("ended"):
+        xml = f'<?xml version="1.0" encoding="UTF-8"?><Response><Say>{html.escape(reply_text)}</Say><Hangup/></Response>'
+    else:
+        xml = build_twiml_gather(reply_text, action_url, language=call.language or "en")
+    return Response(content=xml, media_type="application/xml")
 
 
 @router.get("/calls/{call_id}")

@@ -49,10 +49,15 @@ def create_app() -> FastAPI:
         lifespan=lifespan,
     )
 
+    origins = [o.strip() for o in (settings.allowed_origins or []) if o and o.strip()]
+    if not origins:
+        origins = ["*"]
+    allow_creds = "*" not in origins
+
     application.add_middleware(
         CORSMiddleware,
-        allow_origins=settings.allowed_origins or ["*"],
-        allow_credentials=True,
+        allow_origins=origins,
+        allow_credentials=allow_creds,
         allow_methods=["*"],
         allow_headers=["*"],
     )
@@ -115,15 +120,15 @@ def create_app() -> FastAPI:
             return idx if idx.is_file() else None
 
         candidate = (base / clean).resolve()
-        if not str(candidate).startswith(str(base)):
+        if not candidate.is_relative_to(base):
             return None
         if candidate.is_file():
             return candidate
         nested_index = candidate / "index.html"
-        if nested_index.is_file():
+        if nested_index.is_relative_to(base) and nested_index.is_file():
             return nested_index
         html_sibling = (base / f"{clean}.html").resolve()
-        if str(html_sibling).startswith(str(base)) and html_sibling.is_file():
+        if html_sibling.is_relative_to(base) and html_sibling.is_file():
             return html_sibling
         return None
 
@@ -138,6 +143,8 @@ def create_app() -> FastAPI:
     def serve_static_or_spa(full_path: str) -> FileResponse:
         if full_path.startswith("api/") or full_path == "api":
             raise HTTPException(status_code=404, detail="API endpoint not found")
+        if ".." in Path(full_path).parts or "\\" in full_path:
+            raise HTTPException(status_code=404, detail="Not found")
         target = _resolve_static_html(full_path)
         if target is not None:
             return FileResponse(str(target))

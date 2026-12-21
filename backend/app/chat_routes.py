@@ -14,7 +14,6 @@ from .agent import handle_customer_message, handle_reminder, start_conversation
 from .config import load_settings, now_utc
 from .db import (
     Conversation,
-    NDREvent,
     decrypt_secret,
     get_db,
     get_session_factory,
@@ -27,17 +26,18 @@ logger = logging.getLogger("dellivery.chat")
 
 router = APIRouter(prefix="/api/chat", tags=["chat"])
 
+# Verified serviceable sample pincodes per pilot city for local demo mode only.
 _CITY_DEFAULTS: dict[str, tuple[str, str, str]] = {
-    "Bengaluru": ("Flat 101, MG Road Residency", "Near Metro Station", "560001"),
-    "Mumbai": ("204, Sea Breeze Apartments", "Near Station Road", "400001"),
+    "Bengaluru": ("Flat 101, Indiranagar 100ft Rd", "Near Metro Station", "560038"),
+    "Mumbai": ("204, Nariman Point Residency", "Near Station Road", "400021"),
     "Delhi": ("B-17, Green Park Extension", "Near SBI ATM", "110016"),
     "Pune": ("Plot 9, Kothrud Lane 4", "Near City Pride", "411021"),
-    "Hyderabad": ("12, Jubilee Enclave", "Near Apollo Pharmacy", "500081"),
-    "Chennai": ("14, T Nagar Main Road", "Near Bus Stand", "600017"),
-    "Coimbatore": ("8, RS Puram Cross", "Near Government School", "641002"),
+    "Hyderabad": ("12, Gachibowli Enclave", "Near Apollo Pharmacy", "500032"),
+    "Chennai": ("14, Adyar Main Road", "Near Bus Stand", "600020"),
+    "Coimbatore": ("8, RS Puram Cross", "Near Government School", "641012"),
     "Jaipur": ("45, Malviya Nagar", "Near Gaurav Tower", "302017"),
     "Lucknow": ("22, Gomti Nagar", "Near Reliance Fresh", "226010"),
-    "Patna": ("11, Boring Road", "Near Kali Mandir", "800001"),
+    "Patna": ("11, Boring Road", "Near Kali Mandir", "800012"),
 }
 
 _REASON_REMARKS: dict[str, str] = {
@@ -109,7 +109,10 @@ def spawn_sandbox_ndr(
                 ndr_payload["brand"] = body.brand
             if body.attempt_no and not ndr_payload.get("attempt_no"):
                 ndr_payload["attempt_no"] = body.attempt_no
-            tms_sync_note = "Spawned live NDR on TMS sandbox."
+            tms_sync_note = (
+                "Spawned live NDR on TMS sandbox. Note: brand, city, and attempt selectors "
+                "apply only to local demo NDRs."
+            )
         except TMSError as exc:
             if explicit_key:
                 raise HTTPException(status_code=502, detail=f"TMS sandbox spawn failed: {exc}") from exc
@@ -134,8 +137,9 @@ def spawn_sandbox_ndr(
             "payment_mode": "COD",
             "cod_amount": float(body.cod_amount),
             "customer": {
-                "name": body.customer_name or "Aarav Verma",
-                "phone": "9876543210",
+                "name": body.customer_name or "Demo Customer",
+                # Synthetic placeholder phone for local demo mode (never a real subscriber number).
+                "phone": "9000000000",
                 "preferred_language": body.language,
             },
             "address": {
@@ -146,10 +150,10 @@ def spawn_sandbox_ndr(
             },
             "items": [{"sku": "SKU-DEMO-1", "name": "Order Item", "qty": 1}],
         }
-        tms_sync_note = "Local demo NDR (no live TMS_API_KEY configured). Writes stay local."
+        tms_sync_note = "Local demo NDR (no live TMS_API_KEY configured). Writes are simulated locally."
 
     source = "demo" if is_demo else "chat_sandbox"
-    key_hash = hash_api_key(api_key) if (api_key and not is_demo) else None
+    key_hash = hash_api_key(api_key) if (api_key and not is_demo) else ""
     ndr_row = upsert_ndr_event(
         db,
         ndr_payload,
@@ -160,15 +164,19 @@ def spawn_sandbox_ndr(
     if body.language:
         ndr_row.preferred_language = body.language
 
-    result = start_conversation(
-        db,
-        ndr_row,
-        tms_client=client,
-        tms_api_key=(None if is_demo else api_key),
-        is_eval=False,
-        source=source,
-    )
-    db.commit()
+    try:
+        result = start_conversation(
+            db,
+            ndr_row,
+            tms_client=client,
+            tms_api_key=(None if is_demo else api_key),
+            is_eval=False,
+            source=source,
+        )
+        db.commit()
+    except TMSError as exc:
+        db.rollback()
+        raise HTTPException(status_code=502, detail=f"TMS error starting chat: {exc}") from exc
 
     return {
         "conversation_id": str(result["conversation_id"]),
@@ -207,14 +215,20 @@ def send_chat_message(
         if cfg_key:
             client = TMSClient(api_key=cfg_key, session_factory=get_session_factory())
 
-    result = handle_customer_message(
-        db,
-        conversation_id,
-        body.text,
-        tms_client=client,
-        channel="whatsapp",
-    )
-    db.commit()
+    try:
+        result = handle_customer_message(
+            db,
+            conversation_id,
+            body.text,
+            tms_client=client,
+            channel="whatsapp",
+        )
+        db.commit()
+    except TMSError as exc:
+        db.rollback()
+        logger.warning("Unexpected TMSError on chat message conversation=%s: %s", conversation_id, exc)
+        raise HTTPException(status_code=502, detail=f"TMS upstream error: {exc}") from exc
+
     return result
 
 

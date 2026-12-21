@@ -531,9 +531,7 @@ def _write_markdown_reports(summary: dict[str, Any], out_docs: Path) -> None:
     est_wa_per_convo = round(avg_out * wa_incl, 4)
     est_wa_300 = round(total_out * wa_incl, 2)
     est_voice_per_convo_blended = round(0.07 * 1.5 * settings.voice_cost_per_min_inr, 4)
-    blended_per_ndr = round(summary["cost_summary"]["avg_cost_per_convo_inr"] + est_wa_per_convo + est_voice_per_convo_blended, 4)
-    # Conservative 70% rescue rate assumption matching client target
-    blended_per_rescued = round(blended_per_ndr / 0.70, 4)
+    unit_economics = summary["cost_summary"]["unit_economics"]
 
     cost_md = "\n".join(
         [
@@ -563,13 +561,14 @@ def _write_markdown_reports(summary: dict[str, Any], out_docs: Path) -> None:
             f"- Meta WhatsApp India utility template: INR {wa_excl:.3f} per message before GST, **INR {wa_incl:.4f}** incl. 18% GST (inbound messages: INR 0.00).",
             f"- Exotel outbound voice (local India): **INR {settings.voice_cost_per_min_inr:.2f}** per minute.",
             "",
-            "## 3. Projected Cost per NDR & per Rescued Shipment (vs INR 10 Ceiling)",
+            "## 3. Projected Cost Across 3 Transparent Denominators (vs INR 10 Ceiling)",
             "",
-            f"- Outbound messages across 300 eval conversations: {total_out} (avg {avg_out:.2f} msgs/convo)",
-            f"- Estimated WhatsApp utility spend (300 convos, if all outbound are billable utility templates): INR {est_wa_300:.2f} (**INR {est_wa_per_convo:.4f}** / convo)",
+            f"- Outbound messages across {summary['total']} eval conversations: {total_out} (avg {avg_out:.2f} msgs/convo)",
+            f"- Estimated WhatsApp utility spend (if all outbound are billable utility templates): INR {est_wa_300:.2f} (**INR {est_wa_per_convo:.4f}** / convo)",
             f"- Blended voice fallback (7% no-reply rate x 1.5 min x INR {settings.voice_cost_per_min_inr:.2f}/min): **INR {est_voice_per_convo_blended:.4f}** / convo",
-            f"- Total projected cost per NDR (deterministic Tier 0 mode): **INR {blended_per_ndr:.4f}**",
-            f"- Projected cost per rescued shipment (at 70% rescue rate): **INR {blended_per_rescued:.4f}** (well under the INR 10.00 ceiling)",
+            f"- **Per contacted NDR** (`n={summary['total']}`): **INR {unit_economics['per_contacted_ndr_inr']:.4f}**",
+            f"- **Per actioned rescue** (`{unit_economics['actioned_rescues']}/{summary['total']} = {unit_economics['actioned_rescue_rate_pct']:.1f}%` reattempt + address + prepaid): **INR {unit_economics['per_actioned_rescue_inr']:.4f}**",
+            f"- **Per delivered rescue** (`{unit_economics['delivered_rescue_rate_pct']:.1f}%` assuming 70% delivery success on actioned rescues): **INR {unit_economics['per_delivered_rescue_inr']:.4f}**",
             "",
             "## 4. Baseline RTO Savings Context (`n=2,000` Pilot Pack)",
             "",
@@ -635,6 +634,24 @@ def main() -> int:
     )
     avg_llm_inr = round(result["total_llm_inr"] / result["total"], 4) if result["total"] else 0.0
 
+    # Compute transparent 3-denominator unit economics
+    cfg = load_settings()
+    wa_incl = round(cfg.whatsapp_cost_per_msg_inr * (1.0 + cfg.whatsapp_gst_rate), 4)
+    avg_out = result["outbound_messages"] / result["total"] if result["total"] else 0.0
+    est_wa_per_convo = round(avg_out * wa_incl, 4)
+    est_voice_per_convo = round(0.07 * 1.5 * cfg.voice_cost_per_min_inr, 4)
+    per_contacted_ndr_inr = round(avg_llm_inr + est_wa_per_convo + est_voice_per_convo, 4)
+
+    by_action = result["by_action"]
+    actioned_rescues = sum(
+        by_action.get(k, {}).get("total", 0)
+        for k in ("reattempt", "address_update", "prepaid")
+    )
+    actioned_rate = (actioned_rescues / result["total"]) if result["total"] else 0.0
+    delivered_rate = actioned_rate * 0.70
+    per_actioned_rescue_inr = round(per_contacted_ndr_inr / actioned_rate, 4) if actioned_rate > 0 else 0.0
+    per_delivered_rescue_inr = round(per_contacted_ndr_inr / delivered_rate, 4) if delivered_rate > 0 else 0.0
+
     summary = {
         "mode": args.mode,
         "generated_at": generated_at,
@@ -659,6 +676,16 @@ def main() -> int:
             "avg_cost_per_convo_inr": avg_llm_inr,
             "llm_calls": result["llm_calls"],
             "tier0_pct": tier0_pct,
+            "unit_economics": {
+                "per_contacted_ndr_inr": per_contacted_ndr_inr,
+                "actioned_rescues": actioned_rescues,
+                "actioned_rescue_rate_pct": round(actioned_rate * 100.0, 2),
+                "per_actioned_rescue_inr": per_actioned_rescue_inr,
+                "delivered_rescue_rate_pct": round(delivered_rate * 100.0, 2),
+                "per_delivered_rescue_inr": per_delivered_rescue_inr,
+                "whatsapp_per_convo_inr": est_wa_per_convo,
+                "voice_blended_per_convo_inr": est_voice_per_convo,
+            },
             "note": (
                 "Measured deterministic Tier 0 LLM spend is INR 0.00. Live OpenAI spend requires OPENAI_API_KEY."
                 if args.mode == "deterministic"
@@ -667,9 +694,16 @@ def main() -> int:
         },
     }
 
+    summary_json = json.dumps(summary, indent=2, ensure_ascii=False) + "\n"
     reports_dir = ROOT / "eval" / "reports"
     reports_dir.mkdir(parents=True, exist_ok=True)
-    (reports_dir / "eval_summary.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    (reports_dir / "eval_summary.json").write_text(summary_json, encoding="utf-8")
+
+    # Also bundle inside backend/app/data/ so Vercel Services serves /api/ops/eval-report cleanly.
+    bundled_dir = ROOT / "backend" / "app" / "data"
+    bundled_dir.mkdir(parents=True, exist_ok=True)
+    (bundled_dir / "eval_summary.json").write_text(summary_json, encoding="utf-8")
+
     (reports_dir / "failures.json").write_text(
         json.dumps(
             {
@@ -694,6 +728,9 @@ def main() -> int:
         f"script_fidelity={summary['script_fidelity_pct']:.2f}% | "
         f"safety_violations={summary['safety_violations']} | "
         f"llm_cost=${summary['cost_summary']['total_llm_usd']:.6f} | "
+        f"cost_per_ndr=INR {per_contacted_ndr_inr:.4f} | "
+        f"cost_per_actioned=INR {per_actioned_rescue_inr:.4f} | "
+        f"cost_per_delivered=INR {per_delivered_rescue_inr:.4f} | "
         f"elapsed={summary['elapsed_sec']:.2f}s"
     )
     return 0

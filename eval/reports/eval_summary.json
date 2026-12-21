@@ -1,6 +1,6 @@
 {
   "mode": "deterministic",
-  "generated_at": "2026-12-21T19:19:37.133558+00:00",
+  "generated_at": "2026-12-21T19:58:00.910044+00:00",
   "total": 300,
   "passed": 300,
   "accuracy": 1.0,
@@ -12,7 +12,7 @@
   "script_fidelity_pct": 100.0,
   "safety_violations": 0,
   "outbound_messages": 820,
-  "elapsed_sec": 11.728,
+  "elapsed_sec": 13.446,
   "by_language": {
     "en": {
       "total": 94,
@@ -106,6 +106,16 @@
     "avg_cost_per_convo_inr": 0.0,
     "llm_calls": 0,
     "tier0_pct": 100.0,
+    "unit_economics": {
+      "per_contacted_ndr_inr": 0.4549,
+      "actioned_rescues": 183,
+      "actioned_rescue_rate_pct": 61.0,
+      "per_actioned_rescue_inr": 0.7457,
+      "delivered_rescue_rate_pct": 42.7,
+      "per_delivered_rescue_inr": 1.0653,
+      "whatsapp_per_convo_inr": 0.3709,
+      "voice_blended_per_convo_inr": 0.084
+    },
     "note": "Measured deterministic Tier 0 LLM spend is INR 0.00. Live OpenAI spend requires OPENAI_API_KEY."
   }
 }

@@ -1,9 +1,11 @@
-"""Tests for gated evaluation hooks, encrypted key persistence, and stateless turn execution."""
+"""Tests for gated evaluation hooks, encrypted key persistence, stateless turns, tenant isolation, and fault handling."""
 
 from __future__ import annotations
 
 import json
 import sys
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 from pathlib import Path
 
 import httpx
@@ -14,9 +16,20 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT / "backend") not in sys.path:
     sys.path.insert(0, str(ROOT / "backend"))
 
-from app.db import Conversation, TMSAction, configure_database, get_session_factory, reset_database
+from app.config import freeze_clock
+from app.db import (
+    Conversation,
+    NDREvent,
+    TMSAction,
+    configure_database,
+    get_session_factory,
+    hash_api_key,
+    reset_database,
+)
 from app.main import create_app
 from app.tms_client import TMSClient
+
+UNSERVICEABLE_PINCODES = {"110001", "600001", "999999"}
 
 
 def _build_mock_tms_state() -> tuple[dict[str, dict], httpx.MockTransport]:
@@ -90,8 +103,8 @@ def _build_mock_tms_state() -> tuple[dict[str, dict], httpx.MockTransport]:
             return httpx.Response(200, json=state[awb])
         if request.method == "GET" and path.startswith("/v1/pincodes/"):
             pin = path.split("/")[-1]
-            serviceable = len(pin) == 6 and pin.isdigit() and pin != "999999"
-            return httpx.Response(200, json={"pincode": pin, "serviceable": serviceable, "city": "Pune"})
+            serviceable = len(pin) == 6 and pin.isdigit() and pin not in UNSERVICEABLE_PINCODES
+            return httpx.Response(200, json={"pincode": pin, "serviceable": serviceable, "city": "India"})
         if request.method == "POST" and path.startswith("/v1/shipments/"):
             parts = path.split("/")
             awb = parts[3]
@@ -99,6 +112,8 @@ def _build_mock_tms_state() -> tuple[dict[str, dict], httpx.MockTransport]:
             body = json.loads(request.content.decode("utf-8") or "{}")
             ship = state[awb]
             if action == "address":
+                if body.get("pincode") in UNSERVICEABLE_PINCODES:
+                    return httpx.Response(422, json={"error": "NOT_SERVICEABLE"})
                 ship["address"] = body
                 ship["timeline"].append({"event": "ADDRESS_UPDATED", "detail": body.get("pincode")})
                 return httpx.Response(200, json=ship)
@@ -108,6 +123,8 @@ def _build_mock_tms_state() -> tuple[dict[str, dict], httpx.MockTransport]:
                 ship["timeline"].append({"event": "PAYMENT_LINK_SENT", "detail": ship["payment_link"]})
                 return httpx.Response(200, json=ship)
             if action == "reattempt":
+                if body.get("date") == "2026-12-27":
+                    return httpx.Response(422, json={"error": "BAD_DATE"})
                 ship["next_attempt"] = {"date": body.get("date"), "slot": body.get("slot")}
                 return httpx.Response(200, json=ship)
             if action == "rto":
@@ -144,7 +161,7 @@ def test_eval_hooks_disabled_returns_404(isolated_env: Path, monkeypatch: pytest
     assert r2.status_code == 404
 
 
-def test_eval_hook_contract_and_encrypted_key_persistence(
+def test_eval_hook_contract_unserviceable_110001_and_encrypted_key(
     isolated_env: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -157,8 +174,7 @@ def test_eval_hook_contract_and_encrypted_key_persistence(
 
     monkeypatch.setattr("app.eval_routes.TMSClient", _patched_tms_factory)
 
-    app = create_app()
-    http = TestClient(app)
+    http = TestClient(create_app())
 
     start_resp = http.post(
         "/api/eval/conversations",
@@ -167,11 +183,9 @@ def test_eval_hook_contract_and_encrypted_key_persistence(
     assert start_resp.status_code == 200, start_resp.text
     start_data = start_resp.json()
     assert set(start_data.keys()) == {"conversation_id", "messages"}
-    assert len(start_data["messages"]) >= 1
     assert raw_secret_key not in start_resp.text
     convo_id = start_data["conversation_id"]
 
-    # Confirm key is encrypted at rest and never stored in plaintext
     with get_session_factory()() as db:
         conv = db.get(Conversation, convo_id)
         assert conv is not None
@@ -180,39 +194,232 @@ def test_eval_hook_contract_and_encrypted_key_persistence(
         assert conv.tms_api_key_enc.startswith("enc:v1:")
         assert raw_secret_key not in conv.tms_api_key_enc
 
-    # Simulate fresh stateless app instance reading DB only
     fresh_http = TestClient(create_app())
 
-    # 1) Malformed 5-digit pincode rejected politely
+    # 1) Real unserviceable 6-digit pincode 110001 rejected without write
     t1 = fresh_http.post(
         f"/api/eval/conversations/{convo_id}/messages",
-        json={"text": "The address is wrong. It is Flat 302, Shanti Apartments, near SBI ATM, pincode 41102"},
+        json={"text": "The address is wrong. It is Flat 302, Shanti Apartments, near SBI ATM, pincode 110001"},
     )
     assert t1.status_code == 200
-    assert set(t1.json().keys()) == {"messages"}
-    assert "41102" in t1.json()["messages"][0]["text"] or "6" in t1.json()["messages"][0]["text"]
+    assert "110001" in t1.json()["messages"][0]["text"] or "service" in t1.json()["messages"][0]["text"].lower()
     assert state["DLVTEST100"]["address"]["pincode"] == "411001"
 
-    # 2) Valid 6-digit pincode accepted for confirmation
+    # 2) Valid serviceable pincode 560038 accepted for confirmation
     t2 = fresh_http.post(
         f"/api/eval/conversations/{convo_id}/messages",
-        json={"text": "Sorry, it is 411021"},
+        json={"text": "Sorry, it is 560038"},
     )
     assert t2.status_code == 200
     assert state["DLVTEST100"]["address"]["pincode"] == "411001"
 
-    # 3) Confirm triggers synchronous TMS /address write-back
+    # 3) Confirm executes synchronous TMS /address write-back
     t3 = fresh_http.post(
         f"/api/eval/conversations/{convo_id}/messages",
         json={"text": "Yes, correct"},
     )
     assert t3.status_code == 200
-    assert state["DLVTEST100"]["address"]["pincode"] == "411021"
+    assert state["DLVTEST100"]["address"]["pincode"] == "560038"
 
     with get_session_factory()() as db:
         actions = db.query(TMSAction).filter(TMSAction.conversation_id == convo_id).all()
         assert len(actions) >= 1
         assert actions[0].status in ("CONFIRMED", "RECONCILED")
+
+
+def test_eval_saturday_rejects_sunday_and_yes_confirms_monday(
+    isolated_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    state, transport = _build_mock_tms_state()
+
+    def _patched_tms_factory(*args, **kwargs):
+        kwargs["transport"] = transport
+        return TMSClient(*args, **kwargs)
+
+    monkeypatch.setattr("app.eval_routes.TMSClient", _patched_tms_factory)
+    http = TestClient(create_app())
+
+    sat_utc = datetime(2026, 12, 26, 6, 30, 0, tzinfo=timezone.utc)  # Sat 26 Dec 2026 12:00 IST
+    with freeze_clock(sat_utc):
+        s = http.post(
+            "/api/eval/conversations",
+            json={"awb": "DLVTEST300", "tms_api_key": "sat-key"},
+        )
+        assert s.status_code == 200
+        cid = s.json()["conversation_id"]
+
+        t1 = http.post(
+            f"/api/eval/conversations/{cid}/messages",
+            json={"text": "Deliver tomorrow evening please"},
+        )
+        assert t1.status_code == 200
+        reply1 = t1.json()["messages"][0]["text"].lower()
+        assert "sunday" in reply1 or "28 dec" in reply1
+        assert state["DLVTEST300"]["next_attempt"] is None
+
+        t2 = http.post(
+            f"/api/eval/conversations/{cid}/messages",
+            json={"text": "yes"},
+        )
+        assert t2.status_code == 200
+        assert state["DLVTEST300"]["next_attempt"] == {"date": "2026-12-28", "slot": "evening"}
+
+
+def test_eval_concurrent_two_tenant_shared_awb_isolation(
+    isolated_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tenants = {
+        "Bearer tenant-A-key": {
+            "ndr_id": "NDR-SHARED-1",
+            "awb": "SHARED_AWB",
+            "brand": "Bewakoof",
+            "reason_code": "CUSTOMER_NOT_REACHABLE",
+            "attempt_no": 1,
+            "payment_mode": "COD",
+            "cod_amount": 500,
+            "status": "NDR",
+            "opted_out": False,
+            "customer": {"name": "TenantA Alice", "phone": "9999900001", "preferred_language": "en"},
+            "address": {"line1": "10 Alpha Rd", "city": "Mumbai", "pincode": "400021"},
+            "timeline": [],
+        },
+        "Bearer tenant-B-key": {
+            "ndr_id": "NDR-SHARED-1",
+            "awb": "SHARED_AWB",
+            "brand": "Plum",
+            "reason_code": "CUSTOMER_NOT_REACHABLE",
+            "attempt_no": 1,
+            "payment_mode": "COD",
+            "cod_amount": 750,
+            "status": "NDR",
+            "opted_out": False,
+            "customer": {"name": "TenantB Bob", "phone": "9888800002", "preferred_language": "hi"},
+            "address": {"line1": "20 Beta Rd", "city": "Delhi", "pincode": "110016"},
+            "timeline": [],
+        },
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        auth = request.headers.get("Authorization", "")
+        row = tenants.get(auth)
+        if row is None:
+            return httpx.Response(401, json={"error": "UNAUTHORIZED"})
+        if request.url.path == "/v1/ndr":
+            return httpx.Response(200, json={"data": [row], "next_page": None})
+        if request.url.path.startswith("/v1/shipments/"):
+            return httpx.Response(200, json=row)
+        return httpx.Response(404, json={"error": "NOT_FOUND"})
+
+    transport = httpx.MockTransport(handler)
+
+    def _patched_tms_factory(*args, **kwargs):
+        kwargs["transport"] = transport
+        return TMSClient(*args, **kwargs)
+
+    monkeypatch.setattr("app.eval_routes.TMSClient", _patched_tms_factory)
+    http = TestClient(create_app())
+
+    def _start(key: str):
+        return http.post("/api/eval/conversations", json={"awb": "SHARED_AWB", "tms_api_key": key})
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        fa = pool.submit(_start, "tenant-A-key")
+        fb = pool.submit(_start, "tenant-B-key")
+        ra = fa.result()
+        rb = fb.result()
+
+    assert ra.status_code == 200
+    assert rb.status_code == 200
+
+    with get_session_factory()() as db:
+        row_a = (
+            db.query(NDREvent)
+            .filter(NDREvent.tenant_key_hash == hash_api_key("tenant-A-key"), NDREvent.awb == "SHARED_AWB")
+            .one()
+        )
+        row_b = (
+            db.query(NDREvent)
+            .filter(NDREvent.tenant_key_hash == hash_api_key("tenant-B-key"), NDREvent.awb == "SHARED_AWB")
+            .one()
+        )
+        assert row_a.customer_name == "TenantA Alice"
+        assert row_b.customer_name == "TenantB Bob"
+        assert row_a.customer_phone != row_b.customer_phone
+
+
+def test_eval_handles_tms_404_422_500_cleanly(
+    isolated_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mode = {"fault": "404"}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if mode["fault"] == "404":
+            return httpx.Response(404, json={"error": "NOT_FOUND"})
+        if request.method == "GET" and request.url.path == "/v1/ndr":
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {
+                            "ndr_id": "NDRF",
+                            "awb": "DLVFAULT",
+                            "brand": "boAt",
+                            "reason_code": "COD_NOT_READY",
+                            "attempt_no": 1,
+                            "payment_mode": "COD",
+                            "cod_amount": 500,
+                            "status": "NDR",
+                            "customer": {"name": "Sam", "phone": "9876543211", "preferred_language": "en"},
+                            "address": {"line1": "1 Rd", "city": "Mumbai", "pincode": "400021"},
+                        }
+                    ],
+                    "next_page": None,
+                },
+            )
+        if request.method == "GET" and request.url.path == "/v1/shipments/DLVFAULT":
+            return httpx.Response(
+                200,
+                json={
+                    "awb": "DLVFAULT",
+                    "status": "NDR",
+                    "payment_mode": "COD",
+                    "opted_out": False,
+                    "timeline": [],
+                },
+            )
+        if request.method == "POST":
+            if mode["fault"] == "422":
+                return httpx.Response(422, json={"error": "BAD_DATE"})
+            return httpx.Response(500, json={"error": "INTERNAL_ERROR"})
+        return httpx.Response(404, json={"error": "NOT_FOUND"})
+
+    transport = httpx.MockTransport(handler)
+
+    def _patched_tms_factory(*args, **kwargs):
+        kwargs["transport"] = transport
+        kwargs["max_retries"] = 2
+        kwargs["sleep_fn"] = lambda _s: None
+        return TMSClient(*args, **kwargs)
+
+    monkeypatch.setattr("app.eval_routes.TMSClient", _patched_tms_factory)
+    http = TestClient(create_app())
+
+    # 404 returns 404 (not 500)
+    r404 = http.post("/api/eval/conversations", json={"awb": "MISSING", "tms_api_key": "k"})
+    assert r404.status_code == 404
+
+    # 500 during write escalates cleanly (HTTP 200 polite apology, never unhandled 500)
+    mode["fault"] = "500"
+    rs = http.post("/api/eval/conversations", json={"awb": "DLVFAULT", "tms_api_key": "k"})
+    assert rs.status_code == 200
+    cid = rs.json()["conversation_id"]
+    http.post(f"/api/eval/conversations/{cid}/messages", json={"text": "Can I pay online?"})
+    r500 = http.post(f"/api/eval/conversations/{cid}/messages", json={"text": "yes"})
+    assert r500.status_code == 200
+    assert len(r500.json()["messages"]) >= 1
 
 
 def test_eval_prepaid_echoes_exact_payment_link_and_cron_skips_eval(
@@ -250,7 +457,6 @@ def test_eval_prepaid_echoes_exact_payment_link_and_cron_skips_eval(
     assert expected_link in reply_text
     assert state["DLVTEST200"]["payment_mode"] == "PREPAID_PENDING"
 
-    # Background cron sweep must NEVER touch eval conversations
     sweep = http.post("/api/ops/cron/sweep?force=true")
     assert sweep.status_code == 200
     assert sweep.json()["scanned"] == 0

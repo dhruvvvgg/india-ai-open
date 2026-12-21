@@ -114,15 +114,19 @@ def create_eval_conversation(
         raise HTTPException(status_code=502, detail=detail)
 
     ndr_payload = _merge_ndr_and_shipment(awb, ndr, shipment)
-    result = start_conversation(
-        db,
-        ndr_payload,
-        tms_client=client,
-        tms_api_key=api_key,
-        is_eval=True,
-        source="eval",
-    )
-    db.commit()
+    try:
+        result = start_conversation(
+            db,
+            ndr_payload,
+            tms_client=client,
+            tms_api_key=api_key,
+            is_eval=True,
+            source="eval",
+        )
+        db.commit()
+    except TMSError as exc:
+        db.rollback()
+        raise HTTPException(status_code=502, detail=f"TMS error starting conversation: {exc}") from exc
 
     return {
         "conversation_id": str(result["conversation_id"]),
@@ -158,14 +162,19 @@ def send_eval_message(
         session_factory=get_session_factory(),
     )
 
-    result = handle_customer_message(
-        db,
-        conversation_id,
-        body.text,
-        tms_client=client,
-        channel="whatsapp",
-    )
-    db.commit()
+    try:
+        result = handle_customer_message(
+            db,
+            conversation_id,
+            body.text,
+            tms_client=client,
+            channel="whatsapp",
+        )
+        db.commit()
+    except TMSError as exc:
+        db.rollback()
+        logger.warning("Unexpected TMSError on eval turn conversation=%s: %s", conversation_id, exc)
+        raise HTTPException(status_code=502, detail=f"TMS upstream error: {exc}") from exc
 
     return {
         "messages": [{"text": str(m.get("text", ""))} for m in result.get("messages", [])],

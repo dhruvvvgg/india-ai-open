@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
+import hmac
 import logging
+import os
+import re
 import statistics
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
-from uuid import uuid4
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, Header, HTTPException, Query
 from pydantic import BaseModel, Field
 from sqlalchemy import func
 from sqlalchemy.orm import Session
@@ -29,8 +31,8 @@ from .db import (
     VoiceCall,
     decrypt_secret,
     encrypt_secret,
-    get_session_factory,
     get_db,
+    get_session_factory,
     hash_api_key,
     json_dumps,
     json_loads,
@@ -46,6 +48,7 @@ router = APIRouter(prefix="/api/ops", tags=["ops"])
 _RESOLVED_STATUSES = {"RESOLVED", "RESCUED", "RTO_CONFIRMED", "OPTED_OUT", "CLOSED"}
 _RESCUED_OUTCOMES = {"reattempt", "address_update", "address", "prepaid", "payment_mode", "RESCUED"}
 _RTO_OUTCOMES = {"rto", "RTO_CONFIRMED"}
+_PINCODE_RE = re.compile(r"^\d{6}$")
 
 
 def _parse_dt(value: Any) -> datetime | None:
@@ -72,6 +75,39 @@ def _iso(dt: datetime | None) -> str | None:
     return aware.astimezone(timezone.utc).isoformat()
 
 
+def _verify_ops_admin_token(
+    authorization: str | None,
+    x_ops_admin_token: str | None,
+) -> None:
+    secret = os.getenv("OPS_ADMIN_TOKEN", "").strip()
+    if not secret:
+        return
+    token = ""
+    if x_ops_admin_token:
+        token = x_ops_admin_token.strip()
+    elif authorization and authorization.lower().startswith("bearer "):
+        token = authorization[7:].strip()
+    if not token or not hmac.compare_digest(token, secret):
+        raise HTTPException(status_code=401, detail="Valid OPS_ADMIN_TOKEN required for unmasking PII")
+
+
+def _find_ndr_for_convo(session: Session, conv: Conversation) -> NDREvent | None:
+    key_hash = conv.tms_key_hash or ""
+    ndr = (
+        session.query(NDREvent)
+        .filter(NDREvent.tenant_key_hash == key_hash, NDREvent.awb == conv.awb)
+        .one_or_none()
+    )
+    if ndr is None and key_hash == "":
+        ndr = (
+            session.query(NDREvent)
+            .filter(NDREvent.awb == conv.awb)
+            .order_by(NDREvent.id.desc())
+            .first()
+        )
+    return ndr
+
+
 def upsert_ndr_event(
     session: Session,
     payload: dict[str, Any],
@@ -80,18 +116,27 @@ def upsert_ndr_event(
     is_eval: bool = False,
     tenant_key_hash: str | None = None,
 ) -> NDREvent:
-    """Create or update an NDREvent from a raw TMS NDR dictionary."""
+    """Create or update an NDREvent scoped by (tenant_key_hash, awb)."""
     awb = str(payload.get("awb") or "").strip()
     if not awb:
         raise ValueError("NDR payload missing awb")
     ndr_id = str(payload.get("ndr_id") or f"NDR-{awb}").strip()
+    key_hash = (tenant_key_hash or "").strip()
     customer = payload.get("customer") if isinstance(payload.get("customer"), dict) else {}
     address = payload.get("address") if isinstance(payload.get("address"), dict) else {}
     items = payload.get("items") if isinstance(payload.get("items"), list) else []
 
-    row = session.query(NDREvent).filter(NDREvent.awb == awb).one_or_none()
-    if row is None:
-        row = session.query(NDREvent).filter(NDREvent.ndr_id == ndr_id).one_or_none()
+    row = (
+        session.query(NDREvent)
+        .filter(NDREvent.tenant_key_hash == key_hash, NDREvent.awb == awb)
+        .one_or_none()
+    )
+    if row is None and ndr_id:
+        row = (
+            session.query(NDREvent)
+            .filter(NDREvent.tenant_key_hash == key_hash, NDREvent.ndr_id == ndr_id)
+            .one_or_none()
+        )
 
     attempted_at = _parse_dt(payload.get("attempted_at")) or now_utc()
 
@@ -118,7 +163,7 @@ def upsert_ndr_event(
             tms_status=str(payload.get("status") or "NDR"),
             source=source,
             is_eval=is_eval,
-            tenant_key_hash=tenant_key_hash,
+            tenant_key_hash=key_hash,
         )
         session.add(row)
         session.flush()
@@ -145,8 +190,7 @@ def upsert_ndr_event(
         if items:
             row.items_json = json_dumps(items)
         row.raw_json = json_dumps(payload)
-        if tenant_key_hash:
-            row.tenant_key_hash = tenant_key_hash
+        row.tenant_key_hash = key_hash
         session.flush()
 
     return row
@@ -165,7 +209,6 @@ def _urgency_score(conv: Conversation, now: datetime) -> float:
     if conv.sla_due_at is not None:
         due = conv.sla_due_at if conv.sla_due_at.tzinfo else conv.sla_due_at.replace(tzinfo=timezone.utc)
         hours_until_due = (due - now).total_seconds() / 3600.0
-        # Overdue or closer to SLA gets higher urgency score
         score += max(-100.0, min(200.0, 48.0 - hours_until_due))
     elif conv.created_at is not None:
         created = conv.created_at if conv.created_at.tzinfo else conv.created_at.replace(tzinfo=timezone.utc)
@@ -181,6 +224,55 @@ def _mask_name(name: str) -> str:
     return " ".join(p[0] + "***" if len(p) > 1 else p for p in parts)
 
 
+def _derive_pincode_status(
+    session: Session,
+    conv: Conversation,
+    msgs: list[Message] | None = None,
+    actions: list[TMSAction] | None = None,
+) -> tuple[str | None, str | None]:
+    rejected_pincode: str | None = None
+    verified = False
+
+    pending = json_loads(conv.pending_action_json, None)
+    if isinstance(pending, dict) and pending.get("type") in ("address_update", "address"):
+        if pending.get("pincode"):
+            return "verified", None
+
+    if actions is None:
+        actions = (
+            session.query(TMSAction)
+            .filter(TMSAction.conversation_id == conv.id, TMSAction.action_type == "address")
+            .all()
+        )
+    for act in actions:
+        if act.action_type == "address" and act.status in ("CONFIRMED", "RECONCILED", "DEMO_SIMULATED"):
+            verified = True
+
+    if msgs is None:
+        msgs = (
+            session.query(Message)
+            .filter(Message.conversation_id == conv.id)
+            .order_by(Message.id.asc())
+            .all()
+        )
+    for m in msgs:
+        meta = json_loads(m.metadata_json, {}) or {}
+        if meta.get("rejected_pincode"):
+            rejected_pincode = str(meta["rejected_pincode"])
+        if meta.get("pincode_status") in ("rejected", "unserviceable", "malformed") and meta.get("pincode_checked"):
+            rejected_pincode = str(meta["pincode_checked"])
+        if meta.get("pincode_status") in ("verified", "valid"):
+            verified = True
+
+    if verified:
+        return "verified", rejected_pincode
+    if rejected_pincode:
+        return "rejected", rejected_pincode
+    if conv.reason_code == "ADDRESS_ISSUE" and conv.status not in _RESOLVED_STATUSES:
+        return "pending", None
+    return None, None
+
+
 def serialize_conversation_summary(
     session: Session,
     conv: Conversation,
@@ -191,7 +283,7 @@ def serialize_conversation_summary(
     msg_count: int | None = None,
 ) -> dict[str, Any]:
     if ndr is None:
-        ndr = session.query(NDREvent).filter(NDREvent.awb == conv.awb).one_or_none()
+        ndr = _find_ndr_for_convo(session, conv)
 
     if last_msg is None:
         last_msg = (
@@ -277,7 +369,7 @@ def serialize_conversation_detail(
     unmask: bool = False,
     fetch_tms: bool = False,
 ) -> dict[str, Any]:
-    ndr = session.query(NDREvent).filter(NDREvent.awb == conv.awb).one_or_none()
+    ndr = _find_ndr_for_convo(session, conv)
     summary = serialize_conversation_summary(session, conv, ndr=ndr, unmask=unmask)
 
     address: dict[str, Any] | None = None
@@ -438,11 +530,17 @@ def serialize_conversation_detail(
         for u in usage
     ]
 
+    pincode_status, rejected_pincode = _derive_pincode_status(
+        session, conv, msgs=msgs, actions=actions
+    )
+
     return {
         **summary,
         "address": address,
         "items": items,
         "pending_action": json_loads(conv.pending_action_json, None),
+        "pincode_status": pincode_status,
+        "rejected_pincode": rejected_pincode,
         "masked": not unmask,
         "tms_sync_note": tms_sync_note,
         "messages": msg_rows,
@@ -462,7 +560,7 @@ def list_conversations(
     language: str | None = Query(default=None),
     attempt_no: int | None = Query(default=None),
     search: str | None = Query(default=None),
-    include_eval: bool = Query(default=True),
+    include_eval: bool = Query(default=False),
     limit: int = Query(default=200, ge=1, le=1000),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
@@ -483,12 +581,24 @@ def list_conversations(
         q = q.filter(Conversation.attempt_no == attempt_no)
 
     convs = q.all()
+    ndr_map: dict[str, NDREvent | None] = {}
     if search and search.strip():
         needle = search.strip().lower()
         filtered: list[Conversation] = []
         for c in convs:
+            ndr = _find_ndr_for_convo(db, c)
+            ndr_map[c.id] = ndr
             haystack = " ".join(
-                [c.awb or "", c.ndr_id or "", c.brand or "", c.city or "", c.reason_code or "", c.id or ""]
+                [
+                    c.awb or "",
+                    c.ndr_id or "",
+                    c.brand or "",
+                    c.city or "",
+                    c.reason_code or "",
+                    c.id or "",
+                    (ndr.customer_name if ndr else "") or "",
+                    (ndr.address_pincode if ndr else "") or "",
+                ]
             ).lower()
             if needle in haystack:
                 filtered.append(c)
@@ -498,7 +608,10 @@ def list_conversations(
     convs.sort(key=lambda c: _urgency_score(c, now), reverse=True)
     convs = convs[:limit]
 
-    items = [serialize_conversation_summary(db, c, unmask=False) for c in convs]
+    items = [
+        serialize_conversation_summary(db, c, ndr=ndr_map.get(c.id), unmask=False)
+        for c in convs
+    ]
     return {"conversations": items, "total": len(items)}
 
 
@@ -507,8 +620,12 @@ def get_conversation_detail(
     conversation_id: str,
     unmask: bool = Query(default=False),
     fetch_tms: bool = Query(default=False),
+    authorization: str | None = Header(default=None),
+    x_ops_admin_token: str | None = Header(default=None, alias="X-Ops-Admin-Token"),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
+    if unmask:
+        _verify_ops_admin_token(authorization, x_ops_admin_token)
     conv = db.get(Conversation, conversation_id)
     if conv is None:
         raise HTTPException(status_code=404, detail="Conversation not found")
@@ -579,6 +696,7 @@ def send_operator_reply(
             detail="Conversation must be taken over by an operator before replying",
         )
     text = body.text.strip()
+    now = now_utc()
     msg = Message(
         conversation_id=conv.id,
         direction="outbound",
@@ -588,10 +706,12 @@ def send_operator_reply(
         masked_text=text,
         language=conv.language,
         metadata_json=json_dumps({"operator": body.operator}),
-        created_at=now_utc(),
+        created_at=now,
     )
     db.add(msg)
-    conv.updated_at = now_utc()
+    conv.updated_at = now
+    if hasattr(conv, "last_customer_or_outreach_at"):
+        conv.last_customer_or_outreach_at = now
     db.add(
         TimelineEvent(
             conversation_id=conv.id,
@@ -600,7 +720,7 @@ def send_operator_reply(
             event_type="OPERATOR_REPLY",
             summary=f"Operator {body.operator} sent WhatsApp reply",
             payload_json=json_dumps({"operator": body.operator}),
-            occurred_at=now_utc(),
+            occurred_at=now,
         )
     )
     db.commit()
@@ -611,6 +731,25 @@ def send_operator_reply(
         "text": msg.text,
         "created_at": _iso(msg.created_at),
     }
+
+
+def _load_allowed_actions_for_brand(db: Session, brand: str | None) -> set[str]:
+    defaults = get_default_brand_config(brand)
+    raw_actions = list(defaults.get("allowed_actions", []))
+    if brand:
+        row = db.get(BrandConfig, brand)
+        if row is not None:
+            raw_actions = json_loads(row.allowed_actions_json, raw_actions) or []
+    normalized: set[str] = {"opt_out"}
+    for act in raw_actions:
+        a = str(act).strip().lower()
+        if a in ("address", "address_update"):
+            normalized.add("address")
+        elif a in ("prepaid", "payment_mode"):
+            normalized.add("payment_mode")
+        else:
+            normalized.add(a)
+    return normalized
 
 
 class ManualActionRequest(BaseModel):
@@ -643,12 +782,50 @@ def execute_manual_action(
     if not norm_action:
         raise HTTPException(status_code=400, detail=f"Unsupported action_type: {body.action_type}")
 
-    client = _resolve_tms_client_for_convo(conv)
+    if not conv.taken_over:
+        raise HTTPException(
+            status_code=409,
+            detail="Conversation must be taken over before executing manual ops actions",
+        )
+
+    if conv.opted_out and norm_action != "opt_out":
+        raise HTTPException(
+            status_code=409,
+            detail="Customer has opted out; only opt_out is allowed",
+        )
+
+    allowed = _load_allowed_actions_for_brand(db, conv.brand)
+    if norm_action not in allowed:
+        raise HTTPException(
+            status_code=403,
+            detail=f"Action '{norm_action}' is disabled by brand policy for {conv.brand}",
+        )
+
     payload = dict(body.payload or {})
+    if norm_action == "address":
+        pin = str(payload.get("pincode") or "").strip()
+        line1 = str(payload.get("line1") or "").strip()
+        if not line1 or "(masked)" in line1.lower() or "****" in line1:
+            raise HTTPException(status_code=400, detail="Provide a valid unmasked street address in line1")
+        if not _PINCODE_RE.fullmatch(pin):
+            raise HTTPException(status_code=422, detail=f"Invalid pincode '{pin}': must be exactly 6 digits")
+
+    client = _resolve_tms_client_for_convo(conv)
     result: dict[str, Any]
     now = now_utc()
 
     if client is not None:
+        if norm_action == "address":
+            pin = str(payload.get("pincode") or "").strip()
+            try:
+                pin_check = client.check_pincode(pin)
+            except TMSError as exc:
+                raise HTTPException(status_code=502, detail=f"Pincode check failed: {exc}") from exc
+            if not pin_check.get("serviceable"):
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"Pincode {pin} is not serviceable",
+                )
         try:
             if norm_action == "reattempt":
                 result = client.schedule_reattempt(
@@ -661,10 +838,10 @@ def execute_manual_action(
             elif norm_action == "address":
                 result = client.update_address(
                     conv.awb,
-                    str(payload.get("line1") or ""),
-                    str(payload.get("landmark") or ""),
+                    str(payload.get("line1") or "").strip(),
+                    str(payload.get("landmark") or "").strip(),
                     str(payload.get("city") or conv.city),
-                    str(payload.get("pincode") or ""),
+                    str(payload.get("pincode") or "").strip(),
                     conversation_id=conv.id,
                 )
             elif norm_action == "payment_mode":
@@ -680,14 +857,14 @@ def execute_manual_action(
         except TMSError as exc:
             raise HTTPException(status_code=502, detail=f"TMS write-back failed: {exc}") from exc
     else:
-        # Local demo fallback clearly labeled as demo_mode=True
+        # Local demo mode is strictly labeled DEMO_SIMULATED, never fake CONFIRMED.
         idem_key = compute_idempotency_key("demo", conv.awb, norm_action, payload)
         existing = db.query(TMSAction).filter(TMSAction.idempotency_key == idem_key).one_or_none()
         if existing is None:
             result = {
                 "awb": conv.awb,
                 "action": norm_action,
-                "status": "CONFIRMED",
+                "status": "DEMO_SIMULATED",
                 "demo_mode": True,
                 "payment_link": f"https://pay.dellivery.example/{conv.awb}" if norm_action == "payment_mode" else None,
             }
@@ -697,17 +874,17 @@ def execute_manual_action(
                     awb=conv.awb,
                     action_type=norm_action,
                     idempotency_key=idem_key,
-                    status="CONFIRMED",
+                    status="DEMO_SIMULATED",
                     request_json=json_dumps(payload),
                     response_json=json_dumps(result),
-                    http_status=200,
-                    attempts=1,
+                    http_status=None,
+                    attempts=0,
                     reconciled=False,
                     tenant_key_hash="demo",
                 )
             )
         else:
-            result = json_loads(existing.response_json, {"awb": conv.awb, "demo_mode": True})
+            result = json_loads(existing.response_json, {"awb": conv.awb, "demo_mode": True, "status": "DEMO_SIMULATED"})
 
     if norm_action == "reattempt":
         conv.status = "RESOLVED"
@@ -753,6 +930,7 @@ def execute_manual_action(
         "status": conv.status,
         "outcome": conv.outcome,
         "payment_link": conv.payment_link,
+        "demo_mode": bool(result.get("demo_mode")),
         "result": result,
     }
 
@@ -807,7 +985,11 @@ def sync_ndrs_from_tms(
         awb = str(ndr_dict.get("awb") or "").strip()
         if not awb:
             continue
-        existing_ndr = db.query(NDREvent).filter(NDREvent.awb == awb).one_or_none()
+        existing_ndr = (
+            db.query(NDREvent)
+            .filter(NDREvent.tenant_key_hash == key_hash, NDREvent.awb == awb)
+            .one_or_none()
+        )
         ndr_row = upsert_ndr_event(
             db,
             ndr_dict,
@@ -817,7 +999,11 @@ def sync_ndrs_from_tms(
         )
         existing_conv = (
             db.query(Conversation)
-            .filter(Conversation.awb == awb, Conversation.is_eval.is_(False))
+            .filter(
+                Conversation.awb == awb,
+                Conversation.is_eval.is_(False),
+                Conversation.tms_key_hash == key_hash,
+            )
             .first()
         )
         if existing_conv is None:
@@ -847,9 +1033,16 @@ def sync_ndrs_from_tms(
 
 
 @router.get("/metrics")
-def get_ops_metrics(db: Session = Depends(get_db)) -> dict[str, Any]:
+def get_ops_metrics(
+    include_eval: bool = Query(default=False),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
     settings = load_settings()
-    convs = db.query(Conversation).all()
+    q = db.query(Conversation)
+    if not include_eval:
+        q = q.filter(Conversation.is_eval.is_(False))
+    convs = q.all()
+    conv_ids = [c.id for c in convs]
     total_contacted = len(convs)
 
     rescued_count = 0
@@ -859,6 +1052,7 @@ def get_ops_metrics(db: Session = Depends(get_db)) -> dict[str, Any]:
     human_takeover_count = 0
     voice_queued_count = 0
     total_resolved = 0
+    tier0_turns_total = 0
     resolve_minutes: list[float] = []
 
     by_reason: Counter[str] = Counter()
@@ -869,6 +1063,7 @@ def get_ops_metrics(db: Session = Depends(get_db)) -> dict[str, Any]:
         by_reason[c.reason_code or "UNKNOWN"] += 1
         by_language[c.language or "en"] += 1
         by_status[c.status or "OPEN"] += 1
+        tier0_turns_total += int(getattr(c, "tier0_turns_count", 0) or 0)
         if c.taken_over:
             human_takeover_count += 1
         if c.voice_queued:
@@ -892,21 +1087,41 @@ def get_ops_metrics(db: Session = Depends(get_db)) -> dict[str, Any]:
                     resolve_minutes.append(delta_min)
 
     median_resolve = round(statistics.median(resolve_minutes), 2) if resolve_minutes else None
-    outbound_msgs = int(
-        db.query(func.count(Message.id)).filter(Message.direction == "outbound").scalar() or 0
-    )
-    inbound_msgs = int(
-        db.query(func.count(Message.id)).filter(Message.direction == "inbound").scalar() or 0
-    )
-    voice_calls_count = int(db.query(func.count(VoiceCall.id)).scalar() or 0)
-    voice_cost_sum = float(
-        db.query(func.coalesce(func.sum(VoiceCall.estimated_cost_inr), 0.0)).scalar() or 0.0
-    )
+    if conv_ids:
+        outbound_msgs = int(
+            db.query(func.count(Message.id))
+            .filter(Message.conversation_id.in_(conv_ids), Message.direction == "outbound")
+            .scalar()
+            or 0
+        )
+        inbound_msgs = int(
+            db.query(func.count(Message.id))
+            .filter(Message.conversation_id.in_(conv_ids), Message.direction == "inbound")
+            .scalar()
+            or 0
+        )
+        voice_calls_count = int(
+            db.query(func.count(VoiceCall.id))
+            .filter(VoiceCall.conversation_id.in_(conv_ids))
+            .scalar()
+            or 0
+        )
+        voice_cost_sum = float(
+            db.query(func.coalesce(func.sum(VoiceCall.estimated_cost_inr), 0.0))
+            .filter(VoiceCall.conversation_id.in_(conv_ids))
+            .scalar()
+            or 0.0
+        )
+        llm_rows = db.query(LLMUsageLog).filter(LLMUsageLog.conversation_id.in_(conv_ids)).all()
+    else:
+        outbound_msgs = 0
+        inbound_msgs = 0
+        voice_calls_count = 0
+        voice_cost_sum = 0.0
+        llm_rows = []
 
-    llm_rows = db.query(LLMUsageLog).all()
     measured_llm_usd = round(sum(float(r.cost_usd or 0.0) for r in llm_rows), 8)
     measured_llm_inr = round(sum(float(r.cost_inr or 0.0) for r in llm_rows), 4)
-    tier0_calls = sum(1 for r in llm_rows if int(r.tier or 0) == 0)
 
     wa_unit_excl_gst = settings.whatsapp_cost_per_msg_inr
     wa_gst_rate = settings.whatsapp_gst_rate
@@ -937,6 +1152,7 @@ def get_ops_metrics(db: Session = Depends(get_db)) -> dict[str, Any]:
         "voice_calls_count": voice_calls_count,
         "messages_outbound_count": outbound_msgs,
         "messages_inbound_count": inbound_msgs,
+        "include_eval": include_eval,
         "cost": {
             "measured_llm_usd": measured_llm_usd,
             "measured_llm_inr": measured_llm_inr,
@@ -970,7 +1186,7 @@ def get_ops_metrics(db: Session = Depends(get_db)) -> dict[str, Any]:
             "tripped": bool(llm_status["breaker_open"]),
             "usd_to_inr": float(llm_status["usd_to_inr"]),
             "llm_calls": len(llm_rows),
-            "tier0_calls": tier0_calls,
+            "tier0_calls": tier0_turns_total,
         },
         "by_reason": dict(by_reason),
         "by_language": dict(by_language),
@@ -1058,7 +1274,6 @@ def update_brand(
     if body.languages is not None:
         row.languages_json = json_dumps(body.languages)
     if body.max_reminders is not None:
-        # Hard policy cap: at most 1 no-reply reminder
         row.max_reminders = max(0, min(1, int(body.max_reminders)))
     if body.reminder_delay_min is not None:
         row.reminder_delay_min = max(1, int(body.reminder_delay_min))
@@ -1068,7 +1283,6 @@ def update_brand(
         row.voice_min_cod_inr = max(0.0, float(body.voice_min_cod_inr))
     if body.voice_attempt_threshold is not None:
         row.voice_attempt_threshold = max(1, int(body.voice_attempt_threshold))
-    # Business constraint: discounts/refunds are never enabled via config
     row.allow_discounts = False
     if body.support_email is not None:
         row.escalation_contact = body.support_email.strip()
@@ -1080,7 +1294,9 @@ def update_brand(
 
 @router.get("/eval-report")
 def get_eval_report() -> dict[str, Any]:
-    report_path = Path(ROOT_DIR) / "eval" / "reports" / "eval_summary.json"
+    bundled = Path(__file__).resolve().parent / "data" / "eval_summary.json"
+    repo_report = Path(ROOT_DIR) / "eval" / "reports" / "eval_summary.json"
+    report_path = bundled if bundled.exists() else repo_report
     if not report_path.exists():
         raise HTTPException(
             status_code=404,

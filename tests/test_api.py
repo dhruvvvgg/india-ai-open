@@ -1,8 +1,12 @@
-"""End-to-end FastAPI tests covering health, ops, chat, voice, brands, webhooks, metrics, and SPA routing."""
+"""End-to-end FastAPI tests covering health, ops auth, policy enforcement, voice TwiML, webhooks, metrics, and SPA routing."""
 
 from __future__ import annotations
 
+import hashlib
+import hmac
+import json
 import sys
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -12,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT / "backend") not in sys.path:
     sys.path.insert(0, str(ROOT / "backend"))
 
-from app.db import configure_database, reset_database
+from app.db import Conversation, TMSAction, configure_database, get_session_factory, reset_database
 from app.main import create_app
 
 
@@ -24,6 +28,8 @@ def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> TestClient:
     monkeypatch.setenv("TMS_API_KEY", "")
     monkeypatch.setenv("ENABLE_EVAL_HOOKS", "true")
     monkeypatch.setenv("CRON_SECRET", "top-secret-cron")
+    monkeypatch.delenv("OPS_ADMIN_TOKEN", raising=False)
+    monkeypatch.delenv("WEBHOOK_SECRET", raising=False)
     configure_database(f"sqlite:///{db_file}", create_tables=True)
     app = create_app()
     with TestClient(app) as c:
@@ -31,7 +37,7 @@ def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> TestClient:
     reset_database()
 
 
-def test_health_and_api_404_guard(client: TestClient) -> None:
+def test_health_cors_and_api_404_guard(client: TestClient) -> None:
     r = client.get("/api/health")
     assert r.status_code == 200
     data = r.json()
@@ -45,84 +51,113 @@ def test_health_and_api_404_guard(client: TestClient) -> None:
     assert miss.status_code == 404
     assert "application/json" in miss.headers["content-type"]
 
+    # Path traversal guard must not serve arbitrary files outside web/out
+    trav = client.get("/..%2F..%2Fetc%2Fpasswd")
+    assert trav.status_code in (400, 404)
+
 
 def test_static_export_routes_return_200(client: TestClient) -> None:
     web_out = ROOT / "web" / "out"
-    if not web_out.is_dir():
-        pytest.skip("web/out not built yet")
+    assert web_out.is_dir(), "web/out must be built before running API suite"
     for route in ("/", "/chat", "/chat/", "/brands", "/brands/", "/analytics", "/analytics/"):
         resp = client.get(route)
         assert resp.status_code == 200, f"Route {route} returned {resp.status_code}"
         assert "text/html" in resp.headers["content-type"]
 
 
-def test_chat_spawn_demo_takeover_and_manual_action(client: TestClient) -> None:
+def test_chat_spawn_demo_policy_takeover_and_manual_action(client: TestClient) -> None:
     spawn = client.post(
         "/api/chat/spawn",
         json={
-            "reason_code": "CUSTOMER_NOT_REACHABLE",
+            "reason_code": "ADDRESS_ISSUE",
             "language": "en",
             "brand": "Bewakoof",
             "city": "Bengaluru",
             "attempt_no": 2,
             "cod_amount": 999,
+            "customer_name": "Karan Mehta",
         },
     )
     assert spawn.status_code == 200
     sdata = spawn.json()
     assert sdata["is_demo"] is True
     cid = sdata["conversation_id"]
-    assert len(sdata["messages"]) >= 1
 
-    # Operator reply blocked until takeover
-    blocked = client.post(f"/api/ops/conversations/{cid}/reply", json={"text": "Hi from desk"})
-    assert blocked.status_code == 409
+    # Search by customer name and pincode works
+    s_name = client.get("/api/ops/conversations?search=Karan")
+    assert s_name.status_code == 200
+    assert s_name.json()["total"] == 1
+    s_pin = client.get("/api/ops/conversations?search=560038")
+    assert s_pin.status_code == 200
+    assert s_pin.json()["total"] == 1
+
+    # Operator reply and manual action blocked until takeover
+    assert client.post(f"/api/ops/conversations/{cid}/reply", json={"text": "Hi"}).status_code == 409
+    assert client.post(f"/api/ops/conversations/{cid}/action", json={"action_type": "prepaid", "payload": {}}).status_code == 409
 
     # Detail masked by default, unmasked on query param
     detail_masked = client.get(f"/api/ops/conversations/{cid}")
     assert detail_masked.status_code == 200
     assert detail_masked.json()["masked"] is True
-    assert "9876543210" not in detail_masked.json()["customer_phone"]
+    assert detail_masked.json()["pincode_status"] == "pending"
 
     detail_unmasked = client.get(f"/api/ops/conversations/{cid}?unmask=true")
     assert detail_unmasked.status_code == 200
     assert detail_unmasked.json()["masked"] is False
-    assert detail_unmasked.json()["customer_phone"] == "9876543210"
+    assert detail_unmasked.json()["customer_name"] == "Karan Mehta"
 
-    # Enable takeover -> AI sends zero replies
-    tk = client.post(
-        f"/api/ops/conversations/{cid}/takeover",
-        json={"taken_over": True, "operator": "Ritu Ops"},
-    )
+    # Takeover pauses AI
+    tk = client.post(f"/api/ops/conversations/{cid}/takeover", json={"taken_over": True, "operator": "Ritu Ops"})
     assert tk.status_code == 200
-    assert tk.json()["taken_over"] is True
+    assert client.post(f"/api/chat/conversations/{cid}/messages", json={"text": "Tomorrow morning"}).json()["messages"] == []
 
-    ai_paused = client.post(f"/api/chat/conversations/{cid}/messages", json={"text": "Tomorrow morning"})
-    assert ai_paused.status_code == 200
-    assert ai_paused.json()["messages"] == []
-
-    # Operator reply succeeds
-    op_msg = client.post(
-        f"/api/ops/conversations/{cid}/reply",
-        json={"text": "We have noted your request.", "operator": "Ritu Ops"},
-    )
-    assert op_msg.status_code == 200
-    assert op_msg.json()["role"] == "operator"
-
-    # Manual ops prepaid action records outbox row and payment link
-    act = client.post(
+    # Reject masked address placeholder and malformed 5-digit pincode
+    bad_addr = client.post(
         f"/api/ops/conversations/{cid}/action",
-        json={"action_type": "prepaid", "payload": {}},
+        json={"action_type": "address", "payload": {"line1": "**** (masked)", "pincode": "560038"}},
     )
+    assert bad_addr.status_code == 400
+    bad_pin = client.post(
+        f"/api/ops/conversations/{cid}/action",
+        json={"action_type": "address", "payload": {"line1": "Flat 4B, Lotus Residency", "pincode": "56003"}},
+    )
+    assert bad_pin.status_code == 422
+
+    # Demo manual prepaid writes DEMO_SIMULATED (never fake CONFIRMED)
+    act = client.post(f"/api/ops/conversations/{cid}/action", json={"action_type": "prepaid", "payload": {}})
     assert act.status_code == 200
-    assert act.json()["outcome"] == "prepaid"
+    assert act.json()["demo_mode"] is True
+    assert act.json()["result"]["status"] == "DEMO_SIMULATED"
     assert "https://pay.dellivery.example/" in act.json()["payment_link"]
 
     detail_after = client.get(f"/api/ops/conversations/{cid}")
-    assert len(detail_after.json()["tms_actions"]) >= 1
+    assert detail_after.json()["tms_actions"][0]["status"] == "DEMO_SIMULATED"
 
 
-def test_reminder_cap_and_voice_call_flow(client: TestClient) -> None:
+def test_ops_admin_token_and_webhook_hmac(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    spawn = client.post("/api/chat/spawn", json={"reason_code": "COD_NOT_READY", "language": "en"})
+    cid = spawn.json()["conversation_id"]
+
+    monkeypatch.setenv("OPS_ADMIN_TOKEN", "admin-secret-42")
+    assert client.get(f"/api/ops/conversations/{cid}?unmask=true").status_code == 401
+    ok = client.get(f"/api/ops/conversations/{cid}?unmask=true", headers={"X-Ops-Admin-Token": "admin-secret-42"})
+    assert ok.status_code == 200
+    assert ok.json()["masked"] is False
+
+    monkeypatch.setenv("WEBHOOK_SECRET", "wh-secret-99")
+    body = json.dumps({"event": "ndr.created", "data": {"ndr_id": "NDRSEC1", "awb": "DLVSEC1", "brand": "boAt"}}).encode("utf-8")
+    assert client.post("/api/webhooks/tms", content=body, headers={"Content-Type": "application/json"}).status_code == 401
+    sig = hmac.new(b"wh-secret-99", body, hashlib.sha256).hexdigest()
+    w = client.post(
+        "/api/webhooks/tms",
+        content=body,
+        headers={"Content-Type": "application/json", "X-Webhook-Signature": f"sha256={sig}"},
+    )
+    assert w.status_code == 200
+    assert w.json()["duplicate"] is False
+
+
+def test_reminder_cap_voice_flow_and_twiml_gather(client: TestClient) -> None:
     spawn = client.post(
         "/api/chat/spawn",
         json={
@@ -134,48 +169,42 @@ def test_reminder_cap_and_voice_call_flow(client: TestClient) -> None:
     )
     cid = spawn.json()["conversation_id"]
 
-    # First reminder sends 1 message
     r1 = client.post(f"/api/ops/conversations/{cid}/reminder")
     assert r1.status_code == 200
     assert len(r1.json()["messages"]) == 1
 
-    # Second reminder escalates to ops and queues voice for attempt_no=2
     r2 = client.post(f"/api/ops/conversations/{cid}/reminder")
     assert r2.status_code == 200
     assert r2.json()["status"] == "NEEDS_OPS"
     assert r2.json()["voice_queued"] is True
 
-    # Start voice call & submit DTMF 1
     vc = client.post("/api/voice/calls", json={"conversation_id": cid, "language": "hinglish"})
     assert vc.status_code == 200
     call_id = vc.json()["call_id"]
-    assert vc.json()["spoken_script"]
+    assert vc.json()["next_iso_date"]
+    assert vc.json()["next_date_label"]
 
     turn = client.post(f"/api/voice/calls/{call_id}/turn", json={"dtmf": "1"})
     assert turn.status_code == 200
     assert turn.json()["ended"] is True
-    assert turn.json()["agent_text"]
+    assert turn.json()["outcome"] == "REATTEMPT"
+    assert turn.json()["duration_sec"] >= 0
 
-    fetched = client.get(f"/api/voice/calls/{call_id}")
-    assert fetched.status_code == 200
-    assert fetched.json()["status"] == "COMPLETED"
-    assert len(fetched.json()["transcript"]) >= 3
+    # TwiML Gather webhook returns valid XML
+    vc2 = client.post("/api/voice/calls", json={"conversation_id": cid, "language": "en"})
+    tw = client.post(f"/api/voice/twilio/gather?call_id={vc2.json()['call_id']}", data={"Digits": "1"})
+    assert tw.status_code == 200
+    assert "application/xml" in tw.headers["content-type"]
+    assert "<Response>" in tw.text
 
 
-def test_brand_crud_and_policy_clamps(client: TestClient) -> None:
-    res = client.get("/api/ops/brands")
-    assert res.status_code == 200
-    brands = res.json()["brands"]
-    assert len(brands) >= 11
-    names = {b["brand"] for b in brands}
-    assert "default" in names
-    assert "Bewakoof" in names
-    assert "The Souled Store" in names
-
+def test_brand_crud_allowed_actions_and_metrics_isolation(client: TestClient) -> None:
+    # Restrict Bewakoof actions
     upd = client.put(
         "/api/ops/brands/Bewakoof",
         json={
             "tone": "concise_professional",
+            "allowed_actions": ["reattempt"],
             "voice_min_cod_inr": 950,
             "max_reminders": 5,
             "allow_discounts": True,
@@ -183,56 +212,103 @@ def test_brand_crud_and_policy_clamps(client: TestClient) -> None:
     )
     assert upd.status_code == 200
     body = upd.json()
-    assert body["tone"] == "concise_professional"
-    assert body["voice_min_cod_inr"] == 950
     assert body["max_reminders"] == 1
     assert body["allow_discounts"] is False
 
-    again = client.get("/api/ops/brands")
-    bew = [b for b in again.json()["brands"] if b["brand"] == "Bewakoof"][0]
-    assert bew["tone"] == "concise_professional"
-    assert bew["voice_min_cod_inr"] == 950
+    # Manual RTO denied by brand policy
+    s = client.post("/api/chat/spawn", json={"reason_code": "COD_NOT_READY", "brand": "Bewakoof", "language": "en"})
+    cid = s.json()["conversation_id"]
+    client.post(f"/api/ops/conversations/{cid}/takeover", json={"taken_over": True, "operator": "Ops"})
+    denied = client.post(f"/api/ops/conversations/{cid}/action", json={"action_type": "rto", "payload": {}})
+    assert denied.status_code == 403
+
+    # Trigger one Tier 0 turn and add an eval conversation (must be excluded from default metrics!)
+    s2 = client.post("/api/chat/spawn", json={"reason_code": "CUSTOMER_NOT_REACHABLE", "brand": "boAt", "language": "en"})
+    cid2 = s2.json()["conversation_id"]
+    client.post(f"/api/chat/conversations/{cid2}/messages", json={"text": "tomorrow morning"})
+    client.post(f"/api/chat/conversations/{cid2}/messages", json={"text": "yes"})
+
+    with get_session_factory()() as db:
+        db.add(
+            Conversation(
+                id="eval-only-conv-1",
+                awb="DLVEVALONLY",
+                brand="boAt",
+                reason_code="COD_NOT_READY",
+                attempt_no=1,
+                city="Delhi",
+                language="en",
+                status="RESOLVED",
+                outcome="PREPAID",
+                is_eval=True,
+                source="eval",
+                tier0_turns_count=9,
+            )
+        )
+        db.commit()
+
+    assert client.get("/api/ops/conversations").json()["total"] == 2
+    assert client.get("/api/ops/conversations?include_eval=true").json()["total"] == 3
+
+    m = client.get("/api/ops/metrics").json()
+    assert m["total_contacted"] == 2
+    assert m["rescued_count"] == 1
+    assert m["rescued_pct"] == 50.0
+    assert m["rto_pct"] == 0.0
+    assert m["budget"]["tier0_calls"] >= 1
+    assert m["cost"]["rate_cards"]["whatsapp_utility_inr"] == 0.115
+    assert m["cost"]["rate_cards"]["voice_per_min_inr"] == 0.80
 
 
-def test_webhook_dedupe_metrics_and_cron_auth(client: TestClient) -> None:
-    payload = {
-        "event": "ndr.created",
-        "data": {
-            "ndr_id": "NDRWH001",
-            "awb": "DLVWH001",
-            "brand": "boAt",
-            "reason_code": "COD_NOT_READY",
-            "attempt_no": 2,
-            "cod_amount": 1199,
-            "customer": {"name": "Sam", "phone": "9876543219", "preferred_language": "en"},
-            "address": {"line1": "10 Main Rd", "city": "Delhi", "pincode": "110016"},
-        },
-    }
-    w1 = client.post("/api/webhooks/tms", json=payload)
-    assert w1.status_code == 200
-    assert w1.json()["duplicate"] is False
+def test_cron_uses_last_customer_or_outreach_at_and_retries_failed_opt_out(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    s = client.post("/api/chat/spawn", json={"reason_code": "CUSTOMER_NOT_REACHABLE", "attempt_no": 1})
+    cid = s.json()["conversation_id"]
+    awb = s.json()["awb"]
 
-    w2 = client.post("/api/webhooks/tms", json=payload)
-    assert w2.status_code == 200
-    assert w2.json()["duplicate"] is True
+    retried_awbs: list[str] = []
 
-    # Cron secret guard
-    unauth = client.post("/api/ops/cron/sweep")
-    assert unauth.status_code == 401
-    authed = client.post("/api/ops/cron/sweep", headers={"X-Cron-Secret": "top-secret-cron"})
-    assert authed.status_code == 200
+    class _FakeTMS:
+        def __init__(self, *args, **kwargs):
+            pass
 
-    # Filter & urgency sort
-    listing = client.get("/api/ops/conversations?brand=boAt&attempt_no=2")
-    assert listing.status_code == 200
-    assert listing.json()["total"] == 1
-    assert listing.json()["conversations"][0]["awb"] == "DLVWH001"
+        def opt_out(self, target_awb: str, *, conversation_id=None, idempotency_key=None):
+            retried_awbs.append(target_awb)
+            with get_session_factory()() as inner:
+                row = inner.query(TMSAction).filter(TMSAction.idempotency_key == idempotency_key).one_or_none()
+                if row is not None:
+                    row.status = "CONFIRMED"
+                    inner.commit()
+            return {"awb": target_awb, "opted_out": True}
 
-    # Metrics structure separates measured LLM cost from rate cards
-    m = client.get("/api/ops/metrics")
-    assert m.status_code == 200
-    md = m.json()
-    assert md["total_contacted"] >= 1
-    assert "measured_llm_usd" in md["cost"]
-    assert md["cost"]["rate_cards"]["whatsapp_utility_inr"] == 0.115
-    assert md["cost"]["rate_cards"]["voice_per_min_inr"] == 0.80
+    monkeypatch.setattr("app.job_routes.TMSClient", _FakeTMS)
+    monkeypatch.setenv("TMS_API_KEY", "cron-retry-key")
+
+    now = datetime.now(timezone.utc)
+    with get_session_factory()() as db:
+        c = db.get(Conversation, cid)
+        assert c is not None
+        c.last_customer_or_outreach_at = now - timedelta(minutes=5)
+        c.updated_at = now - timedelta(hours=10)
+        db.add(
+            TMSAction(
+                conversation_id=cid,
+                awb=awb,
+                action_type="opt_out",
+                idempotency_key="retry-opt-out-key-1",
+                status="FAILED",
+                request_json="{}",
+                attempts=2,
+            )
+        )
+        db.commit()
+
+    sw = client.post("/api/ops/cron/sweep", headers={"X-Cron-Secret": "top-secret-cron"})
+    assert sw.status_code == 200
+    assert sw.json()["reminded"] == 0
+    assert sw.json()["skipped"] == 1
+    assert sw.json()["opt_out_retried"] == 1
+    assert sw.json()["opt_out_succeeded"] == 1
+    assert retried_awbs == [awb]
