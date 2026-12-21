@@ -1,0 +1,250 @@
+"""Interactive voice call engine (4 languages + DTMF) with pluggable TwilioVoiceProvider adapter."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Any, Protocol
+
+import httpx
+
+from .config import Settings, load_settings, now_utc, resolve_day_offset_ist
+
+
+@dataclass
+class DTMFAction:
+    digit: str
+    action: str  # "reattempt" | "whatsapp_link" | "human_ops" | "invalid"
+    day_offset: int | None = None
+    iso_date: str | None = None
+    slot: str | None = None
+    shifted_from_sunday: bool = False
+
+
+def get_voice_greeting_script(
+    language: str,
+    brand: str,
+    awb: str,
+    cod_amount: float | int = 0,
+    next_date_label: str = "tomorrow",
+) -> str:
+    """Return localized IVR spoken script for outbound NDR confirmation calls."""
+    amt_str = f"{int(round(cod_amount))}" if cod_amount else "your"
+    if language == "hi":
+        return (
+            f"नमस्ते, मैं डेलीवरी से {brand} के ऑर्डर {awb} (राशि रुपये {amt_str}) के बारे में कॉल कर रहा हूँ। "
+            f"{next_date_label} सुबह डिलीवरी के लिए 1 दबाएं। "
+            f"{next_date_label} शाम के लिए 2 दबाएं। "
+            f"व्हाट्सएप लिंक पाने के लिए 3 दबाएं। "
+            f"हमारी सहायता टीम से बात करने के लिए 0 दबाएं। "
+            f"या आप अपनी पसंद बोलकर भी बता सकते हैं।"
+        )
+    if language == "hinglish":
+        return (
+            f"Namaste, main Dellivery se {brand} ke order {awb} (amount INR {amt_str}) ke liye call kar raha hoon. "
+            f"{next_date_label} subah delivery ke liye 1 dabayein. "
+            f"{next_date_label} shaam ke liye 2 dabayein. "
+            f"WhatsApp link pane ke liye 3 dabayein. "
+            f"Support team se baat karne ke liye 0 dabayein. "
+            f"Aap apni pasand bolkar bhi bata sakte hain."
+        )
+    if language == "ta":
+        return (
+            f"வணக்கம், டெலிவரி நிறுவனத்திலிருந்து {brand} ஆர்டர் {awb} (தொகை ரூபாய் {amt_str}) குறித்து அழைக்கிறேன். "
+            f"{next_date_label} காலை டெலிவரிக்கு 1 ஐ அழுத்தவும். "
+            f"{next_date_label} மாலைக்கு 2 ஐ அழுத்தவும். "
+            f"வாட்ஸ்அப் இணைப்பைப் பெற 3 ஐ அழுத்தவும். "
+            f"உதவி குழுவுடன் பேச 0 ஐ அழுத்தவும். "
+            f"அல்லது உங்கள் விருப்பத்தைப் பேசலாம்."
+        )
+    return (
+        f"Hello, this is Dellivery calling about your {brand} order {awb} "
+        f"(COD INR {amt_str}). Press 1 to re-attempt {next_date_label} morning. "
+        f"Press 2 for {next_date_label} evening. Press 3 to receive a WhatsApp link. "
+        f"Press 0 to speak with human operations. You may also say your preference."
+    )
+
+
+def get_voice_ack_script(language: str, action: str, iso_date: str | None = None, slot: str | None = None) -> str:
+    """Return concise spoken confirmation for a DTMF or voice action."""
+    if action == "reattempt":
+        if language == "hi":
+            return f"धन्यवाद। आपकी डिलीवरी {iso_date} {slot} के लिए तय कर दी गई है। नमस्ते।"
+        if language == "hinglish":
+            return f"Dhanyavaad. Aapki delivery {iso_date} {slot} ke liye schedule ho gayi hai. Namaste."
+        if language == "ta":
+            return f"நன்றி. உங்கள் டெலிவரி {iso_date} {slot} நேரத்திற்கு உறுதி செய்யப்பட்டது. வணக்கம்."
+        return f"Thank you. Your delivery is scheduled for {iso_date} in the {slot}. Goodbye."
+    if action == "whatsapp_link":
+        if language == "hi":
+            return "हमने आपको व्हाट्सएप पर अपडेट लिंक भेज दिया है। कृपया वहां अपनी पसंद चुनें। धन्यवाद।"
+        if language == "hinglish":
+            return "Humne aapko WhatsApp par link bhej diya hai. Kripya wahan apni pasand batayein. Dhanyavaad."
+        if language == "ta":
+            return "உங்களுக்கு வாட்ஸ்அப் இணைப்பு அனுப்பப்பட்டுள்ளது. அங்கே உங்கள் விருப்பத்தைத் தெரிவிக்கவும். நன்றி."
+        return "We have sent a confirmation link on WhatsApp. Please reply there anytime. Thank you."
+    if action == "human_ops":
+        if language == "hi":
+            return "मैं आपको हमारी मानव सहायता टीम से जोड़ रहा हूँ। वे जल्द ही आपसे संपर्क करेंगे।"
+        if language == "hinglish":
+            return "Main aapko hamari human ops team ko assign kar raha hoon. Woh jald call back karenge."
+        if language == "ta":
+            return "உங்கள் கோரிக்கையை எங்கள் உதவி குழுவிற்கு மாற்றுகிறேன். அவர்கள் விரைவில் தொடர்பு கொள்வார்கள்."
+        return "I am routing your request to our human operations team. An agent will follow up shortly."
+    if language == "hi":
+        return "क्षमा करें, यह विकल्प मान्य नहीं है। कृपया 1, 2, 3 या 0 दबाएं।"
+    if language == "hinglish":
+        return "Maaf kijiye, yeh option valid nahi hai. Kripya 1, 2, 3 ya 0 dabayein."
+    if language == "ta":
+        return "மன்னிக்கவும், இது தவறான தேர்வு. தயவுசெய்து 1, 2, 3 அல்லது 0 ஐ அழுத்தவும்."
+    return "Sorry, that option is not valid. Please press 1, 2, 3, or 0."
+
+
+def parse_dtmf_action(digit: str, reference_utc: datetime | None = None) -> DTMFAction:
+    """Map DTMF keypress to delivery action honoring IST Sunday exclusion."""
+    clean = (digit or "").strip()
+    if clean in ("1", "2"):
+        slot = "morning" if clean == "1" else "evening"
+        iso_date, shifted = resolve_day_offset_ist(1, reference_utc=reference_utc)
+        from .config import IST
+        ist_today = (reference_utc or now_utc()).astimezone(IST).date()
+        day_offset = (datetime.fromisoformat(iso_date).date() - ist_today).days
+        return DTMFAction(
+            digit=clean,
+            action="reattempt",
+            day_offset=day_offset,
+            iso_date=iso_date,
+            slot=slot,
+            shifted_from_sunday=shifted,
+        )
+    if clean == "3":
+        return DTMFAction(digit=clean, action="whatsapp_link")
+    if clean == "0":
+        return DTMFAction(digit=clean, action="human_ops")
+    return DTMFAction(digit=clean, action="invalid")
+
+
+def build_twiml_gather(prompt_text: str, action_url: str, language: str = "en") -> str:
+    """Build TwiML response with DTMF and speech recognition gather."""
+    lang_map = {"en": "en-IN", "hinglish": "hi-IN", "hi": "hi-IN", "ta": "ta-IN"}
+    tw_lang = lang_map.get(language, "en-IN")
+    escaped_prompt = (
+        prompt_text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    )
+    escaped_url = action_url.replace("&", "&amp;")
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        f'<Response><Gather input="dtmf speech" numDigits="1" timeout="6" language="{tw_lang}" action="{escaped_url}">'
+        f'<Say language="{tw_lang}">{escaped_prompt}</Say>'
+        "</Gather></Response>"
+    )
+
+
+class VoiceProvider(Protocol):
+    name: str
+
+    def place_call(
+        self,
+        to_phone: str,
+        script_text: str,
+        language: str,
+        callback_url: str | None = None,
+    ) -> dict[str, Any]: ...
+
+
+class SimulatorVoiceProvider:
+    """Default interactive browser voice simulator (no external telephony credentials needed)."""
+
+    name = "simulator"
+
+    def place_call(
+        self,
+        to_phone: str,
+        script_text: str,
+        language: str,
+        callback_url: str | None = None,
+    ) -> dict[str, Any]:
+        return {
+            "provider": self.name,
+            "external_call_sid": None,
+            "status": "CONNECTED",
+            "script": script_text,
+            "language": language,
+            "callback_url": callback_url,
+            "simulated": True,
+        }
+
+
+class TwilioVoiceProvider:
+    """Pluggable Twilio outbound voice adapter activated when Twilio env vars are configured."""
+
+    name = "twilio"
+
+    def __init__(
+        self,
+        account_sid: str,
+        auth_token: str,
+        from_number: str,
+        transport: httpx.BaseTransport | None = None,
+    ) -> None:
+        self.account_sid = account_sid
+        self.auth_token = auth_token
+        self.from_number = from_number
+        self._transport = transport
+
+    def place_call(
+        self,
+        to_phone: str,
+        script_text: str,
+        language: str,
+        callback_url: str | None = None,
+    ) -> dict[str, Any]:
+        url = f"https://api.twilio.com/2010-04-01/Accounts/{self.account_sid}/Calls.json"
+        twiml = build_twiml_gather(script_text, callback_url or "/api/voice/twiml", language=language)
+        kwargs: dict[str, Any] = {"timeout": 15.0}
+        if self._transport is not None:
+            kwargs["transport"] = self._transport
+        with httpx.Client(**kwargs) as client:
+            resp = client.post(
+                url,
+                auth=(self.account_sid, self.auth_token),
+                data={
+                    "To": to_phone,
+                    "From": self.from_number,
+                    "Twiml": twiml,
+                },
+            )
+            resp.raise_for_status()
+            data = resp.json()
+        return {
+            "provider": self.name,
+            "external_call_sid": data.get("sid"),
+            "status": str(data.get("status") or "RINGING").upper(),
+            "script": script_text,
+            "language": language,
+            "simulated": False,
+        }
+
+
+def get_voice_provider(settings: Settings | None = None) -> VoiceProvider:
+    """Return TwilioVoiceProvider when Twilio env vars are complete, else SimulatorVoiceProvider."""
+    cfg = settings or load_settings()
+    if (
+        cfg.voice_provider.lower() == "twilio"
+        or (cfg.twilio_account_sid and cfg.twilio_auth_token and cfg.twilio_from_number)
+    ) and (cfg.twilio_account_sid and cfg.twilio_auth_token and cfg.twilio_from_number):
+        return TwilioVoiceProvider(
+            account_sid=cfg.twilio_account_sid,
+            auth_token=cfg.twilio_auth_token,
+            from_number=cfg.twilio_from_number,
+        )
+    return SimulatorVoiceProvider()
+
+
+def estimate_voice_cost_inr(duration_sec: int, settings: Settings | None = None) -> float:
+    """Estimate outbound India voice cost based on Exotel historical rate card (per billed minute)."""
+    cfg = settings or load_settings()
+    if duration_sec <= 0:
+        return 0.0
+    billed_minutes = max(1, (duration_sec + 59) // 60)
+    return round(billed_minutes * cfg.voice_cost_per_min_inr, 4)

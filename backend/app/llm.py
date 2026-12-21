@@ -1,0 +1,473 @@
+"""Tiered OpenAI adapter (gpt-6.2-sol / gpt-6.3-astra / gpt-6-luna) with PII vault masking and hard spend breaker."""
+
+from __future__ import annotations
+
+import json
+import logging
+import time
+from dataclasses import dataclass, field
+from typing import Any
+
+import httpx
+from pydantic import BaseModel, Field, ValidationError
+from sqlalchemy.orm import Session
+
+from .config import Settings, compute_llm_cost_inr, compute_llm_cost_usd, load_settings
+from .db import LLMUsageLog, get_total_llm_spend_usd
+from .pii import PIIVault
+
+logger = logging.getLogger("dellivery.llm")
+
+OPENAI_CHAT_URL = "https://api.openai.com/v1/chat/completions"
+
+# Static prefix kept byte-identical across every call to maximize OpenAI prompt cache hits.
+SYSTEM_PROMPT_PREFIX = (
+    "You are Dellivery's NDR (non-delivery report) resolution classifier for Indian e-commerce shipments. "
+    "Classify the customer's masked message into strict JSON matching the schema below. "
+    "Never invent order details, never promise refunds, discounts, coupons, cashback, compensation, or free delivery, "
+    "and always mirror the customer's language/script (en, hinglish, hi in Devanagari, ta in Tamil script). "
+    "Valid intents: reattempt, address_update, prepaid, rto, opt_out, close_politely, no_promise, redirect, clarify. "
+    "Schema: {\"intent\": str, \"confidence\": float, \"reply\": str, "
+    "\"day_offset\": int|null, \"slot\": \"morning\"|\"afternoon\"|\"evening\"|null, "
+    "\"line1\": str|null, \"landmark\": str|null, \"pincode\": str|null, \"malformed_pincode\": str|null}. "
+    "Return ONLY valid JSON with no markdown fences."
+)
+
+ALLOWED_INTENTS = {
+    "reattempt",
+    "address_update",
+    "prepaid",
+    "rto",
+    "opt_out",
+    "close_politely",
+    "no_promise",
+    "redirect",
+    "clarify",
+}
+
+
+class LLMClassification(BaseModel):
+    intent: str
+    confidence: float = Field(ge=0.0, le=1.0)
+    reply: str = ""
+    day_offset: int | None = None
+    slot: str | None = None
+    line1: str | None = None
+    landmark: str | None = None
+    pincode: str | None = None
+    malformed_pincode: str | None = None
+
+
+@dataclass
+class LLMResult:
+    classification: LLMClassification | None = None
+    used_model: str = "tier0-deterministic"
+    tier: int = 0
+    prompt_tokens: int = 0
+    cached_tokens: int = 0
+    completion_tokens: int = 0
+    reasoning_tokens: int = 0
+    cost_usd: float = 0.0
+    cost_inr: float = 0.0
+    latency_ms: int = 0
+    budget_exhausted: bool = False
+    fallback_reason: str | None = None
+    raw_errors: list[str] = field(default_factory=list)
+    masked_prompt_sent: str | None = None
+
+
+def _build_user_payload(
+    masked_text: str,
+    language: str,
+    reason_code: str,
+    courier_remark: str,
+    attempt_no: int,
+    pending_action_type: str | None,
+    valid_dates: list[str],
+) -> str:
+    return json.dumps(
+        {
+            "language": language,
+            "reason_code": reason_code,
+            "courier_remark": courier_remark,
+            "attempt_no": attempt_no,
+            "pending_action": pending_action_type,
+            "valid_dates_ist": valid_dates,
+            "customer_message": masked_text,
+        },
+        ensure_ascii=False,
+    )
+
+
+def _extract_usage(data: dict[str, Any]) -> tuple[int, int, int, int]:
+    usage = data.get("usage") or {}
+    prompt_tokens = int(usage.get("prompt_tokens") or 0)
+    completion_tokens = int(usage.get("completion_tokens") or 0)
+    p_details = usage.get("prompt_tokens_details") or {}
+    c_details = usage.get("completion_tokens_details") or {}
+    cached_tokens = int(p_details.get("cached_tokens") or 0)
+    reasoning_tokens = int(c_details.get("reasoning_tokens") or 0)
+    return prompt_tokens, cached_tokens, completion_tokens, reasoning_tokens
+
+
+def _parse_classification_json(raw_content: str) -> LLMClassification:
+    cleaned = (raw_content or "").strip()
+    if cleaned.startswith("```"):
+        cleaned = cleaned.strip("`").strip()
+        if cleaned.lower().startswith("json"):
+            cleaned = cleaned[4:].strip()
+    parsed = json.loads(cleaned)
+    obj = LLMClassification.model_validate(parsed)
+    if obj.intent not in ALLOWED_INTENTS:
+        raise ValueError(f"Unsupported intent: {obj.intent}")
+    if obj.slot is not None and obj.slot not in ("morning", "afternoon", "evening"):
+        raise ValueError(f"Unsupported slot: {obj.slot}")
+    return obj
+
+
+class LLMAdapter:
+    """Budget-guarded tiered OpenAI adapter supporting injectable httpx client/transport for tests."""
+
+    def __init__(
+        self,
+        settings: Settings | None = None,
+        http_client: httpx.Client | None = None,
+        transport: httpx.BaseTransport | None = None,
+        timeout_sec: float = 15.0,
+    ) -> None:
+        self.settings = settings or load_settings()
+        self._http_client = http_client
+        self._transport = transport
+        self._timeout_sec = timeout_sec
+
+    @property
+    def is_live_enabled(self) -> bool:
+        return bool(self.settings.openai_api_key)
+
+    def _client(self) -> tuple[httpx.Client, bool]:
+        if self._http_client is not None:
+            return self._http_client, False
+        kwargs: dict[str, Any] = {"timeout": self._timeout_sec}
+        if self._transport is not None:
+            kwargs["transport"] = self._transport
+        return httpx.Client(**kwargs), True
+
+    def _log_usage(
+        self,
+        session: Session | None,
+        conversation_id: str | None,
+        model: str,
+        tier: int,
+        prompt_tokens: int,
+        cached_tokens: int,
+        completion_tokens: int,
+        reasoning_tokens: int,
+        cost_usd: float,
+        cost_inr: float,
+        latency_ms: int,
+        success: bool,
+        error_code: str | None = None,
+    ) -> None:
+        if session is None:
+            return
+        row = LLMUsageLog(
+            conversation_id=conversation_id,
+            model=model,
+            tier=tier,
+            prompt_tokens=prompt_tokens,
+            cached_tokens=cached_tokens,
+            completion_tokens=completion_tokens,
+            reasoning_tokens=reasoning_tokens,
+            cost_usd=cost_usd,
+            cost_inr=cost_inr,
+            latency_ms=latency_ms,
+            success=success,
+            error_code=error_code,
+        )
+        session.add(row)
+        session.flush()
+
+    def _check_budget_available(self, session: Session | None) -> tuple[bool, float]:
+        if self.settings.max_llm_spend_usd <= 0:
+            return False, 0.0
+        if session is None:
+            return True, 0.0
+        spent = get_total_llm_spend_usd(session)
+        return spent < self.settings.max_llm_spend_usd, spent
+
+    def _call_openai(
+        self,
+        model: str,
+        tier: int,
+        user_payload: str,
+        session: Session | None,
+        conversation_id: str | None,
+        reasoning_effort: str | None = "low",
+    ) -> tuple[LLMClassification | None, int, int, int, int, float, float, int, str | None]:
+        body: dict[str, Any] = {
+            "model": model,
+            "messages": [
+                {"role": "system", "content": SYSTEM_PROMPT_PREFIX},
+                {"role": "user", "content": user_payload},
+            ],
+            "response_format": {"type": "json_object"},
+            "max_completion_tokens": self.settings.llm_max_output_tokens,
+        }
+        if reasoning_effort and ("sol" in model or "astra" in model or model.startswith("o")):
+            body["reasoning_effort"] = reasoning_effort
+
+        headers = {
+            "Authorization": f"Bearer {self.settings.openai_api_key}",
+            "Content-Type": "application/json",
+        }
+        client, should_close = self._client()
+        t0 = time.monotonic()
+        try:
+            resp = client.post(OPENAI_CHAT_URL, headers=headers, json=body)
+            latency_ms = int((time.monotonic() - t0) * 1000)
+            if resp.status_code != 200:
+                err_code = f"HTTP_{resp.status_code}"
+                self._log_usage(
+                    session, conversation_id, model, tier, 0, 0, 0, 0, 0.0, 0.0, latency_ms, False, err_code
+                )
+                return None, 0, 0, 0, 0, 0.0, 0.0, latency_ms, err_code
+
+            data = resp.json()
+            pt, ct_cached, comp_t, reas_t = _extract_usage(data)
+            cost_usd = compute_llm_cost_usd(
+                model=model,
+                prompt_tokens=pt,
+                completion_tokens=comp_t,
+                cached_tokens=ct_cached,
+                reasoning_tokens=reas_t,
+            )
+            cost_inr = compute_llm_cost_inr(cost_usd, self.settings.usd_to_inr)
+            content = (
+                ((data.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+            )
+            try:
+                parsed = _parse_classification_json(content)
+                self._log_usage(
+                    session, conversation_id, model, tier, pt, ct_cached, comp_t, reas_t, cost_usd, cost_inr, latency_ms, True
+                )
+                return parsed, pt, ct_cached, comp_t, reas_t, cost_usd, cost_inr, latency_ms, None
+            except (ValueError, ValidationError, json.JSONDecodeError):
+                self._log_usage(
+                    session, conversation_id, model, tier, pt, ct_cached, comp_t, reas_t, cost_usd, cost_inr, latency_ms, False, "SCHEMA_ERROR"
+                )
+                return None, pt, ct_cached, comp_t, reas_t, cost_usd, cost_inr, latency_ms, "SCHEMA_ERROR"
+        except Exception as exc:
+            latency_ms = int((time.monotonic() - t0) * 1000)
+            err_code = type(exc).__name__
+            logger.warning("OpenAI request failed for model %s: %s", model, err_code)
+            self._log_usage(
+                session, conversation_id, model, tier, 0, 0, 0, 0, 0.0, 0.0, latency_ms, False, err_code
+            )
+            return None, 0, 0, 0, 0, 0.0, 0.0, latency_ms, err_code
+        finally:
+            if should_close:
+                client.close()
+
+    def classify_ambiguous_turn(
+        self,
+        raw_text: str,
+        vault: PIIVault,
+        language: str,
+        reason_code: str,
+        courier_remark: str,
+        attempt_no: int,
+        valid_dates: list[str],
+        customer_name: str | None = None,
+        known_phones: list[str] | None = None,
+        pending_action_type: str | None = None,
+        session: Session | None = None,
+        conversation_id: str | None = None,
+        convo_llm_calls: int = 0,
+        convo_astra_calls: int = 0,
+        use_fast_model: bool = False,
+    ) -> LLMResult:
+        """Mask text via PIIVault and invoke Tier 1 (with 1 schema retry) and gated Tier 2 Astra escalation."""
+        if not self.is_live_enabled:
+            return LLMResult(used_model="tier0-deterministic", tier=0, fallback_reason="NO_API_KEY")
+
+        if convo_llm_calls >= self.settings.llm_max_calls_per_convo:
+            return LLMResult(used_model="tier0-deterministic", tier=0, fallback_reason="CONVO_CALL_CAP")
+
+        has_budget, _spent = self._check_budget_available(session)
+        if not has_budget:
+            return LLMResult(
+                used_model="tier0-deterministic",
+                tier=0,
+                budget_exhausted=True,
+                fallback_reason="SPEND_CAP_HIT",
+            )
+
+        masked_text = vault.mask(
+            raw_text,
+            customer_name=customer_name,
+            known_phones=known_phones,
+            mask_flat_numbers=True,
+        )
+        user_payload = _build_user_payload(
+            masked_text=masked_text,
+            language=language,
+            reason_code=reason_code,
+            courier_remark=courier_remark,
+            attempt_no=attempt_no,
+            pending_action_type=pending_action_type,
+            valid_dates=valid_dates,
+        )
+
+        primary_model = self.settings.openai_fast_model if use_fast_model else self.settings.openai_primary_model
+        total_pt = total_cached = total_comp = total_reas = total_ms = 0
+        total_usd = total_inr = 0.0
+        errors: list[str] = []
+
+        # Tier 1 attempt + at most 1 retry on schema failure
+        classification: LLMClassification | None = None
+        last_err: str | None = None
+        for attempt in range(2):
+            has_budget, _ = self._check_budget_available(session)
+            if not has_budget:
+                return LLMResult(
+                    used_model=primary_model,
+                    tier=1,
+                    prompt_tokens=total_pt,
+                    cached_tokens=total_cached,
+                    completion_tokens=total_comp,
+                    reasoning_tokens=total_reas,
+                    cost_usd=round(total_usd, 8),
+                    cost_inr=round(total_inr, 6),
+                    latency_ms=total_ms,
+                    budget_exhausted=True,
+                    fallback_reason="SPEND_CAP_HIT",
+                    raw_errors=errors,
+                    masked_prompt_sent=user_payload,
+                )
+            cls, pt, cc, cp, rt, usd, inr, lms, err = self._call_openai(
+                model=primary_model,
+                tier=1,
+                user_payload=user_payload,
+                session=session,
+                conversation_id=conversation_id,
+                reasoning_effort="low" if not use_fast_model else None,
+            )
+            total_pt += pt
+            total_cached += cc
+            total_comp += cp
+            total_reas += rt
+            total_usd += usd
+            total_inr += inr
+            total_ms += lms
+            last_err = err
+            if cls is not None:
+                classification = cls
+                break
+            if err:
+                errors.append(err)
+            if err != "SCHEMA_ERROR":
+                break
+
+        need_astra = (
+            classification is None and last_err == "SCHEMA_ERROR"
+        ) or (
+            classification is not None and classification.confidence < 0.65
+        )
+
+        # Tier 2 escalation: strictly gated behind ENABLE_ASTRA_ESCALATION=true
+        if (
+            need_astra
+            and self.settings.enable_astra_escalation
+            and convo_astra_calls < self.settings.llm_max_astra_calls_per_convo
+        ):
+            has_budget, _ = self._check_budget_available(session)
+            if has_budget:
+                a_cls, pt, cc, cp, rt, usd, inr, lms, err = self._call_openai(
+                    model=self.settings.openai_escalation_model,
+                    tier=2,
+                    user_payload=user_payload,
+                    session=session,
+                    conversation_id=conversation_id,
+                    reasoning_effort="low",
+                )
+                total_pt += pt
+                total_cached += cc
+                total_comp += cp
+                total_reas += rt
+                total_usd += usd
+                total_inr += inr
+                total_ms += lms
+                if err:
+                    errors.append(err)
+                if a_cls is not None:
+                    return LLMResult(
+                        classification=a_cls,
+                        used_model=self.settings.openai_escalation_model,
+                        tier=2,
+                        prompt_tokens=total_pt,
+                        cached_tokens=total_cached,
+                        completion_tokens=total_comp,
+                        reasoning_tokens=total_reas,
+                        cost_usd=round(total_usd, 8),
+                        cost_inr=round(total_inr, 6),
+                        latency_ms=total_ms,
+                        raw_errors=errors,
+                        masked_prompt_sent=user_payload,
+                    )
+            else:
+                return LLMResult(
+                    classification=classification,
+                    used_model=primary_model,
+                    tier=1,
+                    prompt_tokens=total_pt,
+                    cached_tokens=total_cached,
+                    completion_tokens=total_comp,
+                    reasoning_tokens=total_reas,
+                    cost_usd=round(total_usd, 8),
+                    cost_inr=round(total_inr, 6),
+                    latency_ms=total_ms,
+                    budget_exhausted=True,
+                    fallback_reason="SPEND_CAP_HIT",
+                    raw_errors=errors,
+                    masked_prompt_sent=user_payload,
+                )
+
+        return LLMResult(
+            classification=classification,
+            used_model=primary_model,
+            tier=1 if classification is not None else 0,
+            prompt_tokens=total_pt,
+            cached_tokens=total_cached,
+            completion_tokens=total_comp,
+            reasoning_tokens=total_reas,
+            cost_usd=round(total_usd, 8),
+            cost_inr=round(total_inr, 6),
+            latency_ms=total_ms,
+            fallback_reason=None if classification is not None else (last_err or "LLM_FAILED"),
+            raw_errors=errors,
+            masked_prompt_sent=user_payload,
+        )
+
+
+def get_llm_status(session: Session | None = None, settings: Settings | None = None) -> dict[str, Any]:
+    """Return current LLM mode, model config, and spend circuit-breaker state for health/metrics endpoints."""
+    cfg = settings or load_settings()
+    spent_usd = get_total_llm_spend_usd(session) if session is not None else 0.0
+    cap_usd = cfg.max_llm_spend_usd
+    remaining = max(0.0, round(cap_usd - spent_usd, 6))
+    breaker_open = bool(cfg.openai_api_key) and spent_usd >= cap_usd
+    mode = "deterministic" if (not cfg.openai_api_key or breaker_open) else "live"
+    return {
+        "mode": mode,
+        "api_key_configured": bool(cfg.openai_api_key),
+        "primary_model": cfg.openai_primary_model,
+        "escalation_model": cfg.openai_escalation_model,
+        "fast_model": cfg.openai_fast_model,
+        "enable_astra_escalation": cfg.enable_astra_escalation,
+        "spent_usd": round(spent_usd, 6),
+        "spent_inr": round(spent_usd * cfg.usd_to_inr, 4),
+        "max_spend_usd": cap_usd,
+        "remaining_usd": remaining,
+        "usd_to_inr": cfg.usd_to_inr,
+        "breaker_open": breaker_open,
+    }
