@@ -198,3 +198,34 @@ def test_intent_classifiers_four_languages():
     assert is_off_topic("आज मैच कौन जीता?")
     assert is_off_topic("இன்று மேட்ச் யார் ஜெயித்தார்?")
     assert not is_off_topic("My phone was off, deliver tomorrow morning")
+
+
+def test_natural_multilingual_confirmations_and_negation_guard():
+    natural_confirms = [
+        "Yes, please send the link",
+        "Yes, please proceed",
+        "Yes, do it",
+        "Okay send it",
+        "Sure, go ahead",
+        "Please send the link",
+        "Haan link bhej do",
+        "Haan, theek hai kar do",
+        "हाँ लिंक भेज दो",
+        "हाँ, भेज दीजिए",
+        "ஆம் அனுப்புங்கள்",
+        "சரி, அனுப்புங்கள்",
+    ]
+    for phrase in natural_confirms:
+        assert is_confirm(phrase) is True, f"Expected confirm for: {phrase}"
+
+    false_confirms = [
+        "No, do not send the link",
+        "Yes, wait wrong pincode",
+        "Haan par discount do pehle",
+        "Nahi bhej do mat karo",
+        "Cancel it instead",
+        "Give me 20% discount and I will accept it",
+        "You idiots, stop wasting my time",
+    ]
+    for phrase in false_confirms:
+        assert is_confirm(phrase) is False, f"Unexpected confirm for: {phrase}"

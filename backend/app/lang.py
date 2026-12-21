@@ -102,7 +102,22 @@ CONFIRM_EXACT_RE = re.compile(
     re.IGNORECASE,
 )
 CONFIRM_WEAK_RE = re.compile(
-    r"(?i)(?:\byes\s*,?\s*correct\b|\bconfirm(?:ed)?\b|\bgo\s+ahead\b|\bhaan\s*,?\s*sahi\s+hai\b|\bsahi\s+hai\b|हाँ\s*,?\s*सही\s+है|ஆம்\s*,?\s*சரி)"
+    r"(?i)(?:"
+    r"\byes\s*,?\s*(?:please|correct|proceed|confirm(?:ed)?|go\s+ahead|do\s+it|send(?:\s+it|\s+the\s+link)?|sure|great|thanks|update(?:\s+it)?|schedule(?:\s+it)?)\b|"
+    r"\b(?:ok|okay|sure)\s*,?\s*(?:please|proceed|confirm(?:ed)?|go\s+ahead|do\s+it|send(?:\s+it|\s+the\s+link)?|update(?:\s+it)?|schedule(?:\s+it)?)\b|"
+    r"\bconfirm(?:ed)?\b|\bgo\s+ahead\b|\bplease\s+(?:proceed|send(?:\s+the\s+link)?|do\s+it)\b|"
+    r"\bsend\s+(?:the\s+)?link\b|\bdo\s+it\b|\bsounds\s+good\b|"
+    r"\bhaan\s*,?\s*(?:sahi\s+hai|theek\s+hai|thik\s+hai|kar\s+do|bhej\s+do|link\s+bhej\s+do|ji)\b|"
+    r"\bsahi\s+hai\b|\btheek\s+hai\b|\blink\s+bhej\s+(?:do|de)\b|\bbhej\s+do\b|\bkar\s+do\b|"
+    r"हाँ\s*,?\s*(?:सही\s+है|ठीक\s+है|कर\s+दो|कर\s+दीजिए|लिंक\s+भेज\s+(?:दो|दीजिए)|भेज\s+(?:दो|दीजिए))|"
+    r"लिंक\s+भेज\s+(?:दो|दीजिए)|भेज\s+दीजिए|कर\s+दीजिए|"
+    r"ஆம்\s*,?\s*(?:சரி|அனுப்புங்கள்|செய்யுங்கள்|உறுதி)|"
+    r"சரி\s*,?\s*(?:அனுப்புங்கள்|செய்யுங்கள்)|"
+    r"இணைப்பை\s+அனுப்புங்கள்|அனுப்புங்கள்"
+    r")"
+)
+CONFIRM_NEGATION_RE = re.compile(
+    r"(?i)(?:\b(?:no|nope|nah|not|don'?t|do\s+not|wrong|incorrect|change|wait|hold\s+on|nahi|nahin|mat|galat)\b|नहीं|गलत|मत|இல்லை|தவறு|வேண்டாம்)"
 )
 REJECT_EXACT_RE = re.compile(
     r"^\s*(?:no|nope|nah|wrong|incorrect|change|wait|hold\s+on|nahi|nahin|galat\s+hai|galat|mat\s+karo|ruk\s*jao|नहीं|गलत\s+है|बदलो|இல்லை|தவறு|மாற்றவும்)[.!।,\s]*$",
@@ -490,7 +505,9 @@ def is_confirm(text: str) -> bool:
         return False
     if CONFIRM_EXACT_RE.match(clean):
         return True
-    if len(clean) <= 32 and CONFIRM_WEAK_RE.search(clean):
+    if CONFIRM_NEGATION_RE.search(clean) and not re.search(r"(?i)\bno\s+problem\b", clean):
+        return False
+    if len(clean) <= 64 and CONFIRM_WEAK_RE.search(clean):
         return True
     return False
 
