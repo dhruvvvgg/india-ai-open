@@ -132,16 +132,15 @@ def test_pii_masked_prompt_cache_prefix_and_exact_cost_math():
         assert "[PHONE_1]" in user_msg
         assert "[FLAT_1]" in user_msg
 
-        # Verify exact pricing math:
+        # Exact hand-calculated OpenAI pricing (NO double-billing of reasoning_tokens!):
         # gpt-6.2-sol ($2.00 uncached / $0.10 cached / $10.00 output)
-        # 400 uncached * 2/1M + 600 cached * 0.1/1M + (100 completion + 40 reasoning or check config)
-        expected_usd = compute_llm_cost_usd(
-            model="gpt-6.2-sol",
-            prompt_tokens=1000,
-            completion_tokens=100,
-            cached_tokens=600,
-            reasoning_tokens=40,
-        )
+        # 400 uncached * $2.00/1M = $0.00080
+        # 600 cached   * $0.10/1M = $0.00006
+        # 100 output   * $10.00/1M = $0.00100 (already includes 40 reasoning tokens)
+        # Total = $0.00186
+        assert sent["response_format"]["type"] == "json_schema"
+        assert "[FLAT_1]" in sent["messages"][0]["content"]
+        expected_usd = 0.00186
         assert res.cost_usd == expected_usd
         assert res.cost_inr == round(expected_usd * 86.0, 6)
         assert res.tier == 1
@@ -339,3 +338,49 @@ def test_voice_scripts_dtmf_sunday_and_twilio_adapter():
     assert estimate_voice_cost_inr(0) == 0.0
     assert estimate_voice_cost_inr(45) == 0.80
     assert estimate_voice_cost_inr(65) == 1.60
+
+
+def test_json_schema_400_fallback_and_saturday_voice_script():
+    from datetime import datetime, timezone
+    from app.config import IST
+    from app.voice import get_voice_greeting_script
+
+    formats_seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        fmt = body["response_format"]["type"]
+        formats_seen.append(fmt)
+        if fmt == "json_schema":
+            return httpx.Response(400, json={"error": {"message": "json_schema not supported"}})
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"content": json.dumps({"intent": "redirect", "confidence": 0.9, "reply": "Back to delivery", "day_offset": None, "slot": None, "line1": None, "landmark": None, "pincode": None, "malformed_pincode": None})}}],
+                "usage": {"prompt_tokens": 100, "completion_tokens": 20},
+            },
+        )
+
+    sf = _make_memory_session_factory()
+    cfg = _base_live_settings(llm_max_output_tokens=600)
+    adapter = LLMAdapter(settings=cfg, transport=httpx.MockTransport(handler))
+    with sf() as session:
+        res = adapter.classify_ambiguous_turn(
+            raw_text="random question",
+            vault=PIIVault(),
+            language="en",
+            reason_code="CUSTOMER_NOT_REACHABLE",
+            courier_remark="No answer",
+            attempt_no=1,
+            valid_dates=["2026-12-26"],
+            session=session,
+        )
+        assert formats_seen == ["json_schema", "json_object"]
+        assert res.classification is not None
+        assert res.classification.intent == "redirect"
+
+    # Saturday 26 Dec 2026 voice greeting must NOT say "tomorrow" (Sunday is skipped)
+    sat_utc = datetime(2026, 12, 26, 10, 0, tzinfo=IST).astimezone(timezone.utc)
+    script = get_voice_greeting_script("en", "boAt", "DLVSAT", 850, reference_utc=sat_utc)
+    assert "day after tomorrow (Mon 28 Dec)" in script
+    assert "re-attempt tomorrow (" not in script

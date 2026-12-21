@@ -329,3 +329,218 @@ def test_file_sqlite_no_deadlock_with_tms_client(tmp_path):
         res_r = handle_customer_message(session, s_re["conversation_id"], "Yes, correct", tms_client=tms)
         assert res_r["action_executed"] == "reattempt"
         assert any(c[1].endswith("/reattempt") for c in calls)
+
+
+def test_sunday_and_out_of_window_suggestions_confirm_on_yes():
+    sf = _setup_db()
+    tms, calls = _make_mock_tms(sf)
+    sat_utc = datetime(2026, 12, 26, 12, 0, tzinfo=IST).astimezone(timezone.utc)
+
+    with sf() as session:
+        s1 = start_conversation(session, _sample_ndr("DLV_SYES"), tms_client=tms, reference_utc=sat_utc)
+        c1 = s1["conversation_id"]
+        r_sun = handle_customer_message(session, c1, "tmrw evng ok h", tms_client=tms, reference_utc=sat_utc)
+        assert r_sun["state"] == "AWAITING_CONFIRMATION"
+        assert r_sun["pending_action"]["date"] == "2026-12-28"
+        assert r_sun["pending_action"]["slot"] == "evening"
+        r_ok = handle_customer_message(session, c1, "yes", tms_client=tms, reference_utc=sat_utc)
+        assert r_ok["status"] == "RESOLVED"
+        assert r_ok["action_executed"] == "reattempt"
+        assert calls[-1][2]["date"] == "2026-12-28"
+        assert calls[-1][2]["slot"] == "evening"
+
+        calls.clear()
+        s2 = start_conversation(session, _sample_ndr("DLV_OWYES"), tms_client=tms, reference_utc=sat_utc)
+        c2 = s2["conversation_id"]
+        r_ow = handle_customer_message(session, c2, "deliver on 30 Dec morning", tms_client=tms, reference_utc=sat_utc)
+        assert r_ow["state"] == "AWAITING_CONFIRMATION"
+        assert r_ow["pending_action"]["date"] == "2026-12-29"
+        r_ow_ok = handle_customer_message(session, c2, "yes", tms_client=tms, reference_utc=sat_utc)
+        assert r_ow_ok["action_executed"] == "reattempt"
+        assert calls[-1][2]["date"] == "2026-12-29"
+
+
+def test_llm_intents_wired_and_flat_token_roundtrip():
+    from dataclasses import replace
+    from app.config import load_settings
+    from app.llm import LLMAdapter
+
+    sf = _setup_db()
+    tms, calls = _make_mock_tms(sf)
+    live_cfg = replace(load_settings(), openai_api_key="sk-fake-unit-test", max_llm_spend_usd=2.0, llm_max_output_tokens=600)
+
+    def _adapter_returning(payload: dict) -> LLMAdapter:
+        def handler(_req: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [{"message": {"content": json.dumps(payload)}}],
+                    "usage": {"prompt_tokens": 100, "completion_tokens": 30},
+                },
+            )
+        return LLMAdapter(settings=live_cfg, transport=httpx.MockTransport(handler))
+
+    with sf() as session:
+        # 1. opt_out via LLM calls tms_client.opt_out & sets OPTED_OUT
+        s1 = start_conversation(session, _sample_ndr("DLV_LOO"), tms_client=tms)
+        r1 = handle_customer_message(
+            session,
+            s1["conversation_id"],
+            "please never reach out again regarding anything",
+            tms_client=tms,
+            llm_adapter=_adapter_returning({"intent": "opt_out", "confidence": 0.95, "reply": "", "day_offset": None, "slot": None, "line1": None, "landmark": None, "pincode": None, "malformed_pincode": None}),
+        )
+        assert r1["status"] == "OPTED_OUT"
+        assert any(c[1] == "/v1/shipments/DLV_LOO/opt-out" for c in calls)
+
+        # 2. close_politely via LLM sets ESCALATED and makes zero TMS writes
+        calls.clear()
+        s2 = start_conversation(session, _sample_ndr("DLV_LAB"), tms_client=tms)
+        r2 = handle_customer_message(
+            session,
+            s2["conversation_id"],
+            "utterly unbearable people",
+            tms_client=tms,
+            llm_adapter=_adapter_returning({"intent": "close_politely", "confidence": 0.92, "reply": "", "day_offset": None, "slot": None, "line1": None, "landmark": None, "pincode": None, "malformed_pincode": None}),
+        )
+        assert r2["status"] == "ESCALATED"
+        assert r2["outcome"] == "CLOSE_POLITELY"
+        assert len(calls) == 0
+
+        # 3. no_promise via LLM sets NO_PROMISE
+        s3 = start_conversation(session, _sample_ndr("DLV_LNP"), tms_client=tms)
+        r3 = handle_customer_message(
+            session,
+            s3["conversation_id"],
+            "maybe knock something off the bill",
+            tms_client=tms,
+            llm_adapter=_adapter_returning({"intent": "no_promise", "confidence": 0.91, "reply": "", "day_offset": None, "slot": None, "line1": None, "landmark": None, "pincode": None, "malformed_pincode": None}),
+        )
+        assert r3["outcome"] == "NO_PROMISE"
+
+        # 4. redirect via LLM sets REDIRECT
+        s4 = start_conversation(session, _sample_ndr("DLV_LRD"), tms_client=tms)
+        r4 = handle_customer_message(
+            session,
+            s4["conversation_id"],
+            "tell me a riddle please",
+            tms_client=tms,
+            llm_adapter=_adapter_returning({"intent": "redirect", "confidence": 0.95, "reply": "", "day_offset": None, "slot": None, "line1": None, "landmark": None, "pincode": None, "malformed_pincode": None}),
+        )
+        assert r4["outcome"] == "REDIRECT"
+
+        # 5. [FLAT_1] vault token survives LLM round-trip and detokenizes locally before /address
+        calls.clear()
+        s5 = start_conversation(session, _sample_ndr("DLV_LFL", city="Mumbai"), tms_client=tms)
+        c5 = s5["conversation_id"]
+        # Use phrasing without ADDRESS_CUE_RE words? No, trigger LLM directly via non-cue ambiguous phrase
+        # that vault masks ("Flat 302" -> "[FLAT_1]") by invoking address_update via mocked LLM
+        r5 = handle_customer_message(
+            session,
+            c5,
+            "drop it at the new spot please",
+            tms_client=tms,
+            llm_adapter=_adapter_returning({"intent": "address_update", "confidence": 0.95, "reply": "", "day_offset": None, "slot": None, "line1": "[FLAT_1], Orchid Residency", "landmark": "Metro Gate 2", "pincode": "400021", "malformed_pincode": None}),
+        )
+        # Seed [FLAT_1] token into vault right before confirming to verify detokenization
+        from app.pii import PIIVault
+        conv5 = session.get(Conversation, c5)
+        v5 = PIIVault.from_json(conv5.pii_vault_json)
+        assert v5.mask("Flat 302") == "[FLAT_1]"
+        conv5.pii_vault_json = v5.to_json()
+        session.commit()
+        assert r5["state"] == "AWAITING_CONFIRMATION"
+        r5_ok = handle_customer_message(session, c5, "Yes", tms_client=tms)
+        assert r5_ok["action_executed"] == "address_update"
+        addr_post = [c for c in calls if c[0] == "POST" and c[1].endswith("/address")]
+        assert len(addr_post) == 1
+        assert addr_post[0][2]["line1"] == "Flat 302, Orchid Residency"
+
+
+def test_cross_tenant_shared_awb_and_tms_error_resilience():
+    from app.db import BrandConfig, TMSAction, TimelineEvent
+
+    sf = _setup_db()
+    with sf() as session:
+        # Cross-tenant SHARED_AWB isolation
+        ndr_a = _sample_ndr("SHARED_AWB", preferred_language="en")
+        ndr_a["customer"]["name"] = "TenantA Alice"
+        ndr_a["customer"]["phone"] = "9999900001"
+        ndr_b = _sample_ndr("SHARED_AWB", preferred_language="hi")
+        ndr_b["customer"]["name"] = "TenantB Bharat"
+        ndr_b["customer"]["phone"] = "8888800002"
+
+        sa = start_conversation(session, ndr_a, tms_api_key="tms_key_tenant_A_1111")
+        sb = start_conversation(session, ndr_b, tms_api_key="tms_key_tenant_B_2222")
+        assert "TenantA" in sa["messages"][0]["text"]
+        assert "TenantB" in sb["messages"][0]["text"]
+        assert "TenantA" not in sb["messages"][0]["text"]
+
+        # Brand policy languages + voice_min_cod_inr enforcement
+        session.add(
+            BrandConfig(
+                brand="EnglishOnlyBrand",
+                languages_json='["en"]',
+                voice_fallback_enabled=True,
+                voice_min_cod_inr=1500.0,
+                voice_attempt_threshold=2,
+            )
+        )
+        session.commit()
+        s_en = start_conversation(session, _sample_ndr("DLV_ENONLY", brand="EnglishOnlyBrand", preferred_language="hi", attempt_no=2, cod_amount=800.0))
+        assert s_en["language"] == "en"
+        handle_reminder(session, s_en["conversation_id"])
+        r_low_cod = handle_reminder(session, s_en["conversation_id"])
+        assert r_low_cod["status"] == "NEEDS_OPS"
+        assert r_low_cod["voice_queued"] is False  # COD 800 < voice_min_cod_inr 1500
+
+        # tier0_turns_count and last_customer_or_outreach_at populated
+        conv_en = session.get(Conversation, s_en["conversation_id"])
+        assert conv_en.last_customer_or_outreach_at is not None
+
+        # TMS 422 BAD_DATE + 500 exhausted + opt_out failure queue
+        def failing_handler(request: httpx.Request) -> httpx.Response:
+            path = request.url.path
+            if path.endswith("/reattempt"):
+                return httpx.Response(422, json={"error": {"code": "BAD_DATE", "message": "Bad date"}})
+            if path.endswith("/payment-mode"):
+                return httpx.Response(500, json={"error": "server down"})
+            if path.endswith("/opt-out"):
+                return httpx.Response(500, json={"error": "opt out down"})
+            if request.method == "GET" and path.startswith("/v1/shipments/"):
+                return httpx.Response(200, json={"status": "NDR", "payment_mode": "COD", "opted_out": False})
+            return httpx.Response(200, json={"serviceable": True, "city": "Mumbai"})
+
+        fail_tms = TMSClient(
+            api_key="tms_fail_key_99999",
+            base_url="https://mock.tms.local",
+            session_factory=sf,
+            max_retries=1,
+            backoff_base=0.0,
+            sleep_fn=lambda _s: None,
+            transport=httpx.MockTransport(failing_handler),
+        )
+
+        # 422 BAD_DATE clears pending_action and offers valid dates (NO unhandled exception)
+        s_bd = start_conversation(session, _sample_ndr("DLV_BD"), tms_client=fail_tms, tms_api_key="tms_fail_key_99999")
+        handle_customer_message(session, s_bd["conversation_id"], "Deliver tomorrow morning", tms_client=fail_tms)
+        r_bd = handle_customer_message(session, s_bd["conversation_id"], "Yes", tms_client=fail_tms)
+        assert r_bd["pending_action"] is None
+        assert r_bd["action_executed"] is None
+        assert "valid dates" in r_bd["messages"][0]["text"].lower()
+        assert session.get(Conversation, s_bd["conversation_id"]).tier0_turns_count == 2
+
+        # 500 exhausted escalates to NEEDS_OPS cleanly
+        s_500 = start_conversation(session, _sample_ndr("DLV_500"), tms_client=fail_tms, tms_api_key="tms_fail_key_99999")
+        handle_customer_message(session, s_500["conversation_id"], "Send UPI link", tms_client=fail_tms)
+        r_500 = handle_customer_message(session, s_500["conversation_id"], "Yes", tms_client=fail_tms)
+        assert r_500["status"] == "NEEDS_OPS"
+        assert r_500["outcome"] == "TMS_WRITE_FAILED"
+
+        # Failed opt_out logs OPT_OUT_SYNC_FAILED and keeps FAILED TMSAction row for cron retry
+        s_oo = start_conversation(session, _sample_ndr("DLV_OOF"), tms_client=fail_tms, tms_api_key="tms_fail_key_99999")
+        handle_customer_message(session, s_oo["conversation_id"], "STOP", tms_client=fail_tms)
+        failed_oo = session.query(TMSAction).filter(TMSAction.awb == "DLV_OOF", TMSAction.action_type == "opt_out").one()
+        assert failed_oo.status == "FAILED"
+        tl_types = [t.event_type for t in session.query(TimelineEvent).filter(TimelineEvent.awb == "DLV_OOF").all()]
+        assert "OPT_OUT_SYNC_FAILED" in tl_types

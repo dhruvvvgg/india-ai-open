@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
 import time
 from dataclasses import dataclass, field
 from typing import Any
@@ -24,12 +25,11 @@ OPENAI_CHAT_URL = "https://api.openai.com/v1/chat/completions"
 SYSTEM_PROMPT_PREFIX = (
     "You are Dellivery's NDR (non-delivery report) resolution classifier for Indian e-commerce shipments. "
     "Classify the customer's masked message into strict JSON matching the schema below. "
+    "IMPORTANT: Placeholder tokens such as [FLAT_1], [CUSTOMER_NAME], [PHONE_1], [EMAIL_1], and [PAY_ID_1] "
+    "are reversible privacy tokens. Preserve them VERBATIM in line1 and reply; never drop, modify, or invent them. "
     "Never invent order details, never promise refunds, discounts, coupons, cashback, compensation, or free delivery, "
     "and always mirror the customer's language/script (en, hinglish, hi in Devanagari, ta in Tamil script). "
     "Valid intents: reattempt, address_update, prepaid, rto, opt_out, close_politely, no_promise, redirect, clarify. "
-    "Schema: {\"intent\": str, \"confidence\": float, \"reply\": str, "
-    "\"day_offset\": int|null, \"slot\": \"morning\"|\"afternoon\"|\"evening\"|null, "
-    "\"line1\": str|null, \"landmark\": str|null, \"pincode\": str|null, \"malformed_pincode\": str|null}. "
     "Return ONLY valid JSON with no markdown fences."
 )
 
@@ -44,6 +44,45 @@ ALLOWED_INTENTS = {
     "redirect",
     "clarify",
 }
+
+STRICT_JSON_SCHEMA: dict[str, Any] = {
+    "type": "json_schema",
+    "json_schema": {
+        "name": "ndr_classification",
+        "strict": True,
+        "schema": {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "intent": {"type": "string", "enum": sorted(ALLOWED_INTENTS)},
+                "confidence": {"type": "number"},
+                "reply": {"type": "string"},
+                "day_offset": {"type": ["integer", "null"]},
+                "slot": {"type": ["string", "null"], "enum": ["morning", "afternoon", "evening", None]},
+                "line1": {"type": ["string", "null"]},
+                "landmark": {"type": ["string", "null"]},
+                "pincode": {"type": ["string", "null"]},
+                "malformed_pincode": {"type": ["string", "null"]},
+            },
+            "required": [
+                "intent",
+                "confidence",
+                "reply",
+                "day_offset",
+                "slot",
+                "line1",
+                "landmark",
+                "pincode",
+                "malformed_pincode",
+            ],
+        },
+    },
+}
+
+# Process-wide lock and in-flight budget reservation to prevent concurrent overspend races.
+_SPEND_LOCK = threading.Lock()
+_IN_FLIGHT_RESERVED_USD: float = 0.0
+_RESERVATION_PER_CALL_USD: float = 0.01
 
 
 class LLMClassification(BaseModel):
@@ -187,13 +226,26 @@ class LLMAdapter:
         session.add(row)
         session.flush()
 
-    def _check_budget_available(self, session: Session | None) -> tuple[bool, float]:
+    def _reserve_budget(self, session: Session | None, reserve_usd: float = _RESERVATION_PER_CALL_USD) -> tuple[bool, float]:
+        """Atomically check spend cap and reserve in-flight budget across concurrent threads."""
+        global _IN_FLIGHT_RESERVED_USD
         if self.settings.max_llm_spend_usd <= 0:
             return False, 0.0
-        if session is None:
-            return True, 0.0
-        spent = get_total_llm_spend_usd(session)
-        return spent < self.settings.max_llm_spend_usd, spent
+        with _SPEND_LOCK:
+            spent = get_total_llm_spend_usd(session) if session is not None else 0.0
+            if spent + _IN_FLIGHT_RESERVED_USD >= self.settings.max_llm_spend_usd:
+                return False, 0.0
+            headroom = self.settings.max_llm_spend_usd - (spent + _IN_FLIGHT_RESERVED_USD)
+            actual_reserve = min(reserve_usd, headroom)
+            _IN_FLIGHT_RESERVED_USD += actual_reserve
+            return True, actual_reserve
+
+    def _release_budget(self, reserved_usd: float) -> None:
+        global _IN_FLIGHT_RESERVED_USD
+        if reserved_usd <= 0:
+            return
+        with _SPEND_LOCK:
+            _IN_FLIGHT_RESERVED_USD = max(0.0, _IN_FLIGHT_RESERVED_USD - reserved_usd)
 
     def _call_openai(
         self,
@@ -204,17 +256,17 @@ class LLMAdapter:
         conversation_id: str | None,
         reasoning_effort: str | None = "low",
     ) -> tuple[LLMClassification | None, int, int, int, int, float, float, int, str | None]:
-        body: dict[str, Any] = {
+        base_body: dict[str, Any] = {
             "model": model,
             "messages": [
                 {"role": "system", "content": SYSTEM_PROMPT_PREFIX},
                 {"role": "user", "content": user_payload},
             ],
-            "response_format": {"type": "json_object"},
+            "response_format": STRICT_JSON_SCHEMA,
             "max_completion_tokens": self.settings.llm_max_output_tokens,
         }
         if reasoning_effort and ("sol" in model or "astra" in model or model.startswith("o")):
-            body["reasoning_effort"] = reasoning_effort
+            base_body["reasoning_effort"] = reasoning_effort
 
         headers = {
             "Authorization": f"Bearer {self.settings.openai_api_key}",
@@ -223,7 +275,13 @@ class LLMAdapter:
         client, should_close = self._client()
         t0 = time.monotonic()
         try:
-            resp = client.post(OPENAI_CHAT_URL, headers=headers, json=body)
+            resp = client.post(OPENAI_CHAT_URL, headers=headers, json=base_body)
+            # Graceful fallback to json_object if a proxy/model rejects strict json_schema with HTTP 400
+            if resp.status_code == 400 and "json_schema" in (resp.text or "").lower():
+                fallback_body = dict(base_body)
+                fallback_body["response_format"] = {"type": "json_object"}
+                resp = client.post(OPENAI_CHAT_URL, headers=headers, json=fallback_body)
+
             latency_ms = int((time.monotonic() - t0) * 1000)
             if resp.status_code != 200:
                 err_code = f"HTTP_{resp.status_code}"
@@ -234,12 +292,13 @@ class LLMAdapter:
 
             data = resp.json()
             pt, ct_cached, comp_t, reas_t = _extract_usage(data)
+            # OpenAI completion_tokens ALREADY includes reasoning_tokens; log reas_t as metadata only.
             cost_usd = compute_llm_cost_usd(
                 model=model,
                 prompt_tokens=pt,
                 completion_tokens=comp_t,
                 cached_tokens=ct_cached,
-                reasoning_tokens=reas_t,
+                reasoning_tokens=0,
             )
             cost_inr = compute_llm_cost_inr(cost_usd, self.settings.usd_to_inr)
             content = (
@@ -293,15 +352,6 @@ class LLMAdapter:
         if convo_llm_calls >= self.settings.llm_max_calls_per_convo:
             return LLMResult(used_model="tier0-deterministic", tier=0, fallback_reason="CONVO_CALL_CAP")
 
-        has_budget, _spent = self._check_budget_available(session)
-        if not has_budget:
-            return LLMResult(
-                used_model="tier0-deterministic",
-                tier=0,
-                budget_exhausted=True,
-                fallback_reason="SPEND_CAP_HIT",
-            )
-
         masked_text = vault.mask(
             raw_text,
             customer_name=customer_name,
@@ -326,12 +376,12 @@ class LLMAdapter:
         # Tier 1 attempt + at most 1 retry on schema failure
         classification: LLMClassification | None = None
         last_err: str | None = None
-        for attempt in range(2):
-            has_budget, _ = self._check_budget_available(session)
+        for _attempt in range(2):
+            has_budget, reserved = self._reserve_budget(session)
             if not has_budget:
                 return LLMResult(
-                    used_model=primary_model,
-                    tier=1,
+                    used_model=primary_model if total_ms else "tier0-deterministic",
+                    tier=1 if total_ms else 0,
                     prompt_tokens=total_pt,
                     cached_tokens=total_cached,
                     completion_tokens=total_comp,
@@ -344,14 +394,18 @@ class LLMAdapter:
                     raw_errors=errors,
                     masked_prompt_sent=user_payload,
                 )
-            cls, pt, cc, cp, rt, usd, inr, lms, err = self._call_openai(
-                model=primary_model,
-                tier=1,
-                user_payload=user_payload,
-                session=session,
-                conversation_id=conversation_id,
-                reasoning_effort="low" if not use_fast_model else None,
-            )
+            try:
+                cls, pt, cc, cp, rt, usd, inr, lms, err = self._call_openai(
+                    model=primary_model,
+                    tier=1,
+                    user_payload=user_payload,
+                    session=session,
+                    conversation_id=conversation_id,
+                    reasoning_effort="low" if not use_fast_model else None,
+                )
+            finally:
+                self._release_budget(reserved)
+
             total_pt += pt
             total_cached += cc
             total_comp += cp
@@ -380,16 +434,19 @@ class LLMAdapter:
             and self.settings.enable_astra_escalation
             and convo_astra_calls < self.settings.llm_max_astra_calls_per_convo
         ):
-            has_budget, _ = self._check_budget_available(session)
+            has_budget, reserved = self._reserve_budget(session, reserve_usd=0.04)
             if has_budget:
-                a_cls, pt, cc, cp, rt, usd, inr, lms, err = self._call_openai(
-                    model=self.settings.openai_escalation_model,
-                    tier=2,
-                    user_payload=user_payload,
-                    session=session,
-                    conversation_id=conversation_id,
-                    reasoning_effort="low",
-                )
+                try:
+                    a_cls, pt, cc, cp, rt, usd, inr, lms, err = self._call_openai(
+                        model=self.settings.openai_escalation_model,
+                        tier=2,
+                        user_payload=user_payload,
+                        session=session,
+                        conversation_id=conversation_id,
+                        reasoning_effort="low",
+                    )
+                finally:
+                    self._release_budget(reserved)
                 total_pt += pt
                 total_cached += cc
                 total_comp += cp

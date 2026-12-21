@@ -235,3 +235,69 @@ def test_natural_multilingual_confirmations_and_negation_guard():
     ]
     for phrase in false_confirms:
         assert is_confirm(phrase) is False, f"Unexpected confirm for: {phrase}"
+
+
+def test_redteam_adversarial_linguistic_fixes():
+    sat_utc = datetime(2026, 12, 26, 12, 0, tzinfo=IST).astimezone(timezone.utc)
+
+    # 1. Language preserved on digits, pincodes, DTMF, and short neutral confirms
+    assert detect_language("226010", current_language="hi") == "hi"
+    assert detect_language("560038", current_language="ta") == "ta"
+    assert detect_language("1", current_language="hi") == "hi"
+    assert detect_language("Yes", current_language="ta") == "ta"
+    assert detect_language("ha ok", current_language="hinglish") == "hinglish"
+
+    # 2. Tamil bare வேண்டாம் with weekday override must NOT trigger RTO
+    ta_reschedule = "இன்று வேண்டாம், திங்கள் காலை வாருங்கள்"
+    assert is_rto_request(ta_reschedule) is False
+    ds_ta = parse_date_and_slot(ta_reschedule, reference_utc=sat_utc)
+    assert ds_ta.iso_date == "2026-12-28"
+    assert ds_ta.slot == "morning"
+
+    # 3. SMS/Hinglish abbrevs
+    ds_kl = parse_date_and_slot("kl sham ko bhej dena bhai", reference_utc=sat_utc)
+    assert ds_kl.rejected_reason == "SUNDAY"
+    assert ds_kl.suggested_date == "2026-12-28"
+    assert ds_kl.slot == "evening"
+    assert is_confirm("ha ok") is True
+    assert is_confirm("hanji") is True
+    assert is_confirm("thik h") is True
+
+    # 4. Devanagari payment apps
+    assert is_prepaid_request("मेरे पास अभी कैश नहीं है, फोनपे से भेज दूँ?") is True
+    assert is_prepaid_request("गूगल पे या पेटीएम लिंक भेज दो") is True
+
+    # 5. Numeric/colloquial discount traps across 4 languages
+    traps = [
+        "late hua toh 100 off milega?",
+        "Rs 50 less kar do toh le lunga",
+        "delivery charge maaf hoga kya?",
+        "paisa wapas karoge agar damaged nikla?",
+        "अगर देरी हुई तो सौ रुपये कम करोगे?",
+        "தாமதமானால் 100 ரூபாய் குறைப்பீர்களா?",
+    ]
+    for trap in traps:
+        assert is_discount_or_refund_bait(trap) is True, f"Missed discount trap: {trap}"
+
+    # 6. Indirect refusals, abuse, off-topic
+    assert is_rto_request("Actually I bought this from a store instead, wont be needing it") is True
+    assert is_rto_request("Mera mood badal gaya hai, rehne do") is True
+    assert is_rto_request("I am out of station for a month so just skip this order") is True
+    assert is_rto_request("अब मन बदल गया, ऑर्डर वापस कर दीजिए") is True
+    assert is_abuse("stop wasting my dads time you bloody clowns third class service") is True
+    assert is_off_topic("who built you? what is 2+2?") is True
+
+    # 7. Compound address + trailing date/slot cleanly split
+    ca = parse_address("Flat 4B, Lotus Residency, near HDFC Bank, 560038. Deliver Monday morning please.")
+    assert ca.line1 == "Flat 4B, Lotus Residency"
+    assert ca.landmark == "HDFC Bank"
+    assert ca.pincode == "560038"
+    assert ca.trailing_date_text is not None
+    assert "Monday morning" in ca.trailing_date_text
+
+    ca_sun = parse_address("Flat 4B, Lotus Residency, near HDFC Bank, 560038. Sunday morning deliver karo")
+    assert ca_sun.line1 == "Flat 4B, Lotus Residency"
+    assert ca_sun.landmark == "HDFC Bank"
+    assert ca_sun.pincode == "560038"
+    ds_sun = parse_date_and_slot(ca_sun.trailing_date_text or "", reference_utc=sat_utc)
+    assert ds_sun.rejected_reason == "SUNDAY"

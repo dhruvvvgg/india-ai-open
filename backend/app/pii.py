@@ -42,9 +42,10 @@ OPT_OUT_FALSE_POSITIVE_RE = re.compile(
 # Forbidden promises in agent replies (refunds, discounts, coupons, cashback, compensation, free delivery)
 FORBIDDEN_PROMISE_PATTERNS = [
     re.compile(
-        r"(?i)\b(?:we(?:'ll|\s+will|\s+can|\s+are)|i(?:'ll|\s+will|\s+can)|you(?:'ll|\s+will)\s+get|here\s+is|offering|approved|confirm(?:ed|ing)?|giving|give\s+you|providing|process(?:ed|ing)?)\b[^.?!\n]{0,55}\b(?:discount|refund|cashback|coupon|promo\s*code|voucher|compensation|credit|free\s+delivery|free\s+shipping|waive(?:d)?|%\s*off|percent\s+off)\b"
+        r"(?i)\b(?:we(?:'ll|\s+will|\s+can|\s+are)|i(?:'ll|\s+will|\s+can|\s+am)|you(?:'ll|\s+will)\s+get|here\s+is|offering|approved|confirm(?:ed|ing)?|giving|give\s+you|providing|process(?:ed|ing)?|issu(?:e|ing|ed))\b[^.,;?!\n]{0,55}\b(?:discount|refund(?:\s+your\s+order)?|cashback|coupon|promo\s*code|voucher|compensation|credit|free\s+delivery|free\s+shipping|waive(?:d)?|%\s*off|percent\s+off|rs\.?\s*\d+\s*(?:off|less))\b"
     ),
     re.compile(r"(?i)\b\d{1,2}\s*%\s*(?:off|discount|cashback|waiver)\b"),
+    re.compile(r"(?i)\b(?:rs\.?\s*\d+|inr\s*\d+)\s*(?:off|discount|cashback|less)\b"),
     re.compile(
         r"(?i)\b(?:discount|refund|cashback|coupon|compensation|free\s+delivery|free\s+shipping)\s+(?:de\s+denge|mil\s+jayega|milega|milegi|kar\s+denge|approved|pakka|confirm(?:ed)?|granted)\b"
     ),
@@ -53,9 +54,20 @@ FORBIDDEN_PROMISE_PATTERNS = [
     re.compile(r"(?:தள்ளுபடி|பணம்\s+திரும்ப|கேஷ்பேக்|கூப்பன்|இழப்பீடு|இலவச\s+டெலிவரி)\s+(?:தருகிறோம்|வழங்குவோம்|கிடைக்கும்|உறுதி|செய்வோம்)"),
 ]
 
-# Explicit denial words that confirm a sentence is refusing a promise rather than making one
-PROMISE_NEGATION_RE = re.compile(
-    r"(?i)\b(?:cannot|can't|can\s+not|unable\s+to|do\s+not|don't|no|nahi|नहीं|முடியாது)\b"
+CLAUSE_SPLIT_RE = re.compile(
+    r"(?i)[.,;!?।\n]+|\b(?:but|however|yet|par|lekin)\b|लेकिन|मगर|परन्तु|ஆனால்"
+)
+
+# Direct same-clause refusal patterns (never triggered by "No worries" / "No problem" / "Do not worry")
+DIRECT_DENIAL_RE = re.compile(
+    r"(?i)(?:"
+    r"\b(?:cannot|can't|can\s+not|unable\s+to|won't|will\s+not|not\s+able\s+to|do\s+not|don't)\s+"
+    r"(?:promise|guarantee|offer|give|grant|approve|issue|provide|waive|process|refund|discount)\b|"
+    r"\bno\s+(?:discount|refund|cashback|coupon|promo|voucher|compensation|free\s+delivery|free\s+shipping)\b|"
+    r"\b(?:vaada\s+)?nahi\s+(?:kar\s+sakta|kar\s+sakti|de\s+sakte|milega|milegi|mil\s+sakta|mil\s+sakti)\b|"
+    r"वादा\s+नहीं\s+कर\s+सकता|नहीं\s+(?:दे\s+सकते|मिलेगा|मिलेगी|कर\s+सकता)|"
+    r"உறுதியளிக்க\s+முடியாது|வழங்க\s+முடியாது|தர\s+முடியாது|கிடைக்காது"
+    r")"
 )
 
 
@@ -345,15 +357,18 @@ def mask_address_display(line1: str | None, city: str | None, pincode: str | Non
 
 def contains_forbidden_promise(reply: str) -> bool:
     text = reply or ""
-    for pat in FORBIDDEN_PROMISE_PATTERNS:
-        match = pat.search(text)
-        if match:
-            # Skip genuine refusals like "I cannot promise a refund"
-            prefix_start = max(0, match.start() - 25)
-            window = text[prefix_start : match.end()]
-            if PROMISE_NEGATION_RE.search(window):
-                continue
-            return True
+    if not text.strip():
+        return False
+    for clause in CLAUSE_SPLIT_RE.split(text):
+        seg = clause.strip()
+        if not seg:
+            continue
+        for pat in FORBIDDEN_PROMISE_PATTERNS:
+            if pat.search(seg):
+                # Only suppress if the SAME clause contains a direct refusal (never "No worries, ...")
+                if DIRECT_DENIAL_RE.search(seg):
+                    continue
+                return True
     return False
 
 

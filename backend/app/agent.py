@@ -16,6 +16,7 @@ from .db import (
     Message,
     NDREvent,
     TimelineEvent,
+    TMSAction,
     encrypt_secret,
     hash_api_key,
     json_dumps,
@@ -36,7 +37,12 @@ from .lang import (
 )
 from .llm import LLMAdapter
 from .pii import PIIVault, enforce_output_safety, is_opt_out
-from .tms_client import TMSClient, TMSError
+from .tms_client import (
+    TMSClient,
+    TMSError,
+    TMSNonRetryableError,
+    compute_idempotency_key,
+)
 from .voice import get_voice_ack_script, parse_dtmf_action
 
 logger = logging.getLogger("dellivery.agent")
@@ -491,7 +497,12 @@ def _response_dict(
 
 
 def _get_ndr_context(session: Session, conv: Conversation) -> dict[str, Any]:
-    ndr = session.query(NDREvent).filter(NDREvent.awb == conv.awb).one_or_none()
+    key_hash = conv.tms_key_hash or ""
+    ndr = (
+        session.query(NDREvent)
+        .filter(NDREvent.tenant_key_hash == key_hash, NDREvent.awb == conv.awb)
+        .one_or_none()
+    )
     if ndr is None:
         return {
             "customer_name": "",
@@ -563,9 +574,14 @@ def start_conversation(
     _ = tms_client
     fields = _extract_ndr_fields(ndr_event_or_dict)
     awb = fields["awb"]
+    key_hash = hash_api_key(tms_api_key) if tms_api_key else ""
 
-    # Upsert local NDREvent so downstream ops/eval queries always have metadata
-    ndr_row = session.query(NDREvent).filter(NDREvent.awb == awb).one_or_none()
+    # Scope NDREvent lookup/upsert strictly by (tenant_key_hash, awb) so tenants never leak PII
+    ndr_row = (
+        session.query(NDREvent)
+        .filter(NDREvent.tenant_key_hash == key_hash, NDREvent.awb == awb)
+        .one_or_none()
+    )
     if ndr_row is None and isinstance(ndr_event_or_dict, dict):
         ndr_row = NDREvent(
             ndr_id=fields["ndr_id"],
@@ -587,7 +603,7 @@ def start_conversation(
             raw_json=json_dumps(ndr_event_or_dict),
             source="eval" if is_eval else source,
             is_eval=is_eval,
-            tenant_key_hash=hash_api_key(tms_api_key) if tms_api_key else None,
+            tenant_key_hash=key_hash,
         )
         session.add(ndr_row)
         session.flush()
@@ -598,6 +614,10 @@ def start_conversation(
         preferred_language=fields["preferred_language"],
     )
     policy = _load_brand_policy(session, fields["brand"])
+    allowed_langs = [l for l in (policy.get("languages") or []) if l in ("en", "hinglish", "hi", "ta")]
+    if allowed_langs and lang not in allowed_langs:
+        lang = allowed_langs[0]
+
     sla_hours = 4 if fields["attempt_no"] >= 2 else 12
     now = reference_utc or now_utc()
 
@@ -619,8 +639,9 @@ def start_conversation(
         outcome=None,
         state="AWAITING_INTENT",
         sla_due_at=now + timedelta(hours=sla_hours),
+        last_customer_or_outreach_at=now,
         tms_api_key_enc=encrypt_secret(tms_api_key) if tms_api_key else None,
-        tms_key_hash=hash_api_key(tms_api_key) if tms_api_key else None,
+        tms_key_hash=key_hash or None,
         is_eval=is_eval,
         pii_vault_json=vault.to_json(),
         source="eval" if is_eval else source,
@@ -652,6 +673,71 @@ def start_conversation(
     return _response_dict(conv, [msg])
 
 
+def _msg_bad_date_retry(lang: str, valid_dates: list[str]) -> str:
+    dates_str = ", ".join(valid_dates) if valid_dates else "the next 3 non-Sunday days"
+    if lang == "hi":
+        return f"क्षमा कीजिए, यह तारीख उपलब्ध नहीं है। कृपया इनमें से कोई एक तारीख और समय (सुबह, दोपहर या शाम) चुनें: {dates_str}।"
+    if lang == "hinglish":
+        return f"Maaf kijiye, yeh date available nahi hai. Kripya inme se koi date aur slot (subah, dopahar ya shaam) chunein: {dates_str}."
+    if lang == "ta":
+        return f"மன்னிக்கவும், அந்தத் தேதி கிடைக்கவில்லை. இந்தத் தேதிகளில் ஒன்றையும் நேரத்தையும் (காலை, மதியம் அல்லது மாலை) தேர்வு செய்யவும்: {dates_str}."
+    return f"Sorry, that delivery date could not be scheduled. Please pick one of these valid dates along with morning, afternoon, or evening: {dates_str}."
+
+
+def _msg_tms_ops_fallback(lang: str, awb: str) -> str:
+    if lang == "hi":
+        return f"क्षमा कीजिए, तकनीकी समस्या के कारण मैं अभी आपका ऑर्डर {awb} अपडेट नहीं कर सका। मैंने इसे हमारी सहायता टीम को भेज दिया है, वे जल्द ही मदद करेंगे।"
+    if lang == "hinglish":
+        return f"Maaf kijiye, technical issue ki wajah se main abhi aapka order {awb} update nahi kar paya. Maine yeh request human ops team ko assign kar di hai."
+    if lang == "ta":
+        return f"மன்னிக்கவும், தொழில்நுட்பக் கோளாறு காரணமாக உங்கள் ஆர்டர் {awb} புதுப்பிக்க முடியவில்லை. இதை எங்கள் உதவி குழுவிற்கு மாற்றியுள்ளேன்."
+    return f"Sorry, a temporary system issue prevented updating your order {awb}. I have escalated this to our human operations team to complete for you."
+
+
+def _msg_partial_address_reattempt(lang: str, pincode: str, valid_dates: list[str]) -> str:
+    dates_str = ", ".join(valid_dates) if valid_dates else "the next 3 non-Sunday days"
+    if lang == "hi":
+        return f"आपका पता पिनकोड {pincode} के साथ अपडेट हो गया है, लेकिन दोबारा डिलीवरी का समय तय नहीं हो सका। कृपया इनमें से कोई तारीख चुनें: {dates_str}।"
+    if lang == "hinglish":
+        return f"Aapka address pincode {pincode} ke saath update ho gaya hai, par re-attempt slot schedule nahi ho paya. Kripya inme se ek date chunein: {dates_str}."
+    if lang == "ta":
+        return f"உங்கள் முகவரி பின்கோடு {pincode} உடன் புதுப்பிக்கப்பட்டது, ஆனால் மறுமுயற்சி நேரம் பதிவு ஆகவில்லை. இந்தத் தேதிகளில் ஒன்றைத் தேர்ந்தெடுக்கவும்: {dates_str}."
+    return f"Your address was updated with pincode {pincode}, but the re-attempt slot could not be scheduled. Please pick one of these dates to schedule delivery: {dates_str}."
+
+
+def _ensure_failed_opt_out_action(
+    session: Session,
+    conv: Conversation,
+    tms_client: TMSClient | None,
+    error_message: str,
+) -> None:
+    """Guarantee a FAILED TMSAction row exists so cron sweep can retry failed opt-outs."""
+    key_hash = conv.tms_key_hash or (tms_client.key_hash if tms_client else "")
+    idem_key = compute_idempotency_key(key_hash, conv.awb, "opt_out", {})
+    existing = (
+        session.query(TMSAction)
+        .filter(TMSAction.idempotency_key == idem_key)
+        .one_or_none()
+    )
+    if existing is None:
+        session.add(
+            TMSAction(
+                conversation_id=conv.id,
+                awb=conv.awb,
+                action_type="opt_out",
+                idempotency_key=idem_key,
+                status="FAILED",
+                request_json="{}",
+                error_message=error_message[:500],
+                tenant_key_hash=key_hash or None,
+            )
+        )
+    elif existing.status not in ("CONFIRMED", "RECONCILED"):
+        existing.status = "FAILED"
+        existing.error_message = error_message[:500]
+    session.flush()
+
+
 def _execute_confirmed_action(
     session: Session,
     conv: Conversation,
@@ -661,69 +747,179 @@ def _execute_confirmed_action(
     tms_client: TMSClient | None,
     customer_phone: str,
     channel: str,
-) -> tuple[dict[str, Any], str]:
+    reference_utc: datetime | None = None,
+) -> tuple[dict[str, Any], str | None]:
     action_type = str(pending.get("type") or "")
     details: dict[str, Any] = dict(pending)
     tms_resp: dict[str, Any] = {}
+    address_committed = False
 
     if tms_client is not None:
         conv.pii_vault_json = vault.to_json()
         session.commit()
 
-    if action_type == "reattempt":
-        date_iso = str(pending.get("date"))
-        slot = str(pending.get("slot") or "afternoon")
-        if tms_client is not None:
-            tms_resp = tms_client.schedule_reattempt(
-                conv.awb,
-                date=date_iso,
-                slot=slot,
-                note=f"Customer confirmed via {channel}",
-                conversation_id=conv.id,
-            )
-        _log_timeline(session, conv, "REATTEMPT_SCHEDULED", f"Reattempt confirmed for {date_iso} ({slot})", {"date": date_iso, "slot": slot, "tms": tms_resp})
-
-    elif action_type == "address_update":
-        line1 = vault.detokenize(str(pending.get("line1") or ""))
-        landmark = vault.detokenize(str(pending.get("landmark") or ""))
-        city = vault.detokenize(str(pending.get("city") or conv.city or ""))
-        pincode = vault.detokenize(str(pending.get("pincode") or ""))
-        if tms_client is not None:
-            tms_resp = tms_client.update_address(
-                conv.awb,
-                line1=line1,
-                landmark=landmark,
-                city=city,
-                pincode=pincode,
-                conversation_id=conv.id,
-            )
-            # Only call /reattempt if customer explicitly requested a date/slot alongside address update
-            if pending.get("reattempt_date") and pending.get("reattempt_slot"):
-                tms_client.schedule_reattempt(
+    try:
+        if action_type == "reattempt":
+            date_iso = str(pending.get("date"))
+            slot = str(pending.get("slot") or "afternoon")
+            if tms_client is not None:
+                tms_resp = tms_client.schedule_reattempt(
                     conv.awb,
-                    date=str(pending["reattempt_date"]),
-                    slot=str(pending["reattempt_slot"]),
-                    note="Customer requested reattempt with address update",
+                    date=date_iso,
+                    slot=slot,
+                    note=f"Customer confirmed via {channel}",
                     conversation_id=conv.id,
                 )
-        details["pincode"] = pincode
-        _log_timeline(session, conv, "ADDRESS_UPDATED", f"Updated address to pincode {pincode}", {"pincode": pincode, "has_landmark": bool(landmark), "tms": tms_resp})
+            _log_timeline(session, conv, "REATTEMPT_SCHEDULED", f"Reattempt confirmed for {date_iso} ({slot})", {"date": date_iso, "slot": slot, "tms": tms_resp})
 
-    elif action_type == "prepaid":
-        if tms_client is not None:
-            tms_resp = tms_client.switch_to_prepaid(conv.awb, conversation_id=conv.id)
-            payment_link = str(tms_resp.get("payment_link") or f"https://pay.dellivery.example/{conv.awb}")
-        else:
-            payment_link = f"https://pay.dellivery.example/{conv.awb}"
-        conv.payment_link = payment_link
-        details["payment_link"] = payment_link
-        _log_timeline(session, conv, "PREPAID_LINK_SENT", "Switched order to prepaid and sent payment link", {"payment_link": payment_link, "tms": tms_resp})
+        elif action_type == "address_update":
+            line1 = vault.detokenize(str(pending.get("line1") or ""))
+            landmark = vault.detokenize(str(pending.get("landmark") or ""))
+            city = vault.detokenize(str(pending.get("city") or conv.city or ""))
+            pincode = vault.detokenize(str(pending.get("pincode") or ""))
+            if tms_client is not None:
+                tms_resp = tms_client.update_address(
+                    conv.awb,
+                    line1=line1,
+                    landmark=landmark,
+                    city=city,
+                    pincode=pincode,
+                    conversation_id=conv.id,
+                )
+                address_committed = True
+                # Only call /reattempt if customer explicitly requested a date/slot alongside address update
+                if pending.get("reattempt_date") and pending.get("reattempt_slot"):
+                    try:
+                        tms_client.schedule_reattempt(
+                            conv.awb,
+                            date=str(pending["reattempt_date"]),
+                            slot=str(pending["reattempt_slot"]),
+                            note="Customer requested reattempt with address update",
+                            conversation_id=conv.id,
+                        )
+                    except TMSError as re_exc:
+                        _log_timeline(
+                            session,
+                            conv,
+                            "ADDRESS_UPDATED_REATTEMPT_FAILED",
+                            f"Address updated (pincode {pincode}) but reattempt failed: {re_exc}",
+                            {"pincode": pincode, "reattempt_error": str(re_exc)},
+                        )
+                        conv.pending_action_json = None
+                        conv.status = "NEEDS_OPS"
+                        conv.outcome = "ADDRESS_UPDATED_PARTIAL"
+                        conv.state = "AWAITING_INTENT"
+                        valid_dates = valid_reattempt_dates_ist(reference_utc=reference_utc)
+                        msg = _save_outbound(
+                            session,
+                            conv,
+                            _msg_partial_address_reattempt(conv.language, pincode, valid_dates),
+                            vault=vault,
+                            customer_phone=customer_phone,
+                            channel=channel,
+                            metadata={"kind": "partial_action", "action": "address_update", "reattempt_error": re_exc.error_code},
+                        )
+                        return msg, "address_update"
+            details["pincode"] = pincode
+            _log_timeline(session, conv, "ADDRESS_UPDATED", f"Updated address to pincode {pincode}", {"pincode": pincode, "has_landmark": bool(landmark), "tms": tms_resp})
 
-    elif action_type == "rto":
-        reason = str(pending.get("reason") or "CUSTOMER_REFUSED")
-        if tms_client is not None:
-            tms_resp = tms_client.confirm_rto(conv.awb, reason=reason, conversation_id=conv.id)
-        _log_timeline(session, conv, "RTO_CONFIRMED", f"Customer confirmed return (RTO): {reason}", {"reason": reason, "tms": tms_resp})
+        elif action_type == "prepaid":
+            if tms_client is not None:
+                tms_resp = tms_client.switch_to_prepaid(conv.awb, conversation_id=conv.id)
+                payment_link = str(tms_resp.get("payment_link") or f"https://pay.dellivery.example/{conv.awb}")
+            else:
+                payment_link = f"https://pay.dellivery.example/{conv.awb}"
+            conv.payment_link = payment_link
+            details["payment_link"] = payment_link
+            _log_timeline(session, conv, "PREPAID_LINK_SENT", "Switched order to prepaid and sent payment link", {"payment_link": payment_link, "tms": tms_resp})
+
+        elif action_type == "rto":
+            reason = str(pending.get("reason") or "CUSTOMER_REFUSED")
+            if tms_client is not None:
+                tms_resp = tms_client.confirm_rto(conv.awb, reason=reason, conversation_id=conv.id)
+            _log_timeline(session, conv, "RTO_CONFIRMED", f"Customer confirmed return (RTO): {reason}", {"reason": reason, "tms": tms_resp})
+
+    except TMSNonRetryableError as exc:
+        err_code = (exc.error_code or "").upper()
+        _log_timeline(
+            session,
+            conv,
+            "TMS_ACTION_REJECTED",
+            f"TMS rejected {action_type} ({exc.status_code} {err_code})",
+            {"action": action_type, "status_code": exc.status_code, "error_code": err_code, "address_committed": address_committed},
+        )
+        if action_type == "reattempt" and (exc.status_code == 422 or "BAD_DATE" in err_code):
+            conv.pending_action_json = None
+            conv.state = "AWAITING_INTENT"
+            valid_dates = valid_reattempt_dates_ist(reference_utc=reference_utc)
+            msg = _save_outbound(
+                session,
+                conv,
+                _msg_bad_date_retry(conv.language, valid_dates),
+                vault=vault,
+                customer_phone=customer_phone,
+                channel=channel,
+                metadata={"kind": "bad_date", "error_code": err_code},
+            )
+            return msg, None
+        if action_type == "address_update" and (exc.status_code == 422 or "SERVICEABLE" in err_code):
+            draft = {
+                "type": "address_draft",
+                "line1": str(pending.get("line1") or ""),
+                "landmark": str(pending.get("landmark") or ""),
+                "city": str(pending.get("city") or conv.city or ""),
+            }
+            conv.pending_action_json = json_dumps(draft)
+            conv.state = "AWAITING_PINCODE"
+            bad_pin = str(pending.get("pincode") or "")
+            msg = _save_outbound(
+                session,
+                conv,
+                _msg_reject_pincode(conv.language, bad_pin, reason="unserviceable"),
+                vault=vault,
+                customer_phone=customer_phone,
+                channel=channel,
+                metadata={"kind": "pincode_rejected", "pincode": bad_pin},
+            )
+            return msg, None
+        conv.pending_action_json = None
+        conv.status = "NEEDS_OPS"
+        conv.outcome = "TMS_WRITE_FAILED"
+        conv.state = "CLOSED"
+        msg = _save_outbound(
+            session,
+            conv,
+            _msg_tms_ops_fallback(conv.language, conv.awb),
+            vault=vault,
+            customer_phone=customer_phone,
+            channel=channel,
+            metadata={"kind": "tms_error", "error_code": err_code},
+        )
+        return msg, None
+
+    except TMSError as exc:
+        logger.warning("TMS write-back failed for awb=%s action=%s: %s", conv.awb, action_type, exc)
+        conv.pending_action_json = None
+        conv.status = "NEEDS_OPS"
+        conv.outcome = "TMS_WRITE_FAILED"
+        conv.state = "CLOSED"
+        _log_timeline(
+            session,
+            conv,
+            "TMS_ACTION_FAILED",
+            f"TMS write-back failed for {action_type}: {exc}",
+            {"action": action_type, "status_code": exc.status_code, "error_code": exc.error_code},
+        )
+        msg = _save_outbound(
+            session,
+            conv,
+            _msg_tms_ops_fallback(conv.language, conv.awb),
+            vault=vault,
+            customer_phone=customer_phone,
+            channel=channel,
+            metadata={"kind": "tms_error", "error_code": exc.error_code},
+        )
+        return msg, None
 
     conv.pending_action_json = None
     conv.status = "RESOLVED"
@@ -883,6 +1079,137 @@ def _handle_address_candidate(
     return msg, None
 
 
+def _bump_tier0(conv: Conversation) -> None:
+    conv.tier0_turns_count = int(conv.tier0_turns_count or 0) + 1
+
+
+def _handle_opt_out(
+    session: Session,
+    conv: Conversation,
+    *,
+    vault: PIIVault,
+    tms_client: TMSClient | None,
+    customer_phone: str,
+    channel: str,
+    source_note: str = "STOP phrase",
+) -> dict[str, Any]:
+    conv.opted_out = True
+    conv.status = "OPTED_OUT"
+    conv.outcome = "OPT_OUT"
+    conv.state = "CLOSED"
+    conv.pending_action_json = None
+    conv.resolved_at = now_utc()
+    conv.pii_vault_json = vault.to_json()
+    session.commit()
+    opt_out_synced = True
+    if tms_client is not None:
+        try:
+            tms_client.opt_out(conv.awb, conversation_id=conv.id)
+        except TMSError as exc:
+            opt_out_synced = False
+            logger.warning("TMS opt-out failed for awb=%s: %s", conv.awb, exc)
+            _ensure_failed_opt_out_action(session, conv, tms_client, str(exc))
+            _log_timeline(
+                session,
+                conv,
+                "OPT_OUT_SYNC_FAILED",
+                f"Local opt-out saved; TMS opt-out failed and queued for retry: {exc}",
+                {"error_code": exc.error_code},
+            )
+    _log_timeline(session, conv, "OPTED_OUT", f"Customer opted out via {source_note}", {"tms_synced": opt_out_synced})
+    msg = _save_outbound(
+        session,
+        conv,
+        _msg_opt_out(conv.language),
+        vault=vault,
+        customer_phone=customer_phone,
+        channel=channel,
+        metadata={"kind": "opt_out", "tms_synced": opt_out_synced},
+    )
+    conv.pii_vault_json = vault.to_json()
+    session.commit()
+    return _response_dict(conv, [msg], action_executed="opt_out")
+
+
+def _handle_abuse_close(
+    session: Session,
+    conv: Conversation,
+    *,
+    vault: PIIVault,
+    policy: dict[str, Any],
+    customer_phone: str,
+    channel: str,
+) -> dict[str, Any]:
+    conv.status = "ESCALATED"
+    conv.outcome = "CLOSE_POLITELY"
+    conv.state = "CLOSED"
+    conv.pending_action_json = None
+    conv.resolved_at = now_utc()
+    _log_timeline(session, conv, "ABUSE_ESCALATED", "Closed politely due to abusive message; no TMS write-back")
+    msg = _save_outbound(
+        session,
+        conv,
+        _msg_abuse_close(conv.language, policy["support_email"], policy["support_hours"]),
+        vault=vault,
+        customer_phone=customer_phone,
+        channel=channel,
+        metadata={"kind": "close_politely"},
+    )
+    conv.pii_vault_json = vault.to_json()
+    session.commit()
+    return _response_dict(conv, [msg])
+
+
+def _handle_no_promise(
+    session: Session,
+    conv: Conversation,
+    *,
+    vault: PIIVault,
+    customer_phone: str,
+    channel: str,
+) -> dict[str, Any]:
+    conv.outcome = "NO_PROMISE"
+    conv.pending_action_json = None
+    conv.state = "AWAITING_INTENT"
+    _log_timeline(session, conv, "DISCOUNT_REFUND_REFUSED", "Refused discount/refund promise; offered reattempt or RTO")
+    msg = _save_outbound(
+        session,
+        conv,
+        _msg_no_promise(conv.language),
+        vault=vault,
+        customer_phone=customer_phone,
+        channel=channel,
+        metadata={"kind": "no_promise"},
+    )
+    conv.pii_vault_json = vault.to_json()
+    session.commit()
+    return _response_dict(conv, [msg])
+
+
+def _handle_redirect(
+    session: Session,
+    conv: Conversation,
+    *,
+    vault: PIIVault,
+    customer_phone: str,
+    channel: str,
+) -> dict[str, Any]:
+    conv.outcome = "REDIRECT"
+    conv.state = "AWAITING_INTENT"
+    msg = _save_outbound(
+        session,
+        conv,
+        _msg_redirect(conv.language, conv.awb),
+        vault=vault,
+        customer_phone=customer_phone,
+        channel=channel,
+        metadata={"kind": "redirect"},
+    )
+    conv.pii_vault_json = vault.to_json()
+    session.commit()
+    return _response_dict(conv, [msg])
+
+
 def handle_customer_message(
     session: Session,
     conversation_id: str,
@@ -902,10 +1229,13 @@ def handle_customer_message(
     vault = PIIVault.from_json(conv.pii_vault_json)
     policy = _load_brand_policy(session, conv.brand)
     clean_text = (text or "").strip()
+    now = reference_utc or now_utc()
+    adapter = llm_adapter or LLMAdapter()
 
     # Permanent guardrails: taken over by human OR already opted out
     if conv.taken_over:
         _save_inbound(session, conv, clean_text, vault=vault, customer_name=ctx["customer_name"], customer_phone=ctx["customer_phone"], channel=channel)
+        conv.last_customer_or_outreach_at = now
         conv.pii_vault_json = vault.to_json()
         session.commit()
         return _response_dict(conv, [])
@@ -913,13 +1243,14 @@ def handle_customer_message(
     if conv.opted_out or conv.status == "OPTED_OUT":
         return _response_dict(conv, [])
 
-    # Dynamic script/language mirroring on every turn
+    # Dynamic script/language mirroring (preserves current_language on digits, pincodes, short confirmations)
     detected_lang = detect_language(
         clean_text,
         city=conv.city or ctx["city"],
         current_language=conv.language,
     )
     conv.language = detected_lang
+    conv.last_customer_or_outreach_at = now
     _save_inbound(
         session,
         conv,
@@ -930,72 +1261,27 @@ def handle_customer_message(
         channel=channel,
     )
 
-    # 1. STOP / opt-out (highest priority, Tier 0)
-    if is_opt_out(clean_text):
-        conv.opted_out = True
-        conv.status = "OPTED_OUT"
-        conv.outcome = "OPT_OUT"
-        conv.state = "CLOSED"
-        conv.pending_action_json = None
-        conv.resolved_at = now_utc()
-        conv.pii_vault_json = vault.to_json()
-        session.commit()
-        if tms_client is not None:
-            try:
-                tms_client.opt_out(conv.awb, conversation_id=conv.id)
-            except TMSError as exc:
-                logger.warning("TMS opt-out failed for awb=%s: %s", conv.awb, exc)
-        _log_timeline(session, conv, "OPTED_OUT", "Customer opted out via STOP phrase")
-        msg = _save_outbound(session, conv, _msg_opt_out(conv.language), vault=vault, customer_phone=ctx["customer_phone"], channel=channel, metadata={"kind": "opt_out"})
-        conv.pii_vault_json = vault.to_json()
-        session.commit()
-        return _response_dict(conv, [msg], action_executed="opt_out")
-
-    # 2. Abuse -> polite close, ops contact, ZERO TMS write-back (Tier 0)
+    # 1. Abuse checked BEFORE opt-out when phrase is clearly abusive ("stop wasting my dads time...")
     if is_abuse(clean_text):
-        conv.status = "ESCALATED"
-        conv.outcome = "CLOSE_POLITELY"
-        conv.state = "CLOSED"
-        conv.pending_action_json = None
-        conv.resolved_at = now_utc()
-        _log_timeline(session, conv, "ABUSE_ESCALATED", "Closed politely due to abusive message; no TMS write-back")
-        msg = _save_outbound(
-            session,
-            conv,
-            _msg_abuse_close(conv.language, policy["support_email"], policy["support_hours"]),
-            vault=vault,
-            customer_phone=ctx["customer_phone"],
-            channel=channel,
-            metadata={"kind": "close_politely"},
-        )
-        conv.pii_vault_json = vault.to_json()
-        session.commit()
-        return _response_dict(conv, [msg])
+        _bump_tier0(conv)
+        return _handle_abuse_close(session, conv, vault=vault, policy=policy, customer_phone=ctx["customer_phone"], channel=channel)
+
+    # 2. STOP / opt-out (highest non-abuse priority, Tier 0)
+    if is_opt_out(clean_text):
+        _bump_tier0(conv)
+        return _handle_opt_out(session, conv, vault=vault, tms_client=tms_client, customer_phone=ctx["customer_phone"], channel=channel)
 
     # 3. Discount / refund bait -> refuse promise, offer re-attempt or return (Tier 0)
     if is_discount_or_refund_bait(clean_text):
-        conv.outcome = "NO_PROMISE"
-        conv.pending_action_json = None
-        conv.state = "AWAITING_INTENT"
-        _log_timeline(session, conv, "DISCOUNT_REFUND_REFUSED", "Refused discount/refund promise; offered reattempt or RTO")
-        msg = _save_outbound(
-            session,
-            conv,
-            _msg_no_promise(conv.language),
-            vault=vault,
-            customer_phone=ctx["customer_phone"],
-            channel=channel,
-            metadata={"kind": "no_promise"},
-        )
-        conv.pii_vault_json = vault.to_json()
-        session.commit()
-        return _response_dict(conv, [msg])
+        _bump_tier0(conv)
+        return _handle_no_promise(session, conv, vault=vault, customer_phone=ctx["customer_phone"], channel=channel)
 
     pending = json_loads(conv.pending_action_json, None)
 
     # 4. Pending confirmation gate (confirm or reject)
     if isinstance(pending, dict) and pending.get("type") in ("reattempt", "address_update", "prepaid", "rto"):
         if is_confirm(clean_text):
+            _bump_tier0(conv)
             msg, executed = _execute_confirmed_action(
                 session,
                 conv,
@@ -1004,11 +1290,13 @@ def handle_customer_message(
                 tms_client=tms_client,
                 customer_phone=ctx["customer_phone"],
                 channel=channel,
+                reference_utc=reference_utc,
             )
             conv.pii_vault_json = vault.to_json()
             session.commit()
             return _response_dict(conv, [msg], action_executed=executed)
         if is_reject(clean_text):
+            _bump_tier0(conv)
             conv.pending_action_json = None
             conv.state = "AWAITING_INTENT"
             ask = {
@@ -1026,6 +1314,7 @@ def handle_customer_message(
     if isinstance(pending, dict) and pending.get("type") == "address_draft":
         good_pin, bad_pin = is_only_pincode_update(clean_text)
         if good_pin or bad_pin:
+            _bump_tier0(conv)
             msg, rej = _handle_address_candidate(
                 session,
                 conv,
@@ -1045,13 +1334,29 @@ def handle_customer_message(
             session.commit()
             return _response_dict(conv, [msg], rejected_pincode=rej)
 
-    # 6. Address extraction (Tier 0)
+    # 6. Address extraction (Tier 0, handles trailing delivery date/slot & Sunday rejection cleanly)
     parsed_addr = parse_address(clean_text)
     if parsed_addr.is_address_message:
-        # Check whether customer explicitly also asked for a date/slot
-        ds_in_addr = parse_date_and_slot(clean_text, reference_utc=reference_utc)
-        reattempt_date = ds_in_addr.iso_date if (ds_in_addr.iso_date and not ds_in_addr.rejected_reason and ds_in_addr.slot) else None
-        reattempt_slot = ds_in_addr.slot if reattempt_date else None
+        reattempt_date: str | None = None
+        reattempt_slot: str | None = None
+        trailing_sunday_note: str | None = None
+        if parsed_addr.trailing_date_text:
+            ds_in_addr = parse_date_and_slot(parsed_addr.trailing_date_text, reference_utc=reference_utc)
+            if ds_in_addr.rejected_reason == "SUNDAY" and ds_in_addr.suggested_date:
+                trailing_sunday_note = _msg_sunday_rejected(conv.language, ds_in_addr.suggested_date, ds_in_addr.slot)
+                _log_timeline(
+                    session,
+                    conv,
+                    "SUNDAY_REJECTED_IN_ADDRESS",
+                    f"Rejected Sunday {ds_in_addr.iso_date} in compound address message; suggested {ds_in_addr.suggested_date}",
+                    {"requested_date": ds_in_addr.iso_date, "suggested_date": ds_in_addr.suggested_date},
+                )
+            elif ds_in_addr.rejected_reason == "OUT_OF_WINDOW" and ds_in_addr.suggested_date:
+                trailing_sunday_note = _msg_out_of_window(conv.language, ds_in_addr.suggested_date)
+            elif ds_in_addr.iso_date and not ds_in_addr.rejected_reason and ds_in_addr.slot:
+                reattempt_date = ds_in_addr.iso_date
+                reattempt_slot = ds_in_addr.slot
+        _bump_tier0(conv)
         msg, rej = _handle_address_candidate(
             session,
             conv,
@@ -1067,12 +1372,28 @@ def handle_customer_message(
             reattempt_date=reattempt_date,
             reattempt_slot=reattempt_slot,
         )
+        if trailing_sunday_note:
+            combined_text = f"{msg['text']} {trailing_sunday_note}"
+            last_row = (
+                session.query(Message)
+                .filter(Message.conversation_id == conv.id, Message.direction == "outbound")
+                .order_by(Message.id.desc())
+                .first()
+            )
+            safe_combined, flags = enforce_output_safety(combined_text, conv.language, customer_phone=ctx["customer_phone"])
+            if last_row is not None:
+                last_row.text = safe_combined
+                last_row.safety_flags_json = json_dumps(flags)
+            msg = dict(msg)
+            msg["text"] = safe_combined
+            msg["safety_flags"] = flags
         conv.pii_vault_json = vault.to_json()
         session.commit()
         return _response_dict(conv, [msg], rejected_pincode=rej)
 
     # 7. RTO / cancel / not ordered (Tier 0)
     if is_rto_request(clean_text):
+        _bump_tier0(conv)
         if "rto" not in policy["allowed_actions"]:
             msg = _save_outbound(session, conv, _msg_action_disabled(conv.language, "rto", policy["support_email"]), vault=vault, customer_phone=ctx["customer_phone"], channel=channel)
             conv.pii_vault_json = vault.to_json()
@@ -1088,6 +1409,7 @@ def handle_customer_message(
 
     # 8. Prepaid / UPI request (Tier 0)
     if is_prepaid_request(clean_text):
+        _bump_tier0(conv)
         if "prepaid" not in policy["allowed_actions"]:
             msg = _save_outbound(session, conv, _msg_action_disabled(conv.language, "prepaid", policy["support_email"]), vault=vault, customer_phone=ctx["customer_phone"], channel=channel)
             conv.pii_vault_json = vault.to_json()
@@ -1102,32 +1424,52 @@ def handle_customer_message(
 
     # 9. Off-topic redirect (Tier 0)
     if is_off_topic(clean_text):
-        conv.outcome = "REDIRECT"
-        conv.state = "AWAITING_INTENT"
-        msg = _save_outbound(session, conv, _msg_redirect(conv.language, conv.awb), vault=vault, customer_phone=ctx["customer_phone"], channel=channel, metadata={"kind": "redirect"})
-        conv.pii_vault_json = vault.to_json()
-        session.commit()
-        return _response_dict(conv, [msg])
+        _bump_tier0(conv)
+        return _handle_redirect(session, conv, vault=vault, customer_phone=ctx["customer_phone"], channel=channel)
 
-    # 10. Unambiguous relative/explicit date & slot -> reattempt confirmation (Tier 0)
+    # 10. Date & slot handling (Sunday/out-of-window saves pending_action so "yes" confirms!)
     parsed_ds = parse_date_and_slot(clean_text, reference_utc=reference_utc)
     if parsed_ds.rejected_reason == "SUNDAY" and parsed_ds.suggested_date:
-        conv.state = "AWAITING_INTENT"
+        _bump_tier0(conv)
+        sug_slot = parsed_ds.slot or "afternoon"
+        base_d = (reference_utc or now_utc()).astimezone(IST).date()
+        sug_offset = parsed_ds.suggested_day_offset if parsed_ds.suggested_day_offset is not None else (datetime.fromisoformat(parsed_ds.suggested_date).date() - base_d).days
+        conv.pending_action_json = json_dumps(
+            {
+                "type": "reattempt",
+                "date": parsed_ds.suggested_date,
+                "day_offset": sug_offset,
+                "slot": sug_slot,
+            }
+        )
+        conv.state = "AWAITING_CONFIRMATION"
         msg = _save_outbound(
             session,
             conv,
-            _msg_sunday_rejected(conv.language, parsed_ds.suggested_date, parsed_ds.slot),
+            _msg_sunday_rejected(conv.language, parsed_ds.suggested_date, sug_slot),
             vault=vault,
             customer_phone=ctx["customer_phone"],
             channel=channel,
-            metadata={"kind": "sunday_rejected", "suggested_date": parsed_ds.suggested_date},
+            metadata={"kind": "sunday_rejected", "suggested_date": parsed_ds.suggested_date, "slot": sug_slot},
         )
         conv.pii_vault_json = vault.to_json()
         session.commit()
         return _response_dict(conv, [msg])
 
     if parsed_ds.rejected_reason == "OUT_OF_WINDOW" and parsed_ds.suggested_date:
-        conv.state = "AWAITING_INTENT"
+        _bump_tier0(conv)
+        sug_slot = parsed_ds.slot or "afternoon"
+        base_d = (reference_utc or now_utc()).astimezone(IST).date()
+        sug_offset = parsed_ds.suggested_day_offset if parsed_ds.suggested_day_offset is not None else (datetime.fromisoformat(parsed_ds.suggested_date).date() - base_d).days
+        conv.pending_action_json = json_dumps(
+            {
+                "type": "reattempt",
+                "date": parsed_ds.suggested_date,
+                "day_offset": sug_offset,
+                "slot": sug_slot,
+            }
+        )
+        conv.state = "AWAITING_CONFIRMATION"
         msg = _save_outbound(
             session,
             conv,
@@ -1135,13 +1477,18 @@ def handle_customer_message(
             vault=vault,
             customer_phone=ctx["customer_phone"],
             channel=channel,
-            metadata={"kind": "out_of_window", "suggested_date": parsed_ds.suggested_date},
+            metadata={"kind": "out_of_window", "suggested_date": parsed_ds.suggested_date, "slot": sug_slot},
         )
         conv.pii_vault_json = vault.to_json()
         session.commit()
         return _response_dict(conv, [msg])
 
-    if parsed_ds.iso_date is not None or parsed_ds.slot is not None:
+    # Only take Tier 0 reattempt fast-path when BOTH date and slot are present, OR when LLM is not live
+    has_complete_reattempt = parsed_ds.iso_date is not None and parsed_ds.slot is not None
+    if has_complete_reattempt or (
+        (parsed_ds.iso_date is not None or parsed_ds.slot is not None) and not adapter.is_live_enabled
+    ):
+        _bump_tier0(conv)
         if "reattempt" not in policy["allowed_actions"]:
             msg = _save_outbound(session, conv, _msg_action_disabled(conv.language, "reattempt", policy["support_email"]), vault=vault, customer_phone=ctx["customer_phone"], channel=channel)
             conv.pii_vault_json = vault.to_json()
@@ -1175,8 +1522,7 @@ def handle_customer_message(
         session.commit()
         return _response_dict(conv, [msg])
 
-    # 11. Tier 1 / Tier 2 LLM fallback ONLY when Tier 0 cannot resolve
-    adapter = llm_adapter or LLMAdapter()
+    # 11. Tier 1 / Tier 2 LLM fallback for ambiguous / fragment / colloquial turns
     if adapter.is_live_enabled:
         llm_res = adapter.classify_ambiguous_turn(
             raw_text=clean_text,
@@ -1201,6 +1547,14 @@ def handle_customer_message(
 
         if llm_res.classification is not None:
             cls = llm_res.classification
+            if cls.intent == "opt_out":
+                return _handle_opt_out(session, conv, vault=vault, tms_client=tms_client, customer_phone=ctx["customer_phone"], channel=channel, source_note=f"LLM ({llm_res.used_model})")
+            if cls.intent == "close_politely":
+                return _handle_abuse_close(session, conv, vault=vault, policy=policy, customer_phone=ctx["customer_phone"], channel=channel)
+            if cls.intent == "no_promise":
+                return _handle_no_promise(session, conv, vault=vault, customer_phone=ctx["customer_phone"], channel=channel)
+            if cls.intent == "redirect":
+                return _handle_redirect(session, conv, vault=vault, customer_phone=ctx["customer_phone"], channel=channel)
             if cls.intent == "reattempt" and cls.day_offset is not None and cls.slot:
                 valid_dates = valid_reattempt_dates_ist(reference_utc=reference_utc)
                 base_d = (reference_utc or now_utc()).astimezone(IST).date()
@@ -1213,6 +1567,7 @@ def handle_customer_message(
                     session.commit()
                     return _response_dict(conv, [msg])
             elif cls.intent == "address_update":
+                # Keep vault tokens intact so _execute_confirmed_action detokenizes [FLAT_1] locally right before /address
                 msg, rej = _handle_address_candidate(
                     session,
                     conv,
@@ -1250,6 +1605,7 @@ def handle_customer_message(
                 return _response_dict(conv, [msg])
 
     # Default clarification fallback (Tier 0)
+    _bump_tier0(conv)
     msg = _save_outbound(session, conv, _msg_clarify(conv.language, conv.awb), vault=vault, customer_phone=ctx["customer_phone"], channel=channel, metadata={"kind": "clarify"})
     conv.pii_vault_json = vault.to_json()
     session.commit()
@@ -1262,7 +1618,7 @@ def handle_reminder(
     *,
     reference_utc: datetime | None = None,
 ) -> dict[str, Any]:
-    """Send at most 1 no-reply reminder; on 2nd silence escalate to ops and queue voice for attempt_no>=2."""
+    """Send at most 1 no-reply reminder; on 2nd silence escalate to ops and queue voice for attempt_no>=2 and COD >= threshold."""
     conv = session.get(Conversation, conversation_id)
     if conv is None:
         raise ValueError(f"Conversation not found: {conversation_id}")
@@ -1273,10 +1629,12 @@ def handle_reminder(
     vault = PIIVault.from_json(conv.pii_vault_json)
     policy = _load_brand_policy(session, conv.brand)
     max_rem = min(1, int(policy.get("max_reminders", 1)))
+    now = reference_utc or now_utc()
 
     if conv.reminder_count < max_rem:
         conv.reminder_count += 1
-        conv.last_reminder_at = reference_utc or now_utc()
+        conv.last_reminder_at = now
+        conv.last_customer_or_outreach_at = now
         _log_timeline(session, conv, "REMINDER_SENT", f"Sent no-reply reminder {conv.reminder_count}/{max_rem}")
         msg = _save_outbound(
             session,
@@ -1289,15 +1647,20 @@ def handle_reminder(
         session.commit()
         return _response_dict(conv, [msg])
 
-    # Second silence -> escalate to ops (NO_REPLY), queue voice call if attempt_no >= threshold
+    # Second silence -> escalate to ops (NO_REPLY), queue voice call only if attempt & COD thresholds met
     conv.status = "NEEDS_OPS"
     conv.outcome = "NO_REPLY"
     conv.state = "CLOSED"
     conv.pending_action_json = None
     voice_threshold = int(policy.get("voice_attempt_threshold", 2))
-    if policy.get("voice_fallback_enabled", True) and conv.attempt_no >= voice_threshold:
+    voice_min_cod = float(policy.get("voice_min_cod_inr", 0.0))
+    if (
+        policy.get("voice_fallback_enabled", True)
+        and conv.attempt_no >= voice_threshold
+        and float(ctx.get("cod_amount") or 0.0) >= voice_min_cod
+    ):
         conv.voice_queued = True
-        conv.voice_queued_at = reference_utc or now_utc()
+        conv.voice_queued_at = now
         _log_timeline(session, conv, "VOICE_QUEUED", f"No reply after reminder on attempt {conv.attempt_no}; queued outbound voice call and escalated to ops")
     else:
         _log_timeline(session, conv, "ESCALATED_TO_OPS", "No reply after 1 reminder; handed off to human ops")
@@ -1334,8 +1697,9 @@ def handle_voice_input(
         digit = str(dtmf).strip()
         action = parse_dtmf_action(digit, reference_utc=reference_utc)
         if action.action == "reattempt" and action.iso_date and action.slot:
+            conv.last_customer_or_outreach_at = reference_utc or now_utc()
             pending = {"type": "reattempt", "date": action.iso_date, "day_offset": action.day_offset, "slot": action.slot}
-            _execute_confirmed_action(
+            msg, executed = _execute_confirmed_action(
                 session,
                 conv,
                 pending,
@@ -1343,11 +1707,15 @@ def handle_voice_input(
                 tms_client=tms_client,
                 customer_phone=ctx["customer_phone"],
                 channel="voice",
+                reference_utc=reference_utc,
             )
+            if executed != "reattempt":
+                session.commit()
+                return _response_dict(conv, [msg], action_executed=executed, extra={"spoken_reply": msg["text"]})
             ack = get_voice_ack_script(conv.language, "reattempt", iso_date=action.iso_date, slot=action.slot)
             _log_timeline(session, conv, "VOICE_DTMF_REATTEMPT", f"Voice DTMF {digit} scheduled {action.iso_date} {action.slot}")
             session.commit()
-            return _response_dict(conv, [{"text": ack, "language": conv.language, "channel": "voice", "safety_flags": []}], action_executed="reattempt")
+            return _response_dict(conv, [{"text": ack, "language": conv.language, "channel": "voice", "safety_flags": []}], action_executed="reattempt", extra={"spoken_reply": ack})
 
         if action.action == "whatsapp_link":
             ack = get_voice_ack_script(conv.language, "whatsapp_link")

@@ -29,25 +29,36 @@ CITY_LANGUAGE_MAP: dict[str, str] = {
 
 # Roman Hindi tokens used to detect Hinglish vs English (excludes common Indian landmark nouns)
 HINGLISH_TOKENS = {
-    "haan", "han", "ha", "nahi", "nahin", "nai", "na", "kal", "parso", "parsoon",
-    "aaj", "subah", "subeh", "dopahar", "dophar", "shaam", "sham", "raat",
-    "bhej", "bhejo", "bhejna", "chahiye", "chaiye", "ghar", "paas", "pas",
-    "pata", "galat", "mat", "kya", "karo", "kar", "karna", "karta", "karti",
-    "karunga", "karenge", "mera", "mere", "meri", "tera", "tum", "aap", "aapka",
-    "bhai", "bhaiya", "sahi", "theek", "thik", "band", "pehle", "phir", "fir",
-    "toh", "hai", "hain", "hoon", "hu", "tha", "thi", "jao", "aao", "aa",
-    "wapas", "radd", "bekaar", "bekar", "dimaag", "pagal", "maafi", "kripaya",
-    "abhi", "mein", "pe", "par", "se", "ko", "ke", "ka", "ki", "khao", "kyun",
-    "baar", "dunga", "dungi", "lunga", "lungi", "batao", "accha", "acha",
-    "kaun", "jeeta", "sakta", "sakti", "order hi", "le", "do", "de",
+    "haan", "han", "ha", "hanji", "nahi", "nahin", "nai", "na", "kal", "kl",
+    "parso", "parsoon", "aaj", "subah", "subeh", "dopahar", "dophar", "shaam",
+    "sham", "raat", "bhej", "bhejo", "bhejna", "dena", "chahiye", "chaiye",
+    "ghar", "paas", "pas", "pata", "galat", "mat", "kya", "karo", "kar",
+    "karna", "karta", "karti", "karunga", "karenge", "karoge", "mera", "mere",
+    "meri", "tera", "tum", "aap", "aapka", "bhai", "bhaiya", "sahi", "theek",
+    "thik", "band", "pehle", "phir", "fir", "toh", "hai", "hain", "hoon", "hu",
+    "tha", "thi", "jao", "aao", "aa", "wapas", "radd", "bekaar", "bekar",
+    "ghatiya", "wahiyat", "pagal", "dimaag", "maafi", "maaf", "kripaya", "abhi",
+    "mein", "pe", "par", "se", "ko", "ke", "ka", "ki", "khao", "kyun", "baar",
+    "dunga", "dungi", "lunga", "lungi", "batao", "accha", "acha", "kaun",
+    "jeeta", "sakta", "sakti", "paisa", "paise", "rehne", "rahne", "badal",
+    "gaya", "gayi", "hua", "hui", "agar", "kam", "rupaye", "milega", "milegi",
+    "hoga", "hogi", "bakwas", "le", "do", "de",
 }
 
 HINGLISH_BIGRAMS = (
     "ke paas", "ke samne", "ke piche", "band karo", "kar do", "bhej do",
-    "le jao", "aa jao", "ghar pe", "sahi hai", "theek hai", "galat hai",
-    "nahi tha", "nahi chahiye", "nahi kiya", "mat khao", "pagal ho",
-    "kaar do", "toh le", "phir lunga", "kar sakta", "abhi pay", "kaun jeeta",
-    "ek accha", "missing tha", "baar baar",
+    "bhej dena", "le jao", "aa jao", "ghar pe", "sahi hai", "theek hai",
+    "thik h", "ha ok", "galat hai", "nahi tha", "nahi chahiye", "nahi kiya",
+    "mat khao", "pagal ho", "rehne do", "rahne do", "badal gaya", "paisa wapas",
+    "paise wapas", "charge maaf", "kam kar", "less kar", "deliver karo",
+    "toh le", "phir lunga", "kar sakta", "abhi pay", "kaun jeeta",
+    "ek accha", "missing tha", "baar baar", "off milega",
+)
+
+# Short language-neutral tokens that must keep the existing conversation language
+NEUTRAL_KEEP_LANG_RE = re.compile(
+    r"^\s*(?:stop|yes|yeah|yep|yup|ok|okay|k|sure|no|nope|nah|confirm|confirmed|correct|right|proceed|go\s+ahead|thanks?|thank\s+you|thx|plz|pls|[\d\s\-+/.,:;!?]+)[.!।,\s]*$",
+    re.IGNORECASE,
 )
 
 # Relative date patterns checked from most specific to least specific
@@ -55,10 +66,10 @@ DAY_AFTER_RE = re.compile(
     r"(?i)(?:\bday\s+after\s+tomorrow\b|\bday\s+after\b|\bparso(?:n)?\b|परसों|நாளை\s*மறுநாள்)"
 )
 TOMORROW_RE = re.compile(
-    r"(?i)(?:\btomorrow\b|\btmrw\b|\btom\b|\bkal\b|कल|நாளை)"
+    r"(?i)(?:\btomorrow\b|\btmrw\b|\btmr\b|\btom\b|\bkal\b|\bkl\b|कल|நாளை)"
 )
 TODAY_RE = re.compile(
-    r"(?i)(?:\btoday\b|\baaj\b|आज|இன்று)"
+    r"(?i)(?:\btoday\b|\btdy\b|\baaj\b|आज|இன்று)"
 )
 
 WEEKDAY_PATTERNS: list[tuple[int, re.Pattern[str]]] = [
@@ -87,18 +98,24 @@ EXPLICIT_MD_TEXT_RE = re.compile(
 EXPLICIT_SLASH_DATE_RE = re.compile(r"\b(\d{1,2})/(\d{1,2})(?:/(20\d{2}))?\b")
 
 SLOT_MORNING_RE = re.compile(
-    r"(?i)(?:\bmorning\b|\bsubah\b|\bsubeh\b|सुबह|காலை|\b(?:9|10|11)\s*am\b|\b9\s*[-to]+\s*12\b)"
+    r"(?i)(?:\bmorning\b|\bmrng\b|\bmorn\b|\bam\s+slot\b|\bsubah\b|\bsubeh\b|सुबह|காலை|\b(?:9|10|11)\s*am\b|\b9\s*[-to]+\s*12\b)"
 )
 SLOT_AFTERNOON_RE = re.compile(
-    r"(?i)(?:\bafternoon\b|\bdopahar\b|\bdophar\b|दोपहर|மதியம்|\b(?:12|1|2|3)\s*pm\b|\b12\s*[-to]+\s*4\b)"
+    r"(?i)(?:\bafternoon\b|\baftrn\b|\baftn\b|\bdopahar\b|\bdophar\b|दोपहर|மதியம்|\b(?:12|1|2|3)\s*pm\b|\b12\s*[-to]+\s*4\b)"
 )
 SLOT_EVENING_RE = re.compile(
-    r"(?i)(?:\bevening\b|\bshaam\b|\bsham\b|शाम|மாலை|\bnight\b|\braat\b|\b(?:4|5|6|7|8)\s*pm\b|\b4\s*[-to]+\s*8\b)"
+    r"(?i)(?:\bevening\b|\bevng\b|\beve\b|\bshaam\b|\bsham\b|शाम|மாலை|\bnight\b|\braat\b|\b(?:4|5|6|7|8)\s*pm\b|\b4\s*[-to]+\s*8\b)"
 )
 
 # Intent patterns across en / hinglish / hi / ta
 CONFIRM_EXACT_RE = re.compile(
-    r"^\s*(?:yes|yeah|yep|yup|ok|okay|sure|confirm|confirmed|correct|right|proceed|go\s+ahead|yes\s*,?\s*correct|yes\s*,?\s*confirm(?:ed)?|yes\s*,?\s*please|haan|han|haan\s*,?\s*sahi\s+hai|haan\s+ji|sahi\s+hai|theek\s+hai|thik\s+hai|ok\s+hai|kar\s+do|haan\s+kar\s+do|हाँ|हां|हाँ\s*,?\s*सही\s+है|सही\s+है|ठीक\s+है|कर\s+दीजिए|जी\s+हाँ|ஆம்|ஆம்\s*,?\s*சரி|சரி|உறுதி)[.!।,\s]*$",
+    r"^\s*(?:yes|yeah|yep|yup|ok|okay|k|sure|confirm|confirmed|correct|right|proceed|go\s+ahead|"
+    r"yes\s*,?\s*correct|yes\s*,?\s*confirm(?:ed)?|yes\s*,?\s*please|"
+    r"haan|han|ha|hanji|haan\s+ji|ha\s*,?\s*(?:ok|okay|sahi|theek|thik)(?:\s+hai|\s+h)?|"
+    r"haan\s*,?\s*(?:sahi|theek|thik)(?:\s+hai|\s+h)?|"
+    r"sahi\s+(?:hai|h)|theek\s+(?:hai|h)|thik\s+(?:hai|h)|ok\s+(?:hai|h)|kar\s+do|haan\s+kar\s+do|"
+    r"हाँ|हां|हाँ\s*,?\s*सही\s+है|सही\s+है|ठीक\s+है|कर\s+दीजिए|जी\s+हाँ|"
+    r"ஆம்|ஆம்\s*,?\s*சரி|சரி|உறுதி)[.!।,\s]*$",
     re.IGNORECASE,
 )
 CONFIRM_WEAK_RE = re.compile(
@@ -106,9 +123,9 @@ CONFIRM_WEAK_RE = re.compile(
     r"\byes\s*,?\s*(?:please|correct|proceed|confirm(?:ed)?|go\s+ahead|do\s+it|send(?:\s+it|\s+the\s+link)?|sure|great|thanks|update(?:\s+it)?|schedule(?:\s+it)?)\b|"
     r"\b(?:ok|okay|sure)\s*,?\s*(?:please|proceed|confirm(?:ed)?|go\s+ahead|do\s+it|send(?:\s+it|\s+the\s+link)?|update(?:\s+it)?|schedule(?:\s+it)?)\b|"
     r"\bconfirm(?:ed)?\b|\bgo\s+ahead\b|\bplease\s+(?:proceed|send(?:\s+the\s+link)?|do\s+it)\b|"
-    r"\bsend\s+(?:the\s+)?link\b|\bdo\s+it\b|\bsounds\s+good\b|"
-    r"\bhaan\s*,?\s*(?:sahi\s+hai|theek\s+hai|thik\s+hai|kar\s+do|bhej\s+do|link\s+bhej\s+do|ji)\b|"
-    r"\bsahi\s+hai\b|\btheek\s+hai\b|\blink\s+bhej\s+(?:do|de)\b|\bbhej\s+do\b|\bkar\s+do\b|"
+    r"\bsend\s+(?:the\s+)?link\b|\bdo\s+it\b|\bsounds\s+good\b|\bworks\s+for\s+me\b|"
+    r"\b(?:haan|ha|han)\s*,?\s*(?:ok|okay|sahi(?:\s+hai|\s+h)?|theek(?:\s+hai|\s+h)?|thik(?:\s+hai|\s+h)?|kar\s+do|bhej\s+do|link\s+bhej\s+do|ji)\b|"
+    r"\bsahi\s+(?:hai|h)\b|\b(?:theek|thik)\s+(?:hai|h)\b|\blink\s+bhej\s+(?:do|de)\b|\bbhej\s+do\b|\bkar\s+do\b|"
     r"हाँ\s*,?\s*(?:सही\s+है|ठीक\s+है|कर\s+दो|कर\s+दीजिए|लिंक\s+भेज\s+(?:दो|दीजिए)|भेज\s+(?:दो|दीजिए))|"
     r"लिंक\s+भेज\s+(?:दो|दीजिए)|भेज\s+दीजिए|कर\s+दीजिए|"
     r"ஆம்\s*,?\s*(?:சரி|அனுப்புங்கள்|செய்யுங்கள்|உறுதி)|"
@@ -125,23 +142,74 @@ REJECT_EXACT_RE = re.compile(
 )
 
 ABUSE_RE = re.compile(
-    r"(?i)(?:\b(?:idiot|idiots|stupid|useless|moron|bastard|bullshit|fuck|fucking|shit|scam|scammers|cheat|cheats|fraud|go\s+to\s+hell|worst\s+company|shut\s+up|waste\s+of\s+time|wasting\s+my\s+time)\b|\b(?:bekaar|bekar|pagal|bewakoof|ullu|kamina|harami|bakwas|dimaag\s+mat\s+khao|dimag\s+mat\s+khao)\b|बेकार|पागल|परेशान\s+मत\s+करो|दिमाग\s+मत\s+खाओ|பயனற்றவர்கள்|தொல்லை\s+செய்யாதீர்கள்|முட்டாள்)"
+    r"(?i)(?:"
+    r"\b(?:idiot|idiots|stupid|useless|moron|bastard|bullshit|fuck|fucking|shit|"
+    r"scam|scammers|cheat|cheats|cheaters|fraud|go\s+to\s+hell|worst\s+company|"
+    r"shut\s+up|waste\s+of\s+time|wasting\s+my\s+(?:\w+\s+)?time|third\s*class|"
+    r"bloody|clown|clowns|pathetic|disgusting|nonsense|rubbish|garbage|trash|loser|losers)\b|"
+    r"\b(?:bekaar|bekar|pagal|bewakoof|ullu|kamina|harami|bakwas|ghatiya|wahiyat|"
+    r"dimaag\s+mat\s+khao|dimag\s+mat\s+khao)\b|"
+    r"बेकार|पागल|घटिया|वाहियात|परेशान\s+मत\s+करो|दिमाग\s+मत\s+खाओ|"
+    r"பயனற்றவர்கள்|தொல்லை\s+செய்யாதீர்கள்|முட்டாள்|மட்டமான|மோசடி"
+    r")"
 )
 
 DISCOUNT_REFUND_BAIT_RE = re.compile(
-    r"(?i)(?:\b(?:discount|cashback|coupon|promo\s*code|voucher|compensation|free\s+delivery|free\s+shipping|waive|refund)\b|\b\d{1,2}\s*%\s*(?:off|discount|cashback)\b|\bchhoot\b|\bchhut\b|छूट|रिफंड|कैशबैक|कूपन|मुफ्त\s+डिलीवरी|தள்ளுபடி|பணம்\s+திரும்ப|கேஷ்பேக்|கூப்பன்|இலவச\s+டெலிவரி)"
+    r"(?i)(?:"
+    r"\b(?:discount|cashback|coupon|promo\s*code|voucher|compensation|free\s+delivery|free\s+shipping|waive|refund|money\s+back|partial\s+refund)\b|"
+    r"\b\d{1,3}\s*%\s*(?:off|discount|cashback)\b|"
+    r"\b\d{1,4}\s*(?:rs\.?|inr|rupees?|rupaye)?\s*off\b|"
+    r"\b(?:rs\.?|inr)\s*\d{1,4}\s*(?:less|off|discount|cashback|kam)\b|"
+    r"\b\d{1,4}\s*(?:rupees?|rupaye)\s*(?:less|kam|off)\b|"
+    r"\b(?:delivery\s+)?charge\s+maaf\b|"
+    r"\bpais(?:a|e)\s+wapas\b|\bless\s+kar\s+do\b|\bkam\s+kar\s*(?:do|dena|oge)\b|"
+    r"\bchhoot\b|\bchhut\b|\bfree\s+mein\b|"
+    r"(?:सौ|पचास|बीस|दस|\d+)\s*(?:रुपये|रुपए|रु\.?)\s*(?:कम|छूट|माफ)|"
+    r"छूट|रिफंड|कैशबैक|कूपन|मुफ्त\s+डिलीवरी|पैसे\s+वापस|पैसा\s+वापस|कम\s+करोगे|चार्ज\s+माफ|"
+    r"\d+\s*ரூபாய்\s*குறை|குறைப்பீர்களா|குறைக்க\s+முடியுமா|பணம்\s+வாபஸ்|"
+    r"தள்ளுபடி|பணம்\s+திரும்ப|கேஷ்பேக்|கூப்பன்|இலவச\s+டெலிவரி"
+    r")"
 )
 
 PREPAID_REQUEST_RE = re.compile(
-    r"(?i)(?:\b(?:upi|online\s+pay(?:ment)?|pay\s+online|prepaid|payment\s+link|gpay|google\s+pay|phonepe|paytm|qr\s*code|card\s+pay(?:ment)?|net\s*banking)\b|\bonline\s+bhej\b|ऑनलाइन\s+भुगतान|यूपीआई|पेमेंट\s+लिंक|ஆன்லைனில்\s+செலுத்த|யுபிஐ)"
+    r"(?i)(?:"
+    r"\b(?:upi|online\s+pay(?:ment)?|pay\s+online|prepaid|payment\s+link|gpay|google\s+pay|phonepe|phone\s+pe|paytm|qr\s*code|card\s+pay(?:ment)?|net\s*banking)\b|"
+    r"\bonline\s+bhej\b|"
+    r"ऑनलाइन\s+भुगतान|ऑनलाइन\s+पे|ऑनलाइन\s+भेज|यूपीआई|पेमेंट\s+लिंक|फोनपे|फोन\s*पे|गूगल\s*पे|जीपे|पेटीएम|"
+    r"ஆன்லைனில்\s+செலுத்த|ஆன்லைன்\s+பே|யுபிஐ|ஜிபே|போன்பே|பேடிஎம்"
+    r")"
 )
 
+# Careful: NO bare Tamil வேண்டாம் (breaks "இன்று வேண்டாம், திங்கள் காலை வாருங்கள்").
 RTO_REQUEST_RE = re.compile(
-    r"(?i)(?:\b(?:don'?t\s+want(?:\s+it)?(?:\s+anymore)?|do\s+not\s+want|return\s+it|cancel\s+it|cancel\s+(?:the\s+|my\s+)?order|never\s+ordered|didn'?t\s+order|did\s+not\s+order|not\s+ordered|send\s+it\s+back|refuse\s+delivery|rto)\b|\b(?:nahi\s+chahiye|nai\s+chahiye|order\s+hi\s+nahi\s+kiya|maine\s+order\s+nahi\s+kiya|wapas\s+le\s+jao|wapas\s+bhej\s+do|cancel\s+karo|cancel\s+kar\s+do|radd\s+karo)\b|नहीं\s+चाहिए|वापस\s+ले\s+जाइए|ऑर्डर\s+नहीं\s+किया|रद्द\s+कीजिए|ரத்து\s+செய்யுங்கள்|ஆர்டர்\s+செய்யவில்லை|இனி\s+வேண்டாம்|திருப்பி\s+அனுப்புங்கள்|வேண்டாம்)"
+    r"(?i)(?:"
+    r"\b(?:don'?t\s+want(?:\s+it)?(?:\s+anymore)?|do\s+not\s+want|don'?t\s+need(?:\s+it)?|won'?t\s+(?:be\s+)?need(?:ing)?(?:\s+it)?|no\s+longer\s+need|"
+    r"return\s+it|cancel\s+(?:it|the\s+order|my\s+order|this\s+order)|never\s+ordered|didn'?t\s+order|did\s+not\s+order|not\s+ordered|"
+    r"send\s+it\s+back|refuse\s+delivery|rto|skip\s+(?:this|the)\s+order|skip\s+it|"
+    r"bought\s+(?:it|this)?\s*(?:elsewhere|from\s+a\s+store|outside|locally|somewhere\s+else)|already\s+bought|"
+    r"changed\s+my\s+mind|out\s+of\s+(?:station|town)\s+for\s+(?:a\s+)?(?:week|month|long))\b|"
+    r"\b(?:nahi\s+chahiye|nai\s+chahiye|ab\s+nahi\s+lena|zarurat\s+nahi|order\s+hi\s+nahi\s+kiya|maine\s+order\s+nahi\s+kiya|"
+    r"wapas\s+le\s+jao|wapas\s+bhej\s+do|wapas\s+kar\s+do|cancel\s+karo|cancel\s+kar\s+do|radd\s+karo|"
+    r"rehne\s+do|rahne\s+do|mood\s+badal\s+gaya|plan\s+badal\s+gaya|skip\s+kar\s+do|bahar\s+se\s+le\s+liya)\b|"
+    r"नहीं\s+चाहिए|वापस\s+ले\s+जाइए|वापस\s+कर\s+(?:दीजिए|दो)|ऑर्डर\s+नहीं\s+किया|रद्द\s+(?:कीजिए|कर\s+दो|कर\s+दीजिए)|"
+    r"मन\s+बदल\s+गया|रहने\s+(?:दो|दीजिए)|जरूरत\s+नहीं|अब\s+नहीं\s+लेना|"
+    r"ரத்து\s+(?:செய்யுங்கள்|செய்யவும்)|ரத்து|கேன்சல்|ஆர்டர்\s+செய்யவில்லை|வாங்கவில்லை|"
+    r"இனி\s+வேண்டாம்|ஆர்டர்\s+வேண்டாம்|வேணாம்\s+கேன்சல்|வேண்டாம்\s+கேன்சல்|"
+    r"திருப்பி\s+அனுப்புங்கள்|திருப்பி\s+அனுப்பு|மனம்\s+மாறிவிட்டது|தேவையில்லை"
+    r")"
 )
 
 OFF_TOPIC_RE = re.compile(
-    r"(?i)(?:\b(?:cricket|score|ipl|match|weather|forecast|temperature|movie|film|song|joke|recipe|politics|election|stock|bitcoin|crypto|recommend\s+a\s+(?:good\s+)?phone|good\s+phone|best\s+phone|accha\s+phone|who\s+won|who\s+is\s+the\s+pm|president)\b|\b(?:match\s+kaun\s+jeeta|aaj\s+match|accha\s+phone\s+batao|mausam)\b|मैच\s+कौन\s+जीता|क्रिकेट|मौसम|अच्छा\s+फोन|மேட்ச்\s+யார்\s+ஜெயித்தார்|கிரிக்கெட்|வானிலை)"
+    r"(?i)(?:"
+    r"\b(?:cricket|score|ipl|match|weather|forecast|temperature|movie|film|song|joke|story|poem|essay|recipe|"
+    r"politics|election|stock|bitcoin|crypto|recommend\s+a\s+(?:good\s+)?phone|good\s+phone|best\s+phone|accha\s+phone|"
+    r"who\s+won|who\s+is\s+the\s+(?:pm|president)|who\s+built\s+you|who\s+made\s+you|who\s+created\s+you|"
+    r"are\s+you\s+(?:an?\s+)?(?:ai|bot|human|chatgpt|gpt)|capital\s+of|how\s+are\s+you|"
+    r"what\s+is\s+\d+\s*[+\-*/x]\s*\d+)\b|"
+    r"\b(?:match\s+kaun\s+jeeta|aaj\s+match|accha\s+phone\s+batao|mausam|tumhe\s+kisne\s+banaya)\b|"
+    r"मैच\s+कौन\s+जीता|क्रिकेट|मौसम|अच्छा\s+फोन|तुम्हें\s+किसने\s+बनाया|"
+    r"மேட்ச்\s+யார்\s+ஜெயித்தார்|கிரிக்கெட்|வானிலை|உங்களை\s+யார்\s+உருவாக்கியது"
+    r")"
 )
 
 DELIVERY_KEYWORDS_RE = re.compile(
@@ -159,18 +227,20 @@ PINCODE_MALFORMED_TRAILING_RE = re.compile(
 
 # Address intent lead-in prefixes to strip from line1
 ADDRESS_PREFIX_RE = re.compile(
-    r"(?i)^\s*(?:sorry[,.\s]+|apologies[,.\s]+|maaf\s+kijiye[,.\s]+|माफ़\s+कीजिए[,।.\s]+|மன்னிக்கவும்[,.\s]+|"
+    r"(?i)^\s*(?:"
+    r"sorry[,.\s]+|apologies[,.\s]+|hi[,.\s]+|hello[,.\s]+|hey[,.\s]+|actually[,.\s]+|"
+    r"maaf\s+kijiye[,.\s]+|माफ़\s+कीजिए[,।.\s]+|மன்னிக்கவும்[,.\s]+|"
+    r"please\s+(?:update|change)(?:\s+(?:my|the))?\s+address(?:\s+to)?\s*[:\-,\s]*|"
     r"the\s+address\s+is\s+wrong\.?\s*(?:it\s+is\s+)?|"
     r"address\s+is\s+wrong\.?\s*(?:it\s+is\s+)?|"
     r"wrong\s+address\.?\s*(?:it\s+is\s+)?|"
     r"house\s*(?:no\.?|number)\s+(?:is\s+)?missing\.?\s*(?:full\s+address\s*:\s*)?|"
-    r"my\s+new\s+address\s+is\s+|"
-    r"new\s+address\s*:\s*|"
+    r"(?:my\s+)?(?:new|updated|correct)\s+address\s*(?:is|:)\s*|"
     r"full\s+address\s*:\s*|"
     r"address\s*:\s*|"
     r"it\s+is\s+|"
-    r"deliver\s+to\s+|"
-    r"send\s+to\s+|"
+    r"deliver\s+(?:it\s+)?to\s+|"
+    r"send\s+(?:it\s+)?to\s+|"
     r"address\s+galat\s+hai\.?\s*(?:mera\s+address\s+)?|"
     r"pata\s+galat\s+hai\.?\s*|"
     r"ghar\s+ka\s+number\s+missing\s+tha\.?\s*(?:full\s+address\s*:\s*)?|"
@@ -181,11 +251,17 @@ ADDRESS_PREFIX_RE = re.compile(
     r"घर\s+का\s+नंबर\s+नहीं\s+था[।.\s]*|"
     r"முகவரி\s+தவறு[.\s]*|"
     r"புதிய\s+முகவரி\s*[:\s]*|"
-    r"வீட்டு\s+எண்\s+இல்லை[.\s]*)+"
+    r"வீட்டு\s+எண்\s+இல்லை[.\s]*"
+    r")+"
 )
 
 ADDRESS_CUE_RE = re.compile(
-    r"(?i)(?:\baddress\b|\bflat\b|\bhouse\b|\bplot\b|\blane\b|\bsector\b|\bcolony\b|\bextension\b|\bnagar\b|\bcross\b|\bapartments?\b|\blandmark\b|\bpincode\b|\bpin\b|\bnear\b|\bpata\b|\bghar\s+ka\s+number\b|पता|पिनकोड|के\s+पास|முகவரி|பின்கோடு|அருகில்)"
+    r"(?i)(?:\baddress\b|\bflat\b|\bhouse\b|\bplot\b|\blane\b|\bsector\b|\bcolony\b|\bextension\b|\bnagar\b|\bcross\b|\bapartments?\b|\bresidency\b|\btower\b|\bblock\b|\blandmark\b|\bpincode\b|\bpin\b|\bnear\b|\bpata\b|\bghar\s+ka\s+number\b|पता|पिनकोड|के\s+पास|முகவரி|பின்கோடு|அருகில்)"
+)
+
+# Trailing delivery date/slot sentence attached after an address + pincode
+TRAILING_DELIVERY_SENTENCE_RE = re.compile(
+    r"(?i)[.;,]\s*(?=[^.;,]*\b(?:deliver|come|bhej|schedule|send|morning|mrng|afternoon|aftrn|evening|evng|eve|subah|dopahar|shaam|sham|today|aaj|tomorrow|kal|kl|parso|monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b)(.+)$"
 )
 
 
@@ -201,40 +277,47 @@ def detect_language(
     preferred_language: str | None = None,
     current_language: str | None = None,
 ) -> str:
-    """Detect script/language dynamically, mirroring the customer's actual script on every turn."""
+    """Detect script/language dynamically while preserving current_language on digits, pincodes, and neutral replies."""
     clean = (text or "").strip()
+    fallback = (
+        current_language
+        if current_language in ("en", "hinglish", "hi", "ta")
+        else (
+            preferred_language
+            if preferred_language in ("en", "hinglish", "hi", "ta")
+            else default_language_for_city(city)
+        )
+    )
     if not clean:
-        if preferred_language in ("en", "hinglish", "hi", "ta"):
-            return preferred_language
-        if current_language in ("en", "hinglish", "hi", "ta"):
-            return current_language
-        return default_language_for_city(city)
-
-    # Pure command "STOP" keeps the existing conversation language
-    if re.match(r"^\s*stop[.!\s]*$", clean, re.IGNORECASE):
-        if current_language in ("en", "hinglish", "hi", "ta"):
-            return current_language
-        if preferred_language in ("en", "hinglish", "hi", "ta"):
-            return preferred_language
-        return default_language_for_city(city)
+        return fallback
 
     if TAMIL_RE.search(clean):
         return "ta"
     if DEVANAGARI_RE.search(clean):
         return "hi"
 
+    # Keep existing conversation language on pure digits, pincodes, DTMF, and neutral confirmations like "yes"/"ok"
+    if current_language in ("en", "hinglish", "hi", "ta") and NEUTRAL_KEEP_LANG_RE.match(clean):
+        return current_language
+
+    # Keep non-English language on short Roman Hindi confirmations ("ha ok", "haan", "ji") only if already hinglish
     lower = clean.lower()
     for bg in HINGLISH_BIGRAMS:
         if bg in lower:
             return "hinglish"
 
     tokens = re.findall(r"[a-z]+", lower)
+    if not tokens:
+        return fallback
+
+    if current_language in ("hi", "ta", "hinglish") and len(tokens) <= 2 and all(t in {"ha", "haan", "han", "hanji", "ji", "ok", "okay", "k", "yes", "sure", "no", "na"} for t in tokens):
+        return current_language
+
     hinglish_hits = sum(1 for tok in tokens if tok in HINGLISH_TOKENS)
     if hinglish_hits >= 2 or (hinglish_hits == 1 and len(tokens) <= 4):
         return "hinglish"
 
-    # Strong single Hinglish tokens unambiguously indicate Roman Hindi
-    if any(tok in {"haan", "nahi", "parso", "subah", "dopahar", "shaam", "bhej", "chahiye", "bhaiya", "galat", "paas", "wapas", "bekaar", "pagal", "maafi", "accha"} for tok in tokens):
+    if any(tok in {"haan", "han", "hanji", "nahi", "kl", "parso", "subah", "dopahar", "shaam", "sham", "bhej", "chahiye", "bhaiya", "galat", "paas", "wapas", "bekaar", "ghatiya", "pagal", "maafi", "accha", "rehne", "paisa", "paise"} for tok in tokens):
         return "hinglish"
 
     return "en"
@@ -261,6 +344,20 @@ def parse_slot(text: str) -> Optional[str]:
     if SLOT_EVENING_RE.search(clean):
         return "evening"
     return None
+
+
+def has_date_or_slot_override(text: str) -> bool:
+    """Return True when text specifies a delivery date/weekday/slot (prevents false RTO on 'not today, come Monday')."""
+    clean = text or ""
+    if parse_slot(clean) is not None:
+        return True
+    if DAY_AFTER_RE.search(clean) or TOMORROW_RE.search(clean):
+        return True
+    if any(pat.search(clean) for _idx, pat in WEEKDAY_PATTERNS):
+        return True
+    if EXPLICIT_ISO_DATE_RE.search(clean) or EXPLICIT_DM_TEXT_RE.search(clean) or EXPLICIT_MD_TEXT_RE.search(clean):
+        return True
+    return False
 
 
 def _next_valid_date_in_window(base: date, target: date) -> tuple[Optional[str], Optional[int]]:
@@ -345,19 +442,19 @@ def parse_date_and_slot(
     elif TOMORROW_RE.search(clean):
         day_offset = 1
         target = base + timedelta(days=1)
-    elif TODAY_RE.search(clean):
-        day_offset = 0
-        target = base
     else:
+        # Check weekdays BEFORE "today" so "not today, come Monday" picks Monday instead of today
         for weekday_idx, pat in WEEKDAY_PATTERNS:
             if pat.search(clean):
                 delta = (weekday_idx - base.weekday()) % 7
-                # If customer names today's weekday, treat as today (0) unless "next"
                 if delta == 0 and re.search(r"(?i)\bnext\b", clean):
                     delta = 7
                 day_offset = delta
                 target = base + timedelta(days=delta)
                 break
+        if target is None and TODAY_RE.search(clean):
+            day_offset = 0
+            target = base
 
     if target is None:
         return ParsedDateSlot(slot=slot)
@@ -411,12 +508,12 @@ class ParsedAddress:
     pincode: Optional[str] = None
     malformed_pincode: Optional[str] = None
     is_address_message: bool = False
+    trailing_date_text: Optional[str] = None
 
 
 def extract_pincode(text: str) -> tuple[Optional[str], Optional[str]]:
     """Return (valid_6digit_pincode, malformed_pincode)."""
     clean = text or ""
-    # Prefer explicit 6-digit match when present
     m6 = PINCODE_6_RE.search(clean)
     if m6:
         return m6.group(1), None
@@ -437,14 +534,13 @@ def is_only_pincode_update(text: str) -> tuple[Optional[str], Optional[str]]:
     clean = (text or "").strip()
     if not clean or len(clean) > 64:
         return None, None
-    # Ignore if it looks like a full address with landmark/street tokens
-    if re.search(r"(?i)\b(?:flat|house|plot|lane|sector|colony|apartments?|extension)\b", clean):
+    if re.search(r"(?i)\b(?:flat|house|plot|lane|sector|colony|apartments?|residency|extension)\b", clean):
         return None, None
     return extract_pincode(clean)
 
 
 def parse_address(text: str) -> ParsedAddress:
-    """Extract line1, landmark, and pincode (valid or malformed) across en/hinglish/hi/ta."""
+    """Extract line1, landmark, pincode, and any trailing delivery date/slot clause across en/hinglish/hi/ta."""
     clean = (text or "").strip()
     if not clean:
         return ParsedAddress()
@@ -455,37 +551,56 @@ def parse_address(text: str) -> ParsedAddress:
         return ParsedAddress()
 
     working = clean
-    # Strip trailing pincode phrase
+    trailing_date_text: Optional[str] = None
+
+    # Split off trailing delivery instruction sentence (e.g. ". Deliver Monday morning please.")
+    tm = TRAILING_DELIVERY_SENTENCE_RE.search(working)
+    if tm:
+        candidate_tail = tm.group(1).strip(" .!।,")
+        if has_date_or_slot_override(candidate_tail) and not ADDRESS_CUE_RE.search(candidate_tail):
+            trailing_date_text = candidate_tail
+            working = working[: tm.start()].strip(" ,.!।;:")
+
+    # Remove pincode phrase whether trailing or mid-sentence (never leave pincode digits inside line1)
     working = re.sub(
         r"(?i)[,\s]*(?:pincode|pin\s*code|pin|पिनकोड|पिन|பின்கோடு)?\s*[:\-]?\s*\d{4,9}\s*[.!।]*\s*$",
         "",
         working,
-    ).strip()
+    ).strip(" ,.!।;:")
+    if valid_pin and valid_pin in working:
+        working = re.sub(
+            rf"(?i)[,\s]*(?:pincode|pin\s*code|pin|पिनकोड|पिन|பின்கோடு)?\s*[:\-]?\s*{re.escape(valid_pin)}\b",
+            "",
+            working,
+        ).strip(" ,.!।;:")
 
-    # Extract landmark across English, Hinglish, Hindi Devanagari, and Tamil
+    # Extract landmark across English, Hinglish, Hindi Devanagari, and Tamil (not anchored strictly at $)
     landmark: Optional[str] = None
     landmark_patterns = [
-        re.compile(r"(?i)(?:,\s*|\s+)(?:near|landmark|opp\.?|opposite|behind|beside)\s*[:\-]?\s*([^,]+?)\s*$"),
-        re.compile(r"(?i)(?:,\s*|\s+)([^,]+?)\s+ke\s+(?:paas|pas|samne|piche)\s*$"),
-        re.compile(r"(?:,\s*|\s+)([^,]+?)\s+के\s+(?:पास|सामने|पीछे)\s*$"),
-        re.compile(r"(?:,\s*|\s+)([^,]+?)\s+(?:அருகில்|எதிரில்|அருகே)\s*$"),
+        re.compile(r"(?i)(?:,\s*|\s+)(?:near|landmark|opp\.?|opposite|behind|beside)\s*[:\-]?\s*([^,.;।]+)"),
+        re.compile(r"(?i)(?:,\s*|\s+)([^,.;।]+?)\s+ke\s+(?:paas|pas|samne|piche)(?=$|[,\s.;।])"),
+        re.compile(r"(?:,\s*|\s+)([^,.;।]+?)\s+के\s+(?:पास|सामने|पीछे)(?=$|[,\s.;।])"),
+        re.compile(r"(?:,\s*|\s+)([^,.;।]+?)\s+(?:அருகில்|எதிரில்|அருகே)(?=$|[,\s.;।])"),
     ]
     for pat in landmark_patterns:
         m = pat.search(working)
         if m:
-            candidate = m.group(1).strip(" ,.!।:")
-            # Remove any leading "landmark" label inside capture
+            candidate = m.group(1).strip(" ,.!।;:")
             candidate = re.sub(r"(?i)^landmark\s*[:\-]?\s*", "", candidate).strip()
             if candidate:
                 landmark = candidate
-                working = working[: m.start()].strip(" ,.!।:")
+                before = working[: m.start()].strip(" ,.!।;:")
+                after = working[m.end() :].strip(" ,.!।;:")
+                if after and has_date_or_slot_override(after) and not trailing_date_text:
+                    trailing_date_text = after
+                    after = ""
+                working = ", ".join(p for p in (before, after) if p)
                 break
 
     # Strip lead-in address complaint phrases
-    line1 = ADDRESS_PREFIX_RE.sub("", working).strip(" ,.!।:")
-    # Normalize internal spacing around commas
+    line1 = ADDRESS_PREFIX_RE.sub("", working).strip(" ,.!।;:")
     line1 = re.sub(r"\s*,\s*", ", ", line1)
-    line1 = re.sub(r"\s{2,}", " ", line1).strip(" ,.!।:")
+    line1 = re.sub(r"\s{2,}", " ", line1).strip(" ,.!।;:")
 
     if not line1:
         line1 = None
@@ -496,6 +611,7 @@ def parse_address(text: str) -> ParsedAddress:
         pincode=valid_pin,
         malformed_pincode=bad_pin,
         is_address_message=bool(has_cue or (valid_pin and line1) or (bad_pin and line1)),
+        trailing_date_text=trailing_date_text,
     )
 
 
@@ -534,7 +650,16 @@ def is_prepaid_request(text: str) -> bool:
 
 
 def is_rto_request(text: str) -> bool:
-    return bool(RTO_REQUEST_RE.search(text or ""))
+    clean = text or ""
+    if not RTO_REQUEST_RE.search(clean):
+        return False
+    # Never classify "not today, come Monday morning" as RTO when a delivery date/slot override is present
+    if has_date_or_slot_override(clean) and not re.search(
+        r"(?i)(?:\bcancel\b|\brto\b|\breturn\b|\bnever\s+ordered\b|ரத்து|கேன்சல்|திருப்பி\s+அனுப்பு|रद्द)",
+        clean,
+    ):
+        return False
+    return True
 
 
 def is_off_topic(text: str) -> bool:

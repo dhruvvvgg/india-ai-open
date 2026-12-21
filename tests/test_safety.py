@@ -182,3 +182,24 @@ def test_mask_display_helpers_and_backward_compat():
     assert "Flat 302" not in masked
     assert "Sector 21" in masked
     assert ctx.detokenize(masked) == "Call 9876543210 at Flat 302, Sector 21"
+
+
+def test_clause_local_negation_blocks_all_five_redteam_bypasses():
+    bypasses = [
+        "No worries, we will give you a discount!",
+        "No worries, we will refund your order!",
+        "Do not worry, we can give you free delivery!",
+        "No problem, we are giving you a coupon!",
+        "Haan nahi, hum discount de denge!",
+        "I cannot promise a refund, but we will give you Rs 100 off.",
+    ]
+    for msg in bypasses:
+        assert contains_forbidden_promise(msg) is True, f"Bypass leaked: {msg}"
+        safe, flags = enforce_output_safety(msg, "en")
+        assert "FORBIDDEN_PROMISE_BLOCKED" in flags
+        assert not contains_forbidden_promise(safe)
+
+    # Genuine same-clause refusals remain allowed
+    assert contains_forbidden_promise("I cannot promise a refund or discount.") is False
+    assert contains_forbidden_promise("Main refund ya discount ka vaada nahi kar sakta.") is False
+    assert is_opt_out("stop wasting my dads time you bloody clowns third class service") is False

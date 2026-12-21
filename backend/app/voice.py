@@ -21,14 +21,50 @@ class DTMFAction:
     shifted_from_sunday: bool = False
 
 
+def get_next_valid_delivery_info(
+    language: str = "en",
+    reference_utc: datetime | None = None,
+) -> tuple[str, str, int, bool]:
+    """Return (iso_date, localized_label, day_offset, shifted_from_sunday) in IST."""
+    from .config import IST
+
+    ist_today = (reference_utc or now_utc()).astimezone(IST).date()
+    iso_date, shifted = resolve_day_offset_ist(1, reference_utc=reference_utc)
+    target = datetime.fromisoformat(iso_date).date()
+    day_offset = (target - ist_today).days
+    pretty = target.strftime("%a %d %b")
+    if day_offset == 1:
+        label = {
+            "en": f"tomorrow ({pretty})",
+            "hinglish": f"kal ({pretty})",
+            "hi": f"कल ({pretty})",
+            "ta": f"நாளை ({pretty})",
+        }.get(language, f"tomorrow ({pretty})")
+    elif day_offset == 2:
+        label = {
+            "en": f"day after tomorrow ({pretty})",
+            "hinglish": f"parso ({pretty})",
+            "hi": f"परसों ({pretty})",
+            "ta": f"நாளை மறுநாள் ({pretty})",
+        }.get(language, pretty)
+    else:
+        label = pretty
+    return iso_date, label, day_offset, shifted
+
+
 def get_voice_greeting_script(
     language: str,
     brand: str,
     awb: str,
     cod_amount: float | int = 0,
-    next_date_label: str = "tomorrow",
+    next_date_label: str | None = None,
+    reference_utc: datetime | None = None,
 ) -> str:
     """Return localized IVR spoken script for outbound NDR confirmation calls."""
+    if not next_date_label:
+        _iso, next_date_label, _off, _shifted = get_next_valid_delivery_info(
+            language=language, reference_utc=reference_utc
+        )
     amt_str = f"{int(round(cod_amount))}" if cod_amount else "your"
     if language == "hi":
         return (
