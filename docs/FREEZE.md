@@ -31,16 +31,18 @@ Status: Frozen after red-team audit remediation, full `make verify`, and 9/9 liv
 | Rem-Web | `efeb3c1` | Backend-aligned status filter, unmasked manual address guard, IST date picker, Voice modal fixes, fixed RTO calculator, stricter E2E |
 | Rem-QA | `e452ebd` | Expanded live TMS sandbox verification (9/9 scenarios) |
 
-## Post-Remediation Verification Snapshot
+## Post-Remediation & Phase 6 Verification Snapshot
 - **`make verify`:** Exit 0 (auto-started uvicorn on `127.0.0.1:8765`, cleanly torn down).
-- **Backend, adversarial & chaos tests (`pytest -v`):** **95/95 passed, 0 failed, 0 skipped (21.76s)**.
+- **Backend, adversarial & chaos tests (`pytest -v`):** **97/97 passed, 0 failed, 0 skipped**.
 - **Unseen adversarial suite (`tests/test_adversarial_eval.py`):** **25/25 (100.0%)** (up from 6/25 pre-remediation).
-- **300-conversation deterministic eval (`eval/run_eval.py --mode deterministic`):** **300/300 (100.00%)**, `11/11` pincode rejections, `118/118` (100.00%) script fidelity, `0` safety violations, `$0.000000` measured LLM spend.
+- **300-conversation deterministic & live eval (`eval/run_eval.py`):** **300/300 (100.00%)**, `11/11` pincode rejections, `118/118` (100.00%) script fidelity, `0` safety violations, `499/499` Tier 0 turns (`$0.000000`).
+- **15-case messy blind holdout (live OpenAI, USD/INR = 92.59):** `gpt-6.2-sol` **15/15** (`$0.012394` / INR `1.1476`, 3,066 ms median LLM); `gpt-6-luna` **15/15** (`$0.001189` / INR `0.1101`, 2,236 ms median LLM); 0 safety violations; total session spend `$0.032049` (INR `2.97`) vs `$1.80` cap.
 - **Live TMS sandbox (`RUN_LIVE_TMS=1 python3 tests/test_live_sandbox.py`):** **9/9 scenarios passed** against `https://d2fx6o52qv8n2b.cloudfront.net`.
-- **Playwright E2E (`CHROMIUM_PATH=/usr/bin/google-chrome`):** **12/12 passed (41.7s)** across desktop (`1440x900`) and mobile (`390x844`), zero console/page errors, zero 404s.
+- **Playwright E2E (`CHROMIUM_PATH=/usr/bin/google-chrome`):** **12/12 passed** across desktop (`1440x900`) and mobile (`390x844`), zero console/page errors, zero 404s.
 - **Hygiene & audit (`scripts/audit_numbers.py`):** `AUDIT PASSED`, eval mirror byte-identical, zero em/en dashes, zero tracked raw/secret/DB/tsbuildinfo files, zero AI attribution in git commits.
 
 ## Known Non-Blocking Notes
-- Live OpenAI API benchmark (`eval/run_eval.py --mode live`) is pending an `OPENAI_API_KEY`; deterministic mode runs cleanly at INR 0.00 LLM cost.
-- Raw pilot pack stays local in gitignored `data/raw/pack/`; `eval/sample_conversations.jsonl` and `eval/adversarial_cases.jsonl` are tracked for reproducible verification.
-- Untracked audit notes (`docs/REDTEAM_AUDIT.md`) are intentionally left untouched in the working tree.
+- Neon Postgres smoke test is skipped locally until `DATABASE_URL` is provisioned during deployment (driver normalization and `NullPool` covered by `tests/test_db_url.py`).
+- Raw pilot pack stays local in gitignored `data/raw/pack/`; `eval/sample_conversations.jsonl`, `eval/adversarial_cases.jsonl`, and `eval/blind_holdout_cases.jsonl` are tracked for reproducible verification.
+- Red-team audit summary is tracked in `docs/CRITIQUE_RESPONSE.md`.
+- Switch GitHub repository visibility from private to public before final submission.

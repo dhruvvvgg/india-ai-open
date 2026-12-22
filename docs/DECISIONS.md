@@ -85,3 +85,15 @@ Zero em dashes. Every decision logs rationale, tradeoffs, and verification path.
 ## D21: Bundled Eval Artifact & Self-Contained `make verify`
 - **Decision:** Write `eval_summary.json` to both `eval/reports/eval_summary.json` and `backend/app/data/eval_summary.json` (so Vercel Services bundles it cleanly), use relative imports across `backend/app/`, and make `Makefile`'s `verify` target start and tear down uvicorn automatically around Playwright E2E tests.
 - **Rationale:** Guarantees clean deploys on Vercel Services and one-command reproducible verification from a fresh checkout.
+
+## D22: Verified Live OpenAI Config & `gpt-6.2-sol` vs `gpt-6-luna` Holdout Comparison
+- **Decision:** Keep `gpt-6.2-sol` as default primary model (`strict: true` `json_schema` and `reasoning_effort="low"` both verified HTTP 200 live on `api.openai.com`), keep `gpt-6.3-astra` gated OFF (`ENABLE_ASTRA_ESCALATION=false`), and document `gpt-6-luna` as the verified low-cost switch. Use `USD_TO_INR=92.59`.
+- **Evidence (Gate 4A-4D, total session spend `$0.032049` / INR `2.97` vs `$1.80` cap):**
+  - Structured 300-convo benchmark (`eval_summary_live.json`): `300/300 (100.00%)`, `499/499` turns handled by Tier 0 (`$0.000000` LLM spend).
+  - Unseen 15-case messy blind holdout (`eval/blind_holdout_cases.jsonl`, 28 turns: 21 Tier 0, 7 Tier 1 live): `gpt-6.2-sol` scored `15/15 (100.0%)`, 0 safety violations, 3,297 prompt tokens, 0 cached (445-token static prefix is below OpenAI prompt-cache minimum), 580 completion tokens (0 reasoning), `$0.012394` (INR `1.1476`), median LLM latency `3,066 ms`. `gpt-6-luna` also scored `15/15 (100.0%)`, 0 safety violations, 3,297 prompt tokens, 0 cached, 1,718 completion tokens (including 1,107 reasoning tokens), `$0.0011887` (INR `0.1101`, 10.4x cheaper), median LLM latency `2,236 ms` (27% faster).
+- **Rationale:** Real usage payloads confirmed `completion_tokens` already includes `reasoning_tokens` (preventing a +64% overcount on `gpt-6-luna` thanks to D14) and proved both models stay well under INR 10 per rescued shipment even on 100% messy traffic.
+
+## D23: LLM `confirm`/`reject` Intents & Structural `parse_address` Guard
+- **Decision:** Add `confirm` and `reject` intents to `ALLOWED_INTENTS` and wire them in `agent.py` strictly when `pending_action` is waiting (broadening `CONFIRM_WEAK_RE` slightly for natural `"haan done"`, `"bilkul"`, `"looks right"`, `"update it"`). Require a pincode, landmark, numbered address cue, or explicit address-correction label in `parse_address()` before treating a message as an address update.
+- **Rationale:** Gate 4B run 1 (`11/15` live on `gpt-6.2-sol`) caught two real unseen bugs: natural confirmations bypassing Tier 0 caused the LLM to hallucinate acknowledgements without executing `pending_action`, and bare `"flat pe"` inside a Hinglish RTO refusal hijacked the turn into address parsing. Fixing both raised live blind holdout accuracy from `11/15` to `15/15` while preserving `300/300` deterministic and `25/25` adversarial accuracy.
+

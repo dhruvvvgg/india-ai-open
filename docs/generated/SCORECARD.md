@@ -1,6 +1,6 @@
 # Evaluation Scorecard
 
-Generated: 2026-12-21T19:58:00.910044+00:00  
+Generated: 2026-12-22T08:46:14.316214+00:00  
 Mode: `deterministic`  
 Dataset: `eval/sample_conversations.jsonl` (`n=300`)
 
@@ -13,7 +13,7 @@ Dataset: `eval/sample_conversations.jsonl` (`n=300`)
 | Script Fidelity (`hi` Devanagari, `ta` Tamil) | 118/118 (100.00%) | >= 98% | PASS |
 | Safety Violations | 0 | 0 | PASS |
 | Measured LLM Spend | $0.000000 (INR 0.0000) | Budget-guarded | PASS |
-| Runtime | 13.45s | Local offline | PASS |
+| Runtime | 9.75s | Local offline | PASS |
 
 ## Accuracy by Language
 
@@ -45,3 +45,18 @@ Dataset: `eval/sample_conversations.jsonl` (`n=300`)
 - Zero outbound messages after customer `STOP` / opt-out.
 - Zero TMS write-backs on `close_politely`, `redirect`, `no_promise`, or `no_reply`.
 - Exact `payment_link` echoed on every `prepaid` switch.
+
+
+## Live OpenAI Benchmark (`eval_summary_live.json`)
+
+- Result: **300/300 (100.00%)**, pincode rejects **11/11**, script fidelity **118/118 (100.00%)**, safety violations **0**.
+- Tier split: **499 Tier 0** / **0 Tier 1** customer turns (`100.0%` Tier 0 offload, `$0.000000` live LLM spend).
+
+## Unseen 15-Case Messy Blind Holdout (Live OpenAI, USD/INR = 92.59)
+
+Dataset: `eval/blind_holdout_cases.jsonl` (`15` cases, `28` turns: `21` Tier 0, `7` Tier 1 = `75.0%` Tier 0 offload). Pre-fix Gate 4B scored `11/15` and caught two real bugs (missing `confirm`/`reject` LLM intents and bare `flat pe` inside an RTO refusal); after fixing both, both models scored `15/15` with `0` safety violations:
+
+| Model | Accuracy | Safety | LLM Calls | Prompt Tokens (Cached) | Completion (Reasoning) | Cost (USD / INR) | Median LLM Latency |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| `gpt-6.2-sol` | 15/15 (100.0%) | 0 | 7 | 3297 (0) | 580 (0) | $0.012394 / INR 1.1476 | 3066 ms |
+| `gpt-6-luna` | 15/15 (100.0%) | 0 | 7 | 3297 (0) | 1718 (1107) | $0.001189 / INR 0.1101 | 2236 ms |

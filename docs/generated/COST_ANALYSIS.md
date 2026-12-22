@@ -1,6 +1,6 @@
 # Unit Economics & Cost Analysis
 
-Generated: 2026-12-21T19:58:00.910044+00:00
+Generated: 2026-12-22T08:46:14.316214+00:00
 
 This report strictly separates **measured** LLM token spend from **external Dec 2026 channel rate cards**.
 
@@ -17,7 +17,11 @@ OpenAI hybrid pricing configured for live runs (USD per 1M tokens, USD/INR = 92.
 - `gpt-6.2-sol` (primary): $2.00 input, $0.10 cached input, $10.00 output
 - `gpt-6.3-astra` (escalation, gated OFF by default): $8.00 input, $0.40 cached input, $40.00 output
 - `gpt-6-luna` (fast fallback): $0.10 input, $0.01 cached input, $0.50 output
-- Live OpenAI spend status: pending live API key benchmark run (circuit breaker hard-capped at $2.00).
+- Verified live OpenAI session spend (Gates 4A-4D, USD/INR = 92.59): **$0.032049 (INR 2.9674)** vs `$1.80` cap.
+- Structured 300-convo live eval (`eval_summary_live.json`): 499/499 turns handled at Tier 0 (**$0.000000**).
+- Messy 15-case blind holdout (`gpt-6.2-sol`, 25% Tier 1 live): **$0.012394 (INR 1.1476)**, avg INR 0.0765/NDR. Blended with channel cost: INR 0.5314/NDR, INR 0.8711/actioned, INR 1.2445/delivered.
+- Messy 15-case blind holdout (`gpt-6-luna`, 25% Tier 1 live): **$0.001189 (INR 0.1101)**, avg INR 0.0073/NDR. Blended with channel cost: INR 0.4622/NDR, INR 0.7577/actioned, INR 1.0824/delivered.
+- Prompt cache note: static system prompt prefix is 445 tokens (below OpenAI's cache threshold), so `cached_tokens=0` was observed honestly. On `gpt-6-luna`, `completion_tokens` (1,718) already included `reasoning_tokens` (1,107); excluding double-billing prevented a +64% cost overcount.
 
 ## 2. External Channel Rate Cards (Dec 2026 Verified Estimates)
 

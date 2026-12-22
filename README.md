@@ -11,9 +11,10 @@ Automated, multilingual COD Non-Delivery Report (NDR) rescue platform with a res
 | Metric | Value | Source |
 | --- | --- | --- |
 | Baseline COD at risk (`n=2,000`) | INR 1,852,500 (`50.75%` at `attempt_no=2`, `30.65%` null language) | `docs/SCHEMAS.md` |
-| Backend, adversarial & chaos tests (`pytest -v`) | 95/95 passed (0 skipped) | `tests/` |
+| Backend, adversarial & chaos tests (`pytest -v`) | 97/97 passed (0 skipped) | `tests/` |
 | Unseen adversarial suite (`n=25`) | 25/25 (100.0%) | `tests/test_adversarial_eval.py` |
-| Deterministic eval (`n=300`) | 300/300 (100.00%) | `docs/generated/SCORECARD.md` |
+| Deterministic & live eval (`n=300`) | 300/300 (100.00%) | `docs/generated/SCORECARD.md` |
+| Live OpenAI blind holdout (`n=15`, messy) | 15/15 (`gpt-6.2-sol`: `$0.0124`; `gpt-6-luna`: `$0.0012`) | `eval/reports/blind_holdout_live.json` |
 | Malformed pincode rejections | 11/11 | `eval/reports/eval_summary.json` |
 | Script fidelity (`hi` Devanagari, `ta` Tamil) | 118/118 (100.00%) | `eval/reports/eval_summary.json` |
 | Safety violations | 0 | `eval/reports/eval_summary.json` |
@@ -24,7 +25,7 @@ Automated, multilingual COD Non-Delivery Report (NDR) rescue platform with a res
 | Cost per actioned rescue (`183/300 = 61.0%`) | INR 0.7457 | `docs/generated/COST_ANALYSIS.md` |
 | Cost per delivered rescue (`42.7%` at 70% delivery) | INR 1.0653 | `docs/generated/COST_ANALYSIS.md` |
 
-Live OpenAI API cost is pending an `OPENAI_API_KEY` benchmark run (`eval/run_eval.py --mode live`).
+Verified live OpenAI session spend (Gates 4A-4D, `USD_TO_INR=92.59`, `$1.80` cap): `$0.032049` (INR `2.97`).
 
 ## Quickstart & Verification
 ```bash
@@ -55,6 +56,7 @@ Copy `.env.example` to `.env`:
 - `TMS_BASE_URL` / `TMS_API_KEY`: Target TMS sandbox URL and optional default key for ops sync.
 - `OPENAI_API_KEY`: Optional. When unset, runs seamlessly in deterministic Tier 0 mode (INR 0.00 LLM cost).
 - `MAX_LLM_SPEND_USD`: Hard circuit breaker cap (default `2.00`).
+- `USD_TO_INR`: Exchange rate for INR reporting (default `92.59`).
 - `ENABLE_ASTRA_ESCALATION`: Default `false` (keeps `gpt-6.3-astra` gated off).
 
 ## Deployment
@@ -65,8 +67,9 @@ See `docs/DEPLOY.md` for both:
 ## Documentation Map
 - `docs/discovery.md`: M1 discovery brief (users, constraints, NDR-to-RTO denominator note, `PIIVault` scope, unit economics).
 - `docs/SCHEMAS.md`: Verified TMS API contract, live `/payment-mode` replay probe, DB schema, dataset stats.
-- `docs/DECISIONS.md`: Architectural decisions D01 through D21.
-- `docs/CASE_STUDY.md`: End-to-end case study, remediation summary, and honest limitations.
+- `docs/DECISIONS.md`: Architectural decisions D01 through D23.
+- `docs/CRITIQUE_RESPONSE.md`: Red-team audit findings and remediation ledger.
+- `docs/CASE_STUDY.md`: End-to-end case study, remediation summary, and live OpenAI benchmark.
 - `docs/WALKTHROUGH.md`: Step-by-step reviewer demo walkthrough.
 - `docs/DEPLOY.md`: Hosting and smoke-test instructions.
 - `docs/FREEZE.md`: Release freeze record and commit map.

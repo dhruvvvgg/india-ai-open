@@ -19,20 +19,21 @@ The platform combines a deterministic multilingual state machine and safety laye
 ## 3. Verified Post-Remediation Results
 A thorough read-only red-team audit uncovered template overfitting on unseen colloquial phrasing (`6/25` true pass rate initially), reasoning-token double-billing (+21.5%), Tamil bare-word RTO misclassification, cross-tenant `NDREvent` collisions, clause-negation safety bypasses, and frontend filter/calculator bugs. Every item was fixed, regression-tested, and re-verified end to end:
 
-- **Backend, adversarial & chaos tests (`pytest -v`):** **95/95 passed, 0 failed, 0 skipped (21.76s)** via `make verify`. Includes stateful fault-injecting TMS lost-response reconciliation across all 5 actions, concurrent 2-tenant isolation, Neon/asyncpg URL normalization, non-double-billed `$0.00186` cost math, clause-scoped safety bypass tests, and TwiML `<Gather>` tests.
+- **Backend, adversarial & chaos tests (`pytest -v`):** **97/97 passed, 0 failed, 0 skipped** via `make verify`. Includes stateful fault-injecting TMS lost-response reconciliation across all 5 actions, concurrent 2-tenant isolation, Neon/asyncpg URL normalization, non-double-billed `$0.00186` cost math, spend-cap Tier 0 HTTP 200 fallback, LLM `confirm`/`reject` intents, clause-scoped safety bypass tests, and TwiML `<Gather>` tests.
 - **25-case unseen adversarial suite (`tests/test_adversarial_eval.py`):** **25/25 (100.0%)** with strict assertions (clean `line1`, extracted `landmark`, exact `pincode`, script preservation, zero false Tamil RTOs, Sat Dec 26 Sunday reject + `"yes"` confirming Mon Dec 28, zero safety violations).
-- **300-conversation deterministic eval (`eval/run_eval.py --mode deterministic`):** **300/300 (100.00%)** overall accuracy, **11/11** malformed pincode rejections, **118/118 (100.00%)** Devanagari/Tamil script fidelity, **0** safety violations, **$0.000000** measured LLM spend. Ablation confirms removing the pre-write pincode guard drops accuracy to 96.33% (`0/11` rejections).
+- **300-conversation deterministic & live evals (`eval/run_eval.py`):** **300/300 (100.00%)** overall accuracy, **11/11** malformed pincode rejections, **118/118 (100.00%)** Devanagari/Tamil script fidelity, **0** safety violations, **499/499** structured turns handled on Tier 0 (**$0.000000** measured LLM spend). Ablation confirms removing the pre-write pincode guard drops accuracy to 96.33% (`0/11` rejections).
+- **15-case messy blind holdout (live OpenAI, USD/INR = 92.59):** Pre-fix Gate 4B scored `11/15` and caught two real bugs (missing `confirm`/`reject` LLM intents and bare `flat pe` inside an RTO refusal). Post-fix, both `gpt-6.2-sol` (`$0.0124` / INR `1.1476`, median LLM `3,066 ms`) and `gpt-6-luna` (`$0.0012` / INR `0.1101`, median LLM `2,236 ms`) scored **15/15 (100.0%)** with **0** safety violations (21 Tier 0 + 7 Tier 1 live turns). Total session OpenAI spend across Gates 4A-4D was **$0.032049 (INR 2.97)** vs `$1.80` cap.
 - **Live TMS sandbox (`RUN_LIVE_TMS=1 python3 tests/test_live_sandbox.py`):** **9/9 scenarios passed** against `https://d2fx6o52qv8n2b.cloudfront.net` (reattempt, 5-digit `41102` reject + clean `560038` update, real unserviceable `110001` reject + `560038` update, prepaid exact `payment_link`, RTO, `STOP` opt-out, Hindi Devanagari round-trip, Tamil non-RTO guard, and abuse/discount-bait zero-write checks).
-- **Playwright E2E (`make verify` auto-starting uvicorn):** **12/12 passed (41.7s)** across desktop (`1440x900`) and mobile (`390x844`), zero console/page errors, zero 404s.
+- **Playwright E2E (`make verify` auto-starting uvicorn):** **12/12 passed** across desktop (`1440x900`) and mobile (`390x844`), zero console/page errors, zero 404s.
 
-## 4. Honest Unit Economics (3 Transparent Denominators)
-- **Measured LLM spend (deterministic Tier 0 benchmark):** INR 0.0000 across 300 conversations (0 paid calls).
-- **Live OpenAI API spend:** Pending API-key benchmark run; hard-capped at `$2.00`.
+## 4. Honest Unit Economics (3 Transparent Denominators, USD/INR = 92.59)
+- **Measured LLM spend (structured 300-convo benchmark):** INR 0.0000 across 300 conversations (499/499 Tier 0 turns).
+- **Measured LLM spend (messy 15-case blind holdout, 25% Tier 1 live):** `gpt-6.2-sol` INR 0.0765/NDR (`$0.0124` total); `gpt-6-luna` INR 0.0073/NDR (`$0.0012` total, 10.4x cheaper). Static system prompt prefix is 445 tokens (below OpenAI's prompt-cache minimum), so `cached_tokens=0` was observed honestly.
 - **Verified Dec 2026 external rate cards:** Meta WhatsApp India utility INR 0.115/msg before GST (INR 0.1357 incl. 18% GST, effective 1 Oct 2026; inbound INR 0.00). Exotel India local outbound voice INR 0.80/min.
 - **Projected cost (820 outbound msgs + 7% voice fallback x 1.5 min x INR 0.80/min):**
-  - Per contacted NDR (`n=300`): **INR 0.4549**
-  - Per actioned rescue (`183/300 = 61.0%`): **INR 0.7457**
-  - Per delivered rescue (`42.7%` at 70% delivery success): **INR 1.0653** (far under the INR 10.00 ceiling).
+  - Per contacted NDR (`n=300`, deterministic): **INR 0.4549** (`gpt-6.2-sol` messy blended: INR 0.5314; `gpt-6-luna`: INR 0.4622)
+  - Per actioned rescue (`183/300 = 61.0%`): **INR 0.7457** (`gpt-6.2-sol`: INR 0.8711; `gpt-6-luna`: INR 0.7577)
+  - Per delivered rescue (`42.7%` at 70% delivery success): **INR 1.0653** (`gpt-6.2-sol`: INR 1.2445; `gpt-6-luna`: INR 1.0824; all far under the INR 10.00 ceiling).
 
 ## 5. Business Impact & Open Items
-Since first-attempt failure is 18% of COD orders, the 31% pilot RTO baseline likely represents NDR-to-RTO conversion (~5.58% of total COD orders). Confirming that denominator with Ritu in Week 1 and running `eval/run_eval.py --mode live` with a provisioned `OPENAI_API_KEY` are the two remaining production rollout checks.
+Since first-attempt failure is 18% of COD orders, the 31% pilot RTO baseline likely represents NDR-to-RTO conversion (~5.58% of total COD orders). Confirming that denominator with Ritu in Week 1 and connecting Neon Postgres plus live hosting env vars are the remaining production rollout checks.

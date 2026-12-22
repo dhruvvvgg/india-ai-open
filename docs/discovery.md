@@ -31,7 +31,7 @@ Target outcomes over 4 weeks:
 
 - **Verified Dec 2026 external rate cards:** Meta WhatsApp Business Platform India utility messages cost INR 0.115/msg before 18% GST (~INR 0.1357 incl. GST, effective 1 Oct 2026); inbound messages cost INR 0. Exotel India published local outbound voice reference is ~INR 0.80/min (national ~INR 1.15/min, 60-second pulse).
 - **Deterministic Tier 0 routing:** INR 0.00 LLM cost for structured intents, opt-out detection, regex pincode checks, and confirmations.
-- **Live OpenAI API cost:** Pending API-key benchmark run; logged verbatim in `llm_usage_log` under a hard `$2.00` spend breaker.
+- **Live OpenAI API cost (measured, USD/INR = 92.59, `$1.80` session cap):** Structured 300-convo live run hit 100% Tier 0 offload (`$0.00` LLM; INR `0.4549`/NDR, INR `0.7457`/actioned rescue at 61.0%, INR `1.0653`/delivered rescue at 42.7%). On the messy 15-case blind holdout (25% Tier 1 live), `gpt-6.2-sol` measured `$0.0124` (INR `0.0765`/NDR; blended INR `0.5314`/NDR, INR `0.8711`/actioned, INR `1.2445`/delivered) and `gpt-6-luna` measured `$0.0012` (INR `0.0073`/NDR; blended INR `0.4622`/NDR, INR `0.7577`/actioned, INR `1.0824`/delivered), both scoring 15/15.
 
 ## Scope vs Non-Scope
 

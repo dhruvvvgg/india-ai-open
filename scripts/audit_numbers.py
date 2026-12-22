@@ -102,13 +102,20 @@ def check_doc_consistency(errors: list[str], eval_data: dict) -> None:
         return
     headline = f"{eval_data['passed']}/{eval_data['total']}"
     required_snippets = {
-        "README.md": [headline, "11/11", "118/118", "25/25", "95/95", "9/9", "1,852,500", "0.115", "0.4549", "0.7457", "1.0653"],
-        "docs/CASE_STUDY.md": [headline, "11/11", "118/118", "25/25", "95/95", "9/9", "1,852,500", "0.115", "0.4549", "0.7457", "1.0653"],
-        "docs/FREEZE.md": [headline, "11/11", "118/118", "25/25", "95/95", "9/9"],
+        "README.md": [headline, "11/11", "118/118", "25/25", "97/97", "9/9", "15/15", "1,852,500", "0.115", "0.4549", "0.7457", "1.0653"],
+        "docs/CASE_STUDY.md": [headline, "11/11", "118/118", "25/25", "97/97", "9/9", "15/15", "1,852,500", "0.115", "0.4549", "0.7457", "1.0653"],
+        "docs/FREEZE.md": [headline, "11/11", "118/118", "25/25", "97/97", "9/9", "15/15"],
         "docs/WALKTHROUGH.md": ["/chat", "/brands", "/analytics", "25/25"],
-        "docs/generated/SCORECARD.md": [headline, "11/11", "118/118"],
-        "docs/generated/COST_ANALYSIS.md": ["0.4549", "0.7457", "1.0653"],
+        "docs/generated/SCORECARD.md": [headline, "11/11", "118/118", "15/15", "gpt-6.2-sol", "gpt-6-luna"],
+        "docs/generated/COST_ANALYSIS.md": ["0.4549", "0.7457", "1.0653", "0.5314", "0.4622"],
     }
+    for pair in ("eval_summary_live.json", "blind_holdout_live.json"):
+        src = ROOT / "eval" / "reports" / pair
+        dst = ROOT / "backend" / "app" / "data" / pair
+        if not src.exists() or not dst.exists():
+            fail(errors, f"Missing live eval artifact pair: {pair}")
+        elif src.read_bytes() != dst.read_bytes():
+            fail(errors, f"Out-of-sync live eval mirror: {pair}")
     for rel, snippets in required_snippets.items():
         p = ROOT / rel
         if not p.exists():
