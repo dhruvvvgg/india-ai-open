@@ -40,7 +40,7 @@ gcloud run deploy "$SERVICE" \
   --memory 1Gi \
   --min-instances 0 \
   --max-instances 3 \
-  --set-env-vars "ENABLE_EVAL_HOOKS=true,TMS_BASE_URL=https://d2fx6o52qv8n2b.cloudfront.net,TMS_RATE_LIMIT_PER_MIN=24,TMS_MAX_RETRIES=5,OPENAI_PRIMARY_MODEL=gpt-6.2-sol,OPENAI_ESCALATION_MODEL=gpt-6.3-astra,OPENAI_FAST_MODEL=gpt-6-luna,ENABLE_ASTRA_ESCALATION=false,MAX_LLM_SPEND_USD=2.00,USD_TO_INR=86.0,VOICE_PROVIDER=simulator" \
+  --set-env-vars "ENABLE_EVAL_HOOKS=true,TMS_BASE_URL=https://d2fx6o52qv8n2b.cloudfront.net,TMS_RATE_LIMIT_PER_MIN=24,TMS_MAX_RETRIES=5,OPENAI_PRIMARY_MODEL=gpt-6.2-sol,OPENAI_ESCALATION_MODEL=gpt-6.3-astra,OPENAI_FAST_MODEL=gpt-6-luna,ENABLE_ASTRA_ESCALATION=false,MAX_LLM_SPEND_USD=2.00,USD_TO_INR=92.59,VOICE_PROVIDER=simulator" \
   --set-secrets "DATABASE_URL=ndr-database-url:latest,EVAL_KEY_SECRET=ndr-eval-key-secret:latest"
 ```
 
@@ -99,7 +99,7 @@ Important Vercel database note: if `DATABASE_URL` is omitted on Vercel, `config.
 | `OPENAI_FAST_MODEL` | `gpt-6-luna` | Fast model ($0.10/$0.01/$0.50 per 1M tokens). |
 | `ENABLE_ASTRA_ESCALATION` | `false` | Safety gate keeping expensive escalation disabled by default. |
 | `MAX_LLM_SPEND_USD` | `2.00` | Hard DB-backed spend circuit breaker. |
-| `USD_TO_INR` | `86.0` | Conversion factor for INR cost reporting. |
+| `USD_TO_INR` | `92.59` | Conversion factor for INR cost reporting. |
 | `WHATSAPP_COST_PER_MSG_INR` | `0.115` | Meta WhatsApp India utility rate before 18% GST (~INR 0.136 incl. GST). |
 | `WHATSAPP_GST_RATE` | `0.18` | GST applied to WhatsApp utility messages. |
 | `VOICE_COST_PER_MIN_INR` | `0.80` | Exotel India local outbound voice benchmark rate. |

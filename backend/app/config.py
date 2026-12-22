@@ -224,7 +224,7 @@ def load_settings() -> Settings:
             0, _parse_int(os.getenv("LLM_MAX_ASTRA_CALLS_PER_CONVO"), 1)
         ),
         llm_max_output_tokens=max(64, _parse_int(os.getenv("LLM_MAX_OUTPUT_TOKENS"), 600)),
-        usd_to_inr=_parse_float(os.getenv("USD_TO_INR"), 86.0),
+        usd_to_inr=_parse_float(os.getenv("USD_TO_INR"), 92.59),
         cron_secret=os.getenv("CRON_SECRET", "").strip(),
         webhook_base_url=os.getenv("WEBHOOK_BASE_URL", "").strip().rstrip("/"),
         allowed_origins=origins,

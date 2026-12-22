@@ -490,3 +490,72 @@ def test_eval_opt_out_calls_tms_and_blocks_followup(
     t2 = http.post(f"/api/eval/conversations/{convo_id}/messages", json={"text": "Hello?"})
     assert t2.status_code == 200
     assert t2.json()["messages"] == []
+
+
+def test_eval_spend_cap_falls_back_to_tier0(
+    isolated_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When MAX_LLM_SPEND_USD is exceeded, /api/eval messages fall back to Tier 0 with HTTP 200."""
+    from app.db import LLMUsageLog
+
+    state, transport = _build_mock_tms_state()
+
+    def _patched_tms_factory(*args, **kwargs):
+        kwargs["transport"] = transport
+        return TMSClient(*args, **kwargs)
+
+    monkeypatch.setattr("app.eval_routes.TMSClient", _patched_tms_factory)
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test-spend-cap-fake-key")
+    monkeypatch.setenv("MAX_LLM_SPEND_USD", "0.05")
+    monkeypatch.setenv("ENABLE_ASTRA_ESCALATION", "false")
+
+    # Seed spend already past the cap in llm_usage_log
+    with get_session_factory()() as db:
+        db.add(
+            LLMUsageLog(
+                model="gpt-6.2-sol",
+                tier=1,
+                prompt_tokens=2000,
+                cached_tokens=0,
+                completion_tokens=500,
+                reasoning_tokens=0,
+                cost_usd=0.08,
+                cost_inr=7.4072,
+                latency_ms=100,
+                success=True,
+            )
+        )
+        db.commit()
+
+    # Fail test immediately if any outbound HTTP request hits api.openai.com
+    import httpx as _httpx
+
+    orig_client_post = _httpx.Client.post
+
+    def _guard_post(self, url, *args, **kwargs):
+        if "api.openai.com" in str(url):
+            raise AssertionError("OpenAI must not be called when MAX_LLM_SPEND_USD is already exceeded")
+        return orig_client_post(self, url, *args, **kwargs)
+
+    monkeypatch.setattr(_httpx.Client, "post", _guard_post)
+
+    http = TestClient(create_app())
+    start_resp = http.post(
+        "/api/eval/conversations",
+        json={"awb": "DLVTEST300", "tms_api_key": "spend-cap-tenant-key"},
+    )
+    assert start_resp.status_code == 200
+    cid = start_resp.json()["conversation_id"]
+
+    # Ambiguous message that would normally trigger Tier 1 LLM when key is set
+    reply = http.post(
+        f"/api/eval/conversations/{cid}/messages",
+        json={"text": "Hmm not sure, maybe I will figure it out soon"},
+    )
+    assert reply.status_code == 200
+    body = reply.json()
+    assert set(body.keys()) == {"messages"}
+    assert len(body["messages"]) >= 1
+    assert state["DLVTEST300"]["status"] == "NDR"
+

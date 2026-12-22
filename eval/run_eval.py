@@ -550,7 +550,7 @@ def _write_markdown_reports(summary: dict[str, Any], out_docs: Path) -> None:
             f"- Average measured LLM cost per conversation: **INR {summary['cost_summary']['avg_cost_per_convo_inr']:.4f}**",
             f"- Tier 0 deterministic share: **{summary['cost_summary']['tier0_pct']:.2f}%**",
             "",
-            "OpenAI hybrid pricing configured for live runs (USD per 1M tokens, USD/INR = 86.0):",
+            "OpenAI hybrid pricing configured for live runs (USD per 1M tokens, USD/INR = 92.59):",
             "- `gpt-6.2-sol` (primary): $2.00 input, $0.10 cached input, $10.00 output",
             "- `gpt-6.3-astra` (escalation, gated OFF by default): $8.00 input, $0.40 cached input, $40.00 output",
             "- `gpt-6-luna` (fast fallback): $0.10 input, $0.01 cached input, $0.50 output",

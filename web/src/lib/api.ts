@@ -199,7 +199,7 @@ function normalizeMetrics(raw: Record<string, unknown>): MetricsResponse {
 
   const capUsd = Number(budgetRaw.cap_usd ?? budgetRaw.max_spend_usd ?? 2.0);
   const spentUsd = Number(budgetRaw.spent_usd ?? costRaw.measured_llm_usd ?? 0);
-  const usdToInr = Number(budgetRaw.usd_to_inr ?? 86.0);
+  const usdToInr = Number(budgetRaw.usd_to_inr ?? 92.59);
 
   return {
     total_contacted: totalContacted,

@@ -13,7 +13,7 @@ This report strictly separates **measured** LLM token spend from **external Dec 
 - Average measured LLM cost per conversation: **INR 0.0000**
 - Tier 0 deterministic share: **100.00%**
 
-OpenAI hybrid pricing configured for live runs (USD per 1M tokens, USD/INR = 86.0):
+OpenAI hybrid pricing configured for live runs (USD per 1M tokens, USD/INR = 92.59):
 - `gpt-6.2-sol` (primary): $2.00 input, $0.10 cached input, $10.00 output
 - `gpt-6.3-astra` (escalation, gated OFF by default): $8.00 input, $0.40 cached input, $40.00 output
 - `gpt-6-luna` (fast fallback): $0.10 input, $0.01 cached input, $0.50 output
