@@ -1293,10 +1293,18 @@ def update_brand(
 
 
 @router.get("/eval-report")
-def get_eval_report() -> dict[str, Any]:
-    bundled = Path(__file__).resolve().parent / "data" / "eval_summary.json"
-    repo_report = Path(ROOT_DIR) / "eval" / "reports" / "eval_summary.json"
+def get_eval_report(mode: str | None = Query(default=None)) -> dict[str, Any]:
+    data_dir = Path(__file__).resolve().parent / "data"
+    repo_reports = Path(ROOT_DIR) / "eval" / "reports"
+
+    filename = "eval_summary_live.json" if mode == "live" else "eval_summary.json"
+    bundled = data_dir / filename
+    repo_report = repo_reports / filename
     report_path = bundled if bundled.exists() else repo_report
+    if not report_path.exists() and mode == "live":
+        bundled = data_dir / "eval_summary.json"
+        repo_report = repo_reports / "eval_summary.json"
+        report_path = bundled if bundled.exists() else repo_report
     if not report_path.exists():
         raise HTTPException(
             status_code=404,
@@ -1305,4 +1313,31 @@ def get_eval_report() -> dict[str, Any]:
     data = json_loads(report_path.read_text(encoding="utf-8"), None)
     if not isinstance(data, dict):
         raise HTTPException(status_code=500, detail="Eval report JSON is malformed")
+
+    live_path = data_dir / "eval_summary_live.json"
+    if not live_path.exists():
+        live_path = repo_reports / "eval_summary_live.json"
+    if live_path.exists():
+        live_data = json_loads(live_path.read_text(encoding="utf-8"), None)
+        if isinstance(live_data, dict):
+            data["live_benchmark"] = {
+                "mode": live_data.get("mode"),
+                "generated_at": live_data.get("generated_at"),
+                "total": live_data.get("total"),
+                "passed": live_data.get("passed"),
+                "accuracy_pct": live_data.get("accuracy_pct"),
+                "tier0_turns": live_data.get("tier0_turns"),
+                "tier1_turns": live_data.get("tier1_turns"),
+                "total_llm_usd": (live_data.get("cost_summary") or {}).get("total_llm_usd", 0.0),
+                "total_llm_inr": (live_data.get("cost_summary") or {}).get("total_llm_inr", 0.0),
+            }
+
+    holdout_path = data_dir / "blind_holdout_live.json"
+    if not holdout_path.exists():
+        holdout_path = repo_reports / "blind_holdout_live.json"
+    if holdout_path.exists():
+        ho_data = json_loads(holdout_path.read_text(encoding="utf-8"), None)
+        if isinstance(ho_data, dict):
+            data["blind_holdout"] = ho_data
+
     return data

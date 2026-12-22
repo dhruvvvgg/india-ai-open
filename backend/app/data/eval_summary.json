@@ -1,6 +1,6 @@
 {
   "mode": "deterministic",
-  "generated_at": "2026-12-21T19:58:00.910044+00:00",
+  "generated_at": "2026-12-22T08:46:14.316214+00:00",
   "total": 300,
   "passed": 300,
   "accuracy": 1.0,
@@ -12,7 +12,10 @@
   "script_fidelity_pct": 100.0,
   "safety_violations": 0,
   "outbound_messages": 820,
-  "elapsed_sec": 13.446,
+  "total_customer_turns": 499,
+  "tier0_turns": 499,
+  "tier1_turns": 0,
+  "elapsed_sec": 9.746,
   "by_language": {
     "en": {
       "total": 94,
@@ -101,10 +104,20 @@
     }
   ],
   "cost_summary": {
+    "usd_to_inr": 92.59,
+    "models_used": [],
     "total_llm_usd": 0,
     "total_llm_inr": 0,
     "avg_cost_per_convo_inr": 0.0,
     "llm_calls": 0,
+    "llm_errors": [],
+    "prompt_tokens": 0,
+    "cached_tokens": 0,
+    "cache_hit_pct": 0.0,
+    "completion_tokens": 0,
+    "reasoning_tokens": 0,
+    "median_turn_ms": 10.0,
+    "median_llm_ms": 0.0,
     "tier0_pct": 100.0,
     "unit_economics": {
       "per_contacted_ndr_inr": 0.4549,

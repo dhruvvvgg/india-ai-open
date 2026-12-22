@@ -243,10 +243,14 @@ test.describe("Dellivery NDR Rescue Console E2E", () => {
       await expect(denomBox).toContainText(ue.per_delivered_rescue_inr.toFixed(4));
     }
 
-    await expect(page.getByText("OpenAI Spend Circuit-Breaker")).toBeVisible();
-    await expect(page.getByText("gpt-6.2-sol")).toBeVisible();
-    await expect(page.getByText("gpt-6.3-astra")).toBeVisible();
-    await expect(page.getByText("gpt-6-luna")).toBeVisible();
-    await expect(page.getByText(/Interactive RTO Savings Calculator/i)).toBeVisible();
+    await expect(page.getByTestId("live-holdout-section")).toBeVisible();
+    await expect(page.getByTestId("live-holdout-section").getByRole("cell", { name: "gpt-6.2-sol" })).toBeVisible();
+    await expect(page.getByTestId("live-holdout-section").getByRole("cell", { name: "gpt-6-luna" })).toBeVisible();
+    const main = page.getByRole("main");
+    await expect(main.getByText("OpenAI Spend Circuit-Breaker")).toBeVisible();
+    await expect(main.getByText("gpt-6.2-sol").last()).toBeVisible();
+    await expect(main.getByText("gpt-6.3-astra")).toBeVisible();
+    await expect(main.getByText("gpt-6-luna").last()).toBeVisible();
+    await expect(main.getByText(/Interactive RTO Savings Calculator/i)).toBeVisible();
   });
 });

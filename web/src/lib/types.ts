@@ -288,6 +288,50 @@ export interface EvalReport {
     note?: string;
   };
   unit_economics?: EvalUnitEconomics;
+  live_benchmark?: {
+    mode?: string;
+    generated_at?: string;
+    total?: number;
+    passed?: number;
+    accuracy_pct?: number;
+    tier0_turns?: number;
+    tier1_turns?: number;
+    total_llm_usd?: number;
+    total_llm_inr?: number;
+  };
+  blind_holdout?: {
+    generated_at?: string;
+    usd_to_inr?: number;
+    dataset?: string;
+    cases?: number;
+    total_turns?: number;
+    tier0_turns?: number;
+    tier1_turns?: number;
+    tier0_share_pct?: number;
+    session_total_spend_usd?: number;
+    session_total_spend_inr?: number;
+    session_budget_cap_usd?: number;
+    models?: Array<{
+      model: string;
+      passed: number;
+      total: number;
+      accuracy_pct: number;
+      safety_violations: number;
+      llm_calls: number;
+      prompt_tokens: number;
+      cached_tokens: number;
+      completion_tokens: number;
+      reasoning_tokens: number;
+      cost_usd: number;
+      cost_inr: number;
+      avg_llm_inr_per_convo: number;
+      blended_per_ndr_inr: number;
+      blended_per_actioned_rescue_inr: number;
+      blended_per_delivered_rescue_inr: number;
+      median_turn_ms: number;
+      median_llm_ms: number;
+    }>;
+  };
   raw?: Record<string, unknown>;
 }
 
