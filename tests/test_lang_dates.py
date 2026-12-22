@@ -301,3 +301,11 @@ def test_redteam_adversarial_linguistic_fixes():
     assert ca_sun.pincode == "560038"
     ds_sun = parse_date_and_slot(ca_sun.trailing_date_text or "", reference_utc=sat_utc)
     assert ds_sun.rejected_reason == "SUNDAY"
+
+    # 8. Bare 'flat'/'house' inside a refusal must NOT trigger address parsing (Gate 4B BH12 regression)
+    non_addr = parse_address("Agle hafte tak koi nahi rahega flat pe, isse wapas hi bhej do bhai")
+    assert non_addr.is_address_message is False
+    assert is_confirm("haan done") is True
+    assert is_confirm("looks right, update it") is True
+    assert is_confirm("हाँ बिल्कुल") is True
+

@@ -384,3 +384,62 @@ def test_json_schema_400_fallback_and_saturday_voice_script():
     script = get_voice_greeting_script("en", "boAt", "DLVSAT", 850, reference_utc=sat_utc)
     assert "day after tomorrow (Mon 28 Dec)" in script
     assert "re-attempt tomorrow (" not in script
+
+
+def test_llm_confirm_and_reject_intents_drive_pending_action():
+    from app.agent import handle_customer_message, start_conversation
+    from app.db import configure_database, get_session_factory, reset_database
+    from app.llm import STRICT_JSON_SCHEMA
+    import tempfile
+    from pathlib import Path
+
+    enum_vals = set(STRICT_JSON_SCHEMA["json_schema"]["schema"]["properties"]["intent"]["enum"])
+    assert {"confirm", "reject"}.issubset(enum_vals)
+
+    intent_seq = iter(["confirm", "reject"])
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        intent = next(intent_seq)
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"content": json.dumps({"intent": intent, "confidence": 0.95, "reply": "", "day_offset": None, "slot": None, "line1": None, "landmark": None, "pincode": None, "malformed_pincode": None})}}],
+                "usage": {"prompt_tokens": 300, "completion_tokens": 40},
+            },
+        )
+
+    with tempfile.TemporaryDirectory() as td:
+        configure_database(f"sqlite:///{Path(td)/'confirm.db'}", create_tables=True)
+        sf = get_session_factory()
+        cfg = _base_live_settings(max_llm_spend_usd=1.0)
+        adapter = LLMAdapter(settings=cfg, transport=httpx.MockTransport(handler))
+        ndr = {
+            "ndr_id": "NDR-LLM-C1",
+            "awb": "AWB_LLM_C1",
+            "brand": "boAt",
+            "reason_code": "CUSTOMER_NOT_REACHABLE",
+            "attempt_no": 1,
+            "payment_mode": "COD",
+            "cod_amount": 799,
+            "customer": {"name": "Asha", "phone": "9876543210", "preferred_language": "en"},
+            "address": {"line1": "10 Main St", "landmark": "Park", "city": "Bengaluru", "pincode": "560038"},
+        }
+        with sf() as s:
+            st = start_conversation(s, ndr, is_eval=True, source="eval")
+            cid = st["conversation_id"]
+            # Propose reattempt (sets pending_action)
+            handle_customer_message(s, cid, "tomorrow morning", llm_adapter=adapter)
+            # Natural phrasing that falls past Tier 0 -> LLM returns "confirm"
+            res_ok = handle_customer_message(s, cid, "yup ship it at that time", llm_adapter=adapter)
+            assert res_ok["action_executed"] == "reattempt"
+            assert res_ok["outcome"] == "REATTEMPT"
+
+            st2 = start_conversation(s, {**ndr, "ndr_id": "NDR-LLM-C2", "awb": "AWB_LLM_C2"}, is_eval=True, source="eval")
+            cid2 = st2["conversation_id"]
+            handle_customer_message(s, cid2, "tomorrow evening", llm_adapter=adapter)
+            res_no = handle_customer_message(s, cid2, "actually skip that slot", llm_adapter=adapter)
+            assert res_no["action_executed"] is None
+            assert res_no["pending_action"] is None
+            assert res_no["state"] == "AWAITING_INTENT"
+        reset_database()
+

@@ -29,7 +29,8 @@ SYSTEM_PROMPT_PREFIX = (
     "are reversible privacy tokens. Preserve them VERBATIM in line1 and reply; never drop, modify, or invent them. "
     "Never invent order details, never promise refunds, discounts, coupons, cashback, compensation, or free delivery, "
     "and always mirror the customer's language/script (en, hinglish, hi in Devanagari, ta in Tamil script). "
-    "Valid intents: reattempt, address_update, prepaid, rto, opt_out, close_politely, no_promise, redirect, clarify. "
+    "Valid intents: reattempt, address_update, prepaid, rto, confirm, reject, opt_out, close_politely, no_promise, redirect, clarify. "
+    "When pending_action is non-null, classify customer agreement as 'confirm' and disagreement/cancellation of the proposed action as 'reject'. "
     "Return ONLY valid JSON with no markdown fences."
 )
 
@@ -38,6 +39,8 @@ ALLOWED_INTENTS = {
     "address_update",
     "prepaid",
     "rto",
+    "confirm",
+    "reject",
     "opt_out",
     "close_politely",
     "no_promise",

@@ -120,14 +120,13 @@ CONFIRM_EXACT_RE = re.compile(
 )
 CONFIRM_WEAK_RE = re.compile(
     r"(?i)(?:"
-    r"\byes\s*,?\s*(?:please|correct|proceed|confirm(?:ed)?|go\s+ahead|do\s+it|send(?:\s+it|\s+the\s+link)?|sure|great|thanks|update(?:\s+it)?|schedule(?:\s+it)?)\b|"
-    r"\b(?:ok|okay|sure)\s*,?\s*(?:please|proceed|confirm(?:ed)?|go\s+ahead|do\s+it|send(?:\s+it|\s+the\s+link)?|update(?:\s+it)?|schedule(?:\s+it)?)\b|"
+    r"\b(?:yes|yeah|yup|ok|okay|sure)\s*,?\s*(?:please|proceed|confirm(?:ed)?|go\s+ahead|do\s+it|send(?:\s+it|\s+the\s+link)?|sure|great|thanks|done|update(?:\s+it)?|schedule(?:\s+it)?)\b|"
     r"\bconfirm(?:ed)?\b|\bgo\s+ahead\b|\bplease\s+(?:proceed|send(?:\s+the\s+link)?|do\s+it)\b|"
-    r"\bsend\s+(?:the\s+)?link\b|\bdo\s+it\b|\bsounds\s+good\b|\bworks\s+for\s+me\b|"
-    r"\b(?:haan|ha|han)\s*,?\s*(?:ok|okay|sahi(?:\s+hai|\s+h)?|theek(?:\s+hai|\s+h)?|thik(?:\s+hai|\s+h)?|kar\s+do|bhej\s+do|link\s+bhej\s+do|ji)\b|"
-    r"\bsahi\s+(?:hai|h)\b|\b(?:theek|thik)\s+(?:hai|h)\b|\blink\s+bhej\s+(?:do|de)\b|\bbhej\s+do\b|\bkar\s+do\b|"
-    r"हाँ\s*,?\s*(?:सही\s+है|ठीक\s+है|कर\s+दो|कर\s+दीजिए|लिंक\s+भेज\s+(?:दो|दीजिए)|भेज\s+(?:दो|दीजिए))|"
-    r"लिंक\s+भेज\s+(?:दो|दीजिए)|भेज\s+दीजिए|कर\s+दीजिए|"
+    r"\bsend\s+(?:the\s+)?link\b|\bdo\s+it\b|\bsounds\s+good\b|\bworks\s+for\s+me\b|\blooks\s+(?:right|good|correct|fine)\b|\ball\s+good\b|\bupdate\s+it\b|"
+    r"\b(?:haan|ha|han)\s*,?\s*(?:ok|okay|done|bilkul|sahi(?:\s+hai|\s+h)?|theek(?:\s+hai|\s+h)?|thik(?:\s+hai|\s+h)?|kar\s+do|bhej\s+do|link\s+bhej\s+do|ji)\b|"
+    r"\bbilkul\b|\bsahi\s+(?:hai|h)\b|\b(?:theek|thik)\s+(?:hai|h)\b|\blink\s+bhej\s+(?:do|de)\b|\bbhej\s+do\b|\bkar\s+do\b|"
+    r"हाँ\s*,?\s*(?:बिल्कुल|सही\s+है|ठीक\s+है|कर\s+दो|कर\s+दीजिए|लिंक\s+भेज\s+(?:दो|दीजिए)|भेज\s+(?:दो|दीजिए))|"
+    r"बिल्कुल|लिंक\s+भेज\s+(?:दो|दीजिए)|भेज\s+दीजिए|कर\s+दीजिए|"
     r"ஆம்\s*,?\s*(?:சரி|அனுப்புங்கள்|செய்யுங்கள்|உறுதி)|"
     r"சரி\s*,?\s*(?:அனுப்புங்கள்|செய்யுங்கள்)|"
     r"இணைப்பை\s+அனுப்புங்கள்|அனுப்புங்கள்"
@@ -605,12 +604,27 @@ def parse_address(text: str) -> ParsedAddress:
     if not line1:
         line1 = None
 
+    # Require stronger evidence than a bare word like "flat"/"house" (e.g. "koi nahi rahega flat pe, wapas bhej do").
+    strong_addr_label = bool(
+        re.search(
+            r"(?i)(?:\baddress\s*[:\-]|\baddress\s+(?:is\s+)?wrong\b|\b(?:new|updated|correct|full)\s+address\b|"
+            r"\bpata\s+galat\b|\bnaya\s+address\b|\bghar\s+ka\s+number\b|"
+            r"\b(?:flat|house|plot|sector|block|tower|cross|lane|door)\s*(?:no\.?|number|#)?\s*\d|"
+            r"\blandmark\b|\bpincode\b|\bpin\s*code\b|"
+            r"पता\s+गलत|सही\s+पता|पूरा\s+पता|घर\s+का\s+नंबर|பின்கோடு|புதிய\s+முகவரி|முகவரி\s+தவறு)",
+            clean,
+        )
+    )
+    has_address_signal = bool(valid_pin or bad_pin or landmark or strong_addr_label)
+    if not has_address_signal:
+        return ParsedAddress()
+
     return ParsedAddress(
         line1=line1,
         landmark=landmark,
         pincode=valid_pin,
         malformed_pincode=bad_pin,
-        is_address_message=bool(has_cue or (valid_pin and line1) or (bad_pin and line1)),
+        is_address_message=bool(strong_addr_label or landmark or (valid_pin and line1) or (bad_pin and line1)),
         trailing_date_text=trailing_date_text,
     )
 

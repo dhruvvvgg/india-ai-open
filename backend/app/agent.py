@@ -1547,6 +1547,33 @@ def handle_customer_message(
 
         if llm_res.classification is not None:
             cls = llm_res.classification
+            if cls.intent == "confirm" and isinstance(pending, dict) and pending.get("type") in ("reattempt", "address_update", "prepaid", "rto"):
+                msg, executed = _execute_confirmed_action(
+                    session,
+                    conv,
+                    pending,
+                    vault=vault,
+                    tms_client=tms_client,
+                    customer_phone=ctx["customer_phone"],
+                    channel=channel,
+                    reference_utc=reference_utc,
+                )
+                conv.pii_vault_json = vault.to_json()
+                session.commit()
+                return _response_dict(conv, [msg], action_executed=executed)
+            if cls.intent == "reject" and isinstance(pending, dict) and pending.get("type") in ("reattempt", "address_update", "prepaid", "rto"):
+                conv.pending_action_json = None
+                conv.state = "AWAITING_INTENT"
+                ask = {
+                    "en": "Okay, I have not made that change. Please tell me how you would like to proceed.",
+                    "hinglish": "Theek hai, maine woh change nahi kiya. Kripya batayein ab aap kya chahte hain.",
+                    "hi": "ठीक है, मैंने वह बदलाव नहीं किया। कृपया बताएं कि आप अब क्या चाहते हैं।",
+                    "ta": "சரி, அந்த மாற்றத்தைச் செய்யவில்லை. அடுத்து என்ன செய்ய விரும்புகிறீர்கள்?",
+                }.get(conv.language, "Okay, cancelled. How would you like to proceed?")
+                msg = _save_outbound(session, conv, ask, vault=vault, customer_phone=ctx["customer_phone"], channel=channel, metadata={"model": llm_res.used_model, "tier": llm_res.tier})
+                conv.pii_vault_json = vault.to_json()
+                session.commit()
+                return _response_dict(conv, [msg])
             if cls.intent == "opt_out":
                 return _handle_opt_out(session, conv, vault=vault, tms_client=tms_client, customer_phone=ctx["customer_phone"], channel=channel, source_note=f"LLM ({llm_res.used_model})")
             if cls.intent == "close_politely":
