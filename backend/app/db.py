@@ -189,6 +189,8 @@ class Conversation(Base):
     tier0_turns_count: Mapped[int] = mapped_column(Integer, default=0)
     llm_calls_count: Mapped[int] = mapped_column(Integer, default=0)
     astra_calls_count: Mapped[int] = mapped_column(Integer, default=0)
+    version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    action_seq: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     source: Mapped[str] = mapped_column(String(32), default="ops")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
     updated_at: Mapped[datetime] = mapped_column(
@@ -239,8 +241,9 @@ class TMSAction(Base):
     )
     awb: Mapped[str] = mapped_column(String(64), index=True)
     action_type: Mapped[str] = mapped_column(String(32), index=True)
+    action_seq: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     idempotency_key: Mapped[str] = mapped_column(String(128), unique=True, index=True)
-    status: Mapped[str] = mapped_column(String(24), default="PENDING", index=True)
+    status: Mapped[str] = mapped_column(String(32), default="PENDING", index=True)
     request_json: Mapped[str] = mapped_column(Text, default="{}")
     response_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     http_status: Mapped[int | None] = mapped_column(Integer, nullable=True)
@@ -249,6 +252,29 @@ class TMSAction(Base):
     reconciled: Mapped[bool] = mapped_column(Boolean, default=False)
     tenant_key_hash: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=now_utc, onupdate=now_utc
+    )
+
+
+class TMSRateHit(Base):
+    __tablename__ = "tms_rate_hits"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    key_hash: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
+    hit_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc, index=True, nullable=False)
+
+
+class LLMSpendReservation(Base):
+    __tablename__ = "llm_spend_reservations"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, default=lambda: uuid4().hex)
+    conversation_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    model: Mapped[str] = mapped_column(String(64), nullable=False)
+    reserved_usd: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    settled_usd: Mapped[float | None] = mapped_column(Float, nullable=True)
+    status: Mapped[str] = mapped_column(String(24), default="RESERVED", index=True, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc, index=True)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=now_utc, onupdate=now_utc
     )
@@ -353,18 +379,28 @@ def _is_serverless_db_mode() -> bool:
     return False
 
 
-def _build_engine(database_url: str) -> Engine:
+def _build_engine_kwargs(database_url: str) -> dict[str, Any]:
+    """Build SQLAlchemy engine kwargs including Neon PgBouncer prepare_threshold=None."""
     is_sqlite = database_url.startswith("sqlite:")
-    connect_args: dict[str, Any] = {}
+    is_postgres_psycopg = database_url.startswith("postgresql+psycopg:")
     engine_kwargs: dict[str, Any] = {"future": True}
     if is_sqlite:
-        connect_args["check_same_thread"] = False
-        engine_kwargs["connect_args"] = connect_args
-    elif _is_serverless_db_mode():
-        engine_kwargs["poolclass"] = NullPool
+        engine_kwargs["connect_args"] = {"check_same_thread": False, "timeout": 15.0}
     else:
+        if is_postgres_psycopg:
+            # Disable psycopg v3 server-side prepared statements for Neon PgBouncer transaction pooling.
+            engine_kwargs["connect_args"] = {"prepare_threshold": None}
         engine_kwargs["pool_pre_ping"] = True
-        engine_kwargs["pool_recycle"] = 300
+        if _is_serverless_db_mode():
+            engine_kwargs["poolclass"] = NullPool
+        else:
+            engine_kwargs["pool_recycle"] = 300
+    return engine_kwargs
+
+
+def _build_engine(database_url: str) -> Engine:
+    is_sqlite = database_url.startswith("sqlite:")
+    engine_kwargs = _build_engine_kwargs(database_url)
     engine = create_engine(database_url, **engine_kwargs)
 
     if is_sqlite:
@@ -373,6 +409,7 @@ def _build_engine(database_url: str) -> Engine:
             cursor = dbapi_conn.cursor()
             try:
                 cursor.execute("PRAGMA foreign_keys=ON")
+                cursor.execute("PRAGMA busy_timeout=15000")
                 if ":memory:" not in database_url:
                     cursor.execute("PRAGMA journal_mode=WAL")
             finally:
@@ -445,9 +482,35 @@ def get_session_factory() -> sessionmaker[Session]:
     return _SESSION_FACTORY
 
 
+def _ensure_schema_columns(engine: Engine) -> None:
+    """Apply lightweight idempotent ALTER TABLE additions for pre-Phase-7 databases."""
+    from sqlalchemy import inspect, text
+
+    additions = {
+        "conversations": [
+            ("version", "INTEGER NOT NULL DEFAULT 1"),
+            ("action_seq", "INTEGER NOT NULL DEFAULT 0"),
+        ],
+        "tms_actions": [
+            ("action_seq", "INTEGER NOT NULL DEFAULT 0"),
+        ],
+    }
+    inspector = inspect(engine)
+    existing_tables = set(inspector.get_table_names())
+    with engine.begin() as conn:
+        for table, cols in additions.items():
+            if table not in existing_tables:
+                continue
+            present = {c["name"] for c in inspector.get_columns(table)}
+            for col_name, col_ddl in cols:
+                if col_name not in present:
+                    conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {col_name} {col_ddl}"))
+
+
 def init_db() -> None:
     engine = get_engine()
     Base.metadata.create_all(bind=engine)
+    _ensure_schema_columns(engine)
 
 
 def get_db() -> Generator[Session, None, None]:
@@ -495,9 +558,46 @@ def set_app_meta(session: Session, key: str, value: Any) -> AppMeta:
     return row
 
 
+def lock_conversation(session: Session, conversation_id: str) -> Conversation | None:
+    """Fetch a Conversation row using SELECT ... FOR UPDATE on PostgreSQL."""
+    bind = session.get_bind()
+    dialect = bind.dialect.name if bind is not None else ""
+    if dialect == "postgresql":
+        return (
+            session.execute(
+                select(Conversation)
+                .where(Conversation.id == conversation_id)
+                .with_for_update()
+            )
+            .scalars()
+            .one_or_none()
+        )
+    return session.get(Conversation, conversation_id)
+
+
 def get_total_llm_spend_usd(session: Session) -> float:
     total = session.execute(select(func.coalesce(func.sum(LLMUsageLog.cost_usd), 0.0))).scalar()
     return round(float(total or 0.0), 8)
+
+
+def get_committed_llm_spend_usd(session: Session, *, stale_minutes: int = 5) -> float:
+    """Return settled LLM spend plus active non-stale DB spend reservations."""
+    from datetime import timedelta
+
+    settled = float(
+        session.execute(select(func.coalesce(func.sum(LLMUsageLog.cost_usd), 0.0))).scalar() or 0.0
+    )
+    cutoff = now_utc() - timedelta(minutes=stale_minutes)
+    reserved = float(
+        session.execute(
+            select(func.coalesce(func.sum(LLMSpendReservation.reserved_usd), 0.0)).where(
+                LLMSpendReservation.status == "RESERVED",
+                LLMSpendReservation.created_at >= cutoff,
+            )
+        ).scalar()
+        or 0.0
+    )
+    return round(settled + reserved, 8)
 
 
 __all__ = [
@@ -505,17 +605,21 @@ __all__ = [
     "Base",
     "BrandConfig",
     "Conversation",
+    "LLMSpendReservation",
     "LLMUsageLog",
     "Message",
     "NDREvent",
     "PincodeCache",
     "TMSAction",
+    "TMSRateHit",
     "TimelineEvent",
     "VoiceCall",
+    "_build_engine_kwargs",
     "configure_database",
     "decrypt_secret",
     "encrypt_secret",
     "get_app_meta",
+    "get_committed_llm_spend_usd",
     "get_db",
     "get_engine",
     "get_session_factory",
@@ -524,6 +628,7 @@ __all__ = [
     "init_db",
     "json_dumps",
     "json_loads",
+    "lock_conversation",
     "session_scope",
     "set_app_meta",
     "utc_now_iso",

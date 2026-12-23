@@ -26,6 +26,7 @@ from .db import (
     json_loads,
 )
 from .ops_routes import _iso
+from .rate_limit import enforce_public_ip_rate_limit
 from .tms_client import TMSClient, TMSError
 from .voice import (
     build_twiml_gather,
@@ -37,7 +38,11 @@ from .voice import (
 
 logger = logging.getLogger("dellivery.voice_routes")
 
-router = APIRouter(prefix="/api/voice", tags=["voice"])
+router = APIRouter(
+    prefix="/api/voice",
+    tags=["voice"],
+    dependencies=[Depends(enforce_public_ip_rate_limit)],
+)
 
 
 def _next_valid_ist_date_and_label(lang: str) -> tuple[str, str]:

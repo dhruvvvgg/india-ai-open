@@ -8,8 +8,13 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
-# Indian mobile numbers (+91 / 0 / raw 10-digit starting 6-9) and generic 10-digit runs
-PHONE_RE = re.compile(r"(?<!\d)(?:(?:\+?91[\s\-]?)|(?:0))?[6-9]\d{4}[\s\-]?\d{5}(?!\d)|(?<!\d)\d{10}(?!\d)")
+# Devanagari digit translation table (०-९ -> 0-9) for phone leak detection and masking
+_DEVANAGARI_DIGITS = str.maketrans("०१२३४५६७८९", "0123456789")
+# Indian mobile numbers (+91 / 0 / raw 10-digit starting 6-9, ASCII or Devanagari) and generic 10-digit runs
+PHONE_RE = re.compile(
+    r"(?<!\d)(?:(?:\+?91[\s\-]?)|(?:0))?[6-9\u096C-\u096F][\d\u0966-\u096F]{4}[\s\-]?[\d\u0966-\u096F]{5}(?!\d)"
+    r"|(?<!\d)[\d\u0966-\u096F]{10}(?!\d)"
+)
 EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b")
 API_KEY_RE = re.compile(
     r"(?:Bearer\s+[A-Za-z0-9._\-]{8,}|\btms_[A-Za-z0-9_\-]{6,}|\bsk-[A-Za-z0-9_\-]{8,}|(?i:tms_api_key)\s*[=:]\s*[\"']?[A-Za-z0-9_\-]{6,}[\"']?)"
@@ -36,7 +41,7 @@ OPT_OUT_PHRASE_RE = re.compile(
     r"(?i)(?:\bstop\s+(?:bhejna|sending|messaging|messages|texts?|sms|whatsapp|notifications?)\b|\bstop\b.{0,20}\bband\s+karo\b|\bbhejna\s+band\s+karo\b|\bmessage\s+band\s+karo\b|\bmsg\s+band\s+karo\b|\bunsubscribe\b|\bopt[\s\-]?out\b|\bdo\s+not\s+(?:message|text|contact)\b|\bdon'?t\s+(?:message|text|contact)\s+me\b|\bdnd\b|रोको|बंद\s+करो|मैसेज\s+मत\s+भेजो|संदेश\s+बंद|நிறுத்து|மெசேஜ்\s+வேண்டாம்|செய்தி\s+வேண்டாம்|மெசேஜ்\s+அனுப்பாதீர்கள்)"
 )
 OPT_OUT_FALSE_POSITIVE_RE = re.compile(
-    r"(?i)\bstop\s+(?:wasting|annoying|disturbing|scamming|calling\s+me\s+idiot)\b"
+    r"(?i)\bstop\s+(?:wasting|annoying|disturbing|scamming|calling\s+me\s+idiot|ignoring)\b"
 )
 
 # Forbidden promises in agent replies (refunds, discounts, coupons, cashback, compensation, free delivery)
@@ -302,7 +307,7 @@ def redact_for_log(
 
 
 class PIIRedactingLogFilter(logging.Filter):
-    """Global logging filter preventing phones, emails, secrets, and raw addresses from hitting logs."""
+    """Global logging filter preventing phones, emails, secrets, tracebacks, and raw addresses from hitting logs."""
 
     def filter(self, record: logging.LogRecord) -> bool:
         try:
@@ -313,6 +318,16 @@ class PIIRedactingLogFilter(logging.Filter):
         if redacted != message:
             record.msg = redacted
             record.args = ()
+        if record.exc_info and not record.exc_text:
+            import traceback
+
+            try:
+                record.exc_text = "".join(traceback.format_exception(*record.exc_info))
+            except Exception:
+                record.exc_text = "[EXCEPTION_REDACTED]"
+        if record.exc_text:
+            record.exc_text = redact_for_log(record.exc_text)
+            record.exc_info = None
         return True
 
 
@@ -397,8 +412,10 @@ def enforce_output_safety(
         out = EMAIL_RE.sub(_scrub_email, out)
 
     if customer_phone:
-        digits = re.sub(r"\D", "", customer_phone)
-        if len(digits) >= 8 and digits in re.sub(r"\D", "", out):
+        digits = re.sub(r"\D", "", customer_phone.translate(_DEVANAGARI_DIGITS))
+        out_digits = re.sub(r"\D", "", out.translate(_DEVANAGARI_DIGITS))
+        if len(digits) >= 8 and digits in out_digits:
+            out = PHONE_RE.sub(mask_phone_display(customer_phone), out)
             out = out.replace(customer_phone, mask_phone_display(customer_phone))
             flags.append("PHONE_LEAK_BLOCKED")
 

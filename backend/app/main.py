@@ -15,9 +15,10 @@ from sqlalchemy.orm import Session
 
 from .chat_routes import router as chat_router
 from .config import ROOT_DIR, load_settings
-from .db import get_db, get_engine, init_db
+from .db import get_db, get_engine, get_session_factory, init_db
+from .demo_seed import seed_demo_conversations
 from .eval_routes import router as eval_router
-from .job_routes import router as job_router
+from .job_routes import jobs_poll_router, router as job_router
 from .llm import get_llm_status
 from .ops_routes import router as ops_router
 from .pii import install_log_filter
@@ -32,6 +33,9 @@ async def lifespan(_app: FastAPI):
     install_log_filter()
     try:
         init_db()
+        if load_settings().seed_demo_data:
+            with get_session_factory()() as session:
+                seed_demo_conversations(session)
     except Exception as exc:
         logger.warning("Database initialization warning: %s", exc)
     yield
@@ -99,6 +103,7 @@ def create_app() -> FastAPI:
     application.include_router(voice_router)
     application.include_router(webhook_router)
     application.include_router(job_router)
+    application.include_router(jobs_poll_router)
 
     # Guarantee unknown /api/* paths return JSON 404, never SPA index.html
     @application.api_route("/api/{rest:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"])

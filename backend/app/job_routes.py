@@ -192,3 +192,77 @@ def run_reminder_sweep(
         "opt_out_succeeded": opt_out_succeeded,
         "details": details[:50],
     }
+
+
+jobs_poll_router = APIRouter(prefix="/api/jobs", tags=["jobs"])
+
+
+@jobs_poll_router.post("/poll-ndr")
+def poll_ndr_catchup(
+    status: str = Query(default="open"),
+    limit: int = Query(default=100, ge=1, le=500),
+    authorization: str | None = Header(default=None),
+    x_cron_secret: str | None = Header(default=None, alias="X-Cron-Secret"),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Catch up dropped webhooks by polling paginated /v1/ndr idempotently."""
+    from .agent import start_conversation
+    from .db import NDREvent, hash_api_key
+    from .ops_routes import upsert_ndr_event
+
+    _verify_cron_secret(authorization, x_cron_secret)
+    settings = load_settings()
+    api_key = settings.tms_api_key.strip()
+    if not api_key:
+        raise HTTPException(status_code=400, detail="TMS_API_KEY is not configured")
+
+    client = TMSClient(api_key=api_key, session_factory=get_session_factory())
+    max_pages = max(1, (limit + 49) // 50)
+    try:
+        items = client.list_ndrs(status=status, per_page=50, max_pages=max_pages)
+    except TMSError as exc:
+        raise HTTPException(status_code=502, detail=f"TMS polling failed: {exc}") from exc
+
+    key_hash = hash_api_key(api_key)
+    created_convs = 0
+    existing_convs = 0
+    for ndr_dict in items[:limit]:
+        awb = str(ndr_dict.get("awb") or "").strip()
+        if not awb:
+            continue
+        ndr_row = upsert_ndr_event(
+            db,
+            ndr_dict,
+            source="poll",
+            is_eval=False,
+            tenant_key_hash=key_hash,
+        )
+        conv = (
+            db.query(Conversation)
+            .filter(
+                Conversation.awb == awb,
+                Conversation.is_eval.is_(False),
+                Conversation.tms_key_hash == key_hash,
+            )
+            .order_by(Conversation.created_at.desc())
+            .first()
+        )
+        if conv is None:
+            start_conversation(
+                db,
+                ndr_row,
+                tms_api_key=api_key,
+                is_eval=False,
+                source="poll",
+            )
+            created_convs += 1
+        else:
+            existing_convs += 1
+
+    db.commit()
+    return {
+        "fetched": len(items[:limit]),
+        "created_conversations": created_convs,
+        "already_present": existing_convs,
+    }
+

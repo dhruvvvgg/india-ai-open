@@ -81,6 +81,7 @@ def create_eval_conversation(
     client = TMSClient(
         api_key=api_key,
         session_factory=get_session_factory(),
+        max_retry_budget_sec=load_settings().max_sync_retry_budget_sec,
     )
 
     ndr: dict[str, Any] | None = None
@@ -160,6 +161,7 @@ def send_eval_message(
     client = TMSClient(
         api_key=api_key,
         session_factory=get_session_factory(),
+        max_retry_budget_sec=load_settings().max_sync_retry_budget_sec,
     )
 
     try:

@@ -36,10 +36,11 @@ from .db import (
     hash_api_key,
     json_dumps,
     json_loads,
+    lock_conversation,
 )
 from .llm import get_llm_status
 from .pii import mask_address_display, mask_phone_display
-from .tms_client import TMSClient, TMSError, compute_idempotency_key
+from .tms_client import TMSClient, TMSError, TMSReconciliationNeededError, compute_idempotency_key
 
 logger = logging.getLogger("dellivery.ops")
 
@@ -643,14 +644,35 @@ def set_takeover(
     body: TakeoverRequest,
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
-    conv = db.get(Conversation, conversation_id)
+    conv = lock_conversation(db, conversation_id)
     if conv is None:
         raise HTTPException(status_code=404, detail="Conversation not found")
+
+    in_flight_rows = (
+        db.query(TMSAction)
+        .filter(
+            TMSAction.conversation_id == conv.id,
+            TMSAction.status.in_(("PENDING", "IN_FLIGHT")),
+        )
+        .all()
+    )
+    in_flight_actions = [
+        {"id": a.id, "action_type": a.action_type, "status": a.status, "idempotency_key": a.idempotency_key}
+        for a in in_flight_rows
+    ]
+
     conv.taken_over = body.taken_over
+    conv.version = int(conv.version or 1) + 1
     if body.taken_over:
         conv.taken_over_by = body.operator.strip() or "Ops Lead"
         conv.taken_over_at = now_utc()
-        summary = f"Human takeover enabled by {conv.taken_over_by}"
+        if in_flight_actions:
+            summary = (
+                f"Human takeover enabled by {conv.taken_over_by} "
+                f"({len(in_flight_actions)} TMS write(s) already in flight; cannot cancel dispatched request)"
+            )
+        else:
+            summary = f"Human takeover enabled by {conv.taken_over_by}"
     else:
         summary = f"Returned to AI agent by {body.operator.strip() or 'Ops Lead'}"
         conv.taken_over_by = None
@@ -664,7 +686,13 @@ def set_takeover(
             source="ops",
             event_type="HUMAN_TAKEOVER" if body.taken_over else "AI_RESUMED",
             summary=summary,
-            payload_json=json_dumps({"taken_over": body.taken_over, "operator": body.operator}),
+            payload_json=json_dumps(
+                {
+                    "taken_over": body.taken_over,
+                    "operator": body.operator,
+                    "in_flight_actions": in_flight_actions,
+                }
+            ),
             occurred_at=now_utc(),
         )
     )
@@ -673,6 +701,8 @@ def set_takeover(
         "conversation_id": conv.id,
         "taken_over": bool(conv.taken_over),
         "taken_over_by": conv.taken_over_by,
+        "in_flight_actions": in_flight_actions,
+        "version": int(conv.version or 1),
     }
 
 
@@ -764,7 +794,7 @@ def execute_manual_action(
     body: ManualActionRequest,
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
-    conv = db.get(Conversation, conversation_id)
+    conv = lock_conversation(db, conversation_id)
     if conv is None:
         raise HTTPException(status_code=404, detail="Conversation not found")
 
@@ -813,6 +843,12 @@ def execute_manual_action(
     client = _resolve_tms_client_for_convo(conv)
     result: dict[str, Any]
     now = now_utc()
+    needs_reconciliation = False
+
+    next_seq = int(conv.action_seq or 0) + 1
+    conv.action_seq = next_seq
+    conv.version = int(conv.version or 1) + 1
+    db.flush()
 
     if client is not None:
         if norm_action == "address":
@@ -820,7 +856,7 @@ def execute_manual_action(
             try:
                 pin_check = client.check_pincode(pin)
             except TMSError as exc:
-                raise HTTPException(status_code=502, detail=f"Pincode check failed: {exc}") from exc
+                raise HTTPException(status_code=502, detail=f"Pincode check failed (transient outage): {exc}") from exc
             if not pin_check.get("serviceable"):
                 raise HTTPException(
                     status_code=422,
@@ -834,6 +870,7 @@ def execute_manual_action(
                     str(payload.get("slot") or "morning"),
                     note=str(payload.get("note") or f"Manual ops update by {body.operator}"),
                     conversation_id=conv.id,
+                    action_seq=next_seq,
                 )
             elif norm_action == "address":
                 result = client.update_address(
@@ -843,22 +880,47 @@ def execute_manual_action(
                     str(payload.get("city") or conv.city),
                     str(payload.get("pincode") or "").strip(),
                     conversation_id=conv.id,
+                    action_seq=next_seq,
                 )
             elif norm_action == "payment_mode":
-                result = client.switch_to_prepaid(conv.awb, conversation_id=conv.id)
+                result = client.switch_to_prepaid(
+                    conv.awb,
+                    conversation_id=conv.id,
+                    action_seq=next_seq,
+                )
             elif norm_action == "rto":
                 result = client.confirm_rto(
                     conv.awb,
                     str(payload.get("reason") or "Confirmed by ops operator"),
                     conversation_id=conv.id,
+                    action_seq=next_seq,
                 )
             else:
-                result = client.opt_out(conv.awb, conversation_id=conv.id)
+                result = client.opt_out(
+                    conv.awb,
+                    conversation_id=conv.id,
+                    action_seq=next_seq,
+                )
+        except TMSReconciliationNeededError as exc:
+            needs_reconciliation = True
+            result = {
+                "awb": conv.awb,
+                "action": norm_action,
+                "status": "NEEDS_RECONCILIATION",
+                "detail": str(exc),
+            }
         except TMSError as exc:
             raise HTTPException(status_code=502, detail=f"TMS write-back failed: {exc}") from exc
     else:
         # Local demo mode is strictly labeled DEMO_SIMULATED, never fake CONFIRMED.
-        idem_key = compute_idempotency_key("demo", conv.awb, norm_action, payload)
+        idem_key = compute_idempotency_key(
+            "demo",
+            conv.awb,
+            norm_action,
+            payload,
+            conversation_id=conv.id,
+            action_seq=next_seq,
+        )
         existing = db.query(TMSAction).filter(TMSAction.idempotency_key == idem_key).one_or_none()
         if existing is None:
             result = {
@@ -874,6 +936,7 @@ def execute_manual_action(
                     awb=conv.awb,
                     action_type=norm_action,
                     idempotency_key=idem_key,
+                    action_seq=next_seq,
                     status="DEMO_SIMULATED",
                     request_json=json_dumps(payload),
                     response_json=json_dumps(result),
@@ -886,7 +949,10 @@ def execute_manual_action(
         else:
             result = json_loads(existing.response_json, {"awb": conv.awb, "demo_mode": True, "status": "DEMO_SIMULATED"})
 
-    if norm_action == "reattempt":
+    if needs_reconciliation:
+        conv.status = "NEEDS_OPS"
+        conv.outcome = f"{norm_action}_pending_reconciliation"
+    elif norm_action == "reattempt":
         conv.status = "RESOLVED"
         conv.outcome = "reattempt"
         conv.resolved_at = now
@@ -917,9 +983,13 @@ def execute_manual_action(
             conversation_id=conv.id,
             awb=conv.awb,
             source="ops",
-            event_type=f"MANUAL_{norm_action.upper()}",
-            summary=f"Manual ops action '{norm_action}' executed by {body.operator}",
-            payload_json=json_dumps({"payload": payload, "result": result}),
+            event_type=f"MANUAL_{norm_action.upper()}" + ("_NEEDS_RECONCILIATION" if needs_reconciliation else ""),
+            summary=(
+                f"Manual ops action '{norm_action}' by {body.operator} requires TMS reconciliation"
+                if needs_reconciliation
+                else f"Manual ops action '{norm_action}' executed by {body.operator}"
+            ),
+            payload_json=json_dumps({"payload": payload, "result": result, "action_seq": next_seq}),
             occurred_at=now,
         )
     )
@@ -927,10 +997,12 @@ def execute_manual_action(
     return {
         "conversation_id": conv.id,
         "action_type": norm_action,
+        "action_seq": next_seq,
         "status": conv.status,
         "outcome": conv.outcome,
         "payment_link": conv.payment_link,
         "demo_mode": bool(result.get("demo_mode")),
+        "needs_reconciliation": needs_reconciliation,
         "result": result,
     }
 
@@ -1046,6 +1118,12 @@ def get_ops_metrics(
     total_contacted = len(convs)
 
     rescued_count = 0
+    address_only_count = 0
+    prepaid_pending_count = 0
+    unverified_action_count = 0
+    needs_reconciliation_count = 0
+    in_flight_actions_count = 0
+    demo_simulated_count = 0
     rto_count = 0
     opted_out_count = 0
     needs_ops_count = 0
@@ -1058,6 +1136,21 @@ def get_ops_metrics(
     by_reason: Counter[str] = Counter()
     by_language: Counter[str] = Counter()
     by_status: Counter[str] = Counter()
+
+    actions_by_conv: dict[str, list[TMSAction]] = {}
+    if conv_ids:
+        all_actions = (
+            db.query(TMSAction)
+            .filter(TMSAction.conversation_id.in_(conv_ids))
+            .all()
+        )
+        for act in all_actions:
+            actions_by_conv.setdefault(act.conversation_id, []).append(act)
+            st = (act.status or "").upper()
+            if st in ("PENDING", "IN_FLIGHT"):
+                in_flight_actions_count += 1
+            elif st == "DEMO_SIMULATED":
+                demo_simulated_count += 1
 
     for c in convs:
         by_reason[c.reason_code or "UNKNOWN"] += 1
@@ -1072,9 +1165,26 @@ def get_ops_metrics(
             opted_out_count += 1
         if c.status in ("NEEDS_OPS", "ESCALATED"):
             needs_ops_count += 1
+        conv_actions = actions_by_conv.get(c.id, [])
+        has_unverified = any(
+            (a.status or "").upper() in ("PENDING", "IN_FLIGHT", "FAILED", "NEEDS_RECONCILIATION")
+            for a in conv_actions
+        )
+        has_needs_recon = any((a.status or "").upper() == "NEEDS_RECONCILIATION" for a in conv_actions)
         outcome = (c.outcome or "").lower()
-        if outcome in {x.lower() for x in _RESCUED_OUTCOMES} or c.status == "RESCUED":
-            rescued_count += 1
+        if has_needs_recon or outcome.endswith("_pending_reconciliation"):
+            needs_reconciliation_count += 1
+        if outcome in {"address_update", "address"}:
+            address_only_count += 1
+        elif outcome in {"prepaid", "payment_mode", "prepaid_pending"}:
+            prepaid_pending_count += 1
+        elif outcome in {"reattempt", "rescued"} or c.status == "RESCUED":
+            if has_unverified:
+                unverified_action_count += 1
+            else:
+                rescued_count += 1
+        elif has_unverified and c.status in ("RESOLVED", "NEEDS_OPS"):
+            unverified_action_count += 1
         if outcome in {x.lower() for x in _RTO_OUTCOMES} or c.status == "RTO_CONFIRMED":
             rto_count += 1
         if c.status in _RESOLVED_STATUSES or c.resolved_at is not None:
@@ -1085,6 +1195,9 @@ def get_ops_metrics(
                 delta_min = (r_at - c_at).total_seconds() / 60.0
                 if delta_min >= 0:
                     resolve_minutes.append(delta_min)
+
+    actioned_pending_count = address_only_count + prepaid_pending_count + unverified_action_count
+    delivered_rescued_count = 0
 
     median_resolve = round(statistics.median(resolve_minutes), 2) if resolve_minutes else None
     if conv_ids:
@@ -1139,6 +1252,14 @@ def get_ops_metrics(
         "total_contacted": total_contacted,
         "total_resolved": total_resolved,
         "rescued_count": rescued_count,
+        "delivered_rescued_count": delivered_rescued_count,
+        "address_only_count": address_only_count,
+        "prepaid_pending_count": prepaid_pending_count,
+        "actioned_pending_count": actioned_pending_count,
+        "unverified_action_count": unverified_action_count,
+        "needs_reconciliation_count": needs_reconciliation_count,
+        "in_flight_actions_count": in_flight_actions_count,
+        "demo_simulated_count": demo_simulated_count,
         "rto_count": rto_count,
         "opted_out_count": opted_out_count,
         "needs_ops_count": needs_ops_count,
@@ -1153,6 +1274,10 @@ def get_ops_metrics(
         "messages_outbound_count": outbound_msgs,
         "messages_inbound_count": inbound_msgs,
         "include_eval": include_eval,
+        "rescued_definition": (
+            "Verified reattempt outcomes only. Excludes unverified/in-flight/reconciliation-pending writes, "
+            "PREPAID_PENDING, and address-only edits. Physical delivered_rescued_count awaits carrier POD."
+        ),
         "cost": {
             "measured_llm_usd": measured_llm_usd,
             "measured_llm_inr": measured_llm_inr,
@@ -1339,5 +1464,13 @@ def get_eval_report(mode: str | None = Query(default=None)) -> dict[str, Any]:
         ho_data = json_loads(holdout_path.read_text(encoding="utf-8"), None)
         if isinstance(ho_data, dict):
             data["blind_holdout"] = ho_data
+
+    untouched_path = data_dir / "untouched_holdout_v1_results.json"
+    if not untouched_path.exists():
+        untouched_path = repo_reports / "untouched_holdout_v1_results.json"
+    if untouched_path.exists():
+        uh_data = json_loads(untouched_path.read_text(encoding="utf-8"), None)
+        if isinstance(uh_data, dict):
+            data["untouched_holdout"] = uh_data
 
     return data

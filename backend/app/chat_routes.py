@@ -20,11 +20,16 @@ from .db import (
     hash_api_key,
 )
 from .ops_routes import serialize_conversation_summary, upsert_ndr_event
+from .rate_limit import enforce_public_ip_rate_limit
 from .tms_client import TMSClient, TMSError
 
 logger = logging.getLogger("dellivery.chat")
 
-router = APIRouter(prefix="/api/chat", tags=["chat"])
+router = APIRouter(
+    prefix="/api/chat",
+    tags=["chat"],
+    dependencies=[Depends(enforce_public_ip_rate_limit)],
+)
 
 # Verified serviceable sample pincodes per pilot city for local demo mode only.
 _CITY_DEFAULTS: dict[str, tuple[str, str, str]] = {

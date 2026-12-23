@@ -10,11 +10,12 @@ import re
 import threading
 import time
 from collections.abc import Callable
-from datetime import timedelta, timezone
+from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from typing import Any
 
 import httpx
+from sqlalchemy import delete, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -22,6 +23,8 @@ from .config import load_settings, now_utc
 from .db import (
     PincodeCache,
     TMSAction,
+    TMSRateHit,
+    _is_serverless_db_mode,
     get_session_factory,
     hash_api_key,
     json_dumps,
@@ -33,6 +36,7 @@ logger = logging.getLogger(__name__)
 PINCODE_RE = re.compile(r"^\d{6}$")
 PINCODE_CACHE_TTL = timedelta(hours=24)
 MAX_ALLOWED_RPM = 24
+RECONCILE_CLOCK_SKEW_SEC = 5.0
 
 
 class TMSError(Exception):
@@ -60,14 +64,26 @@ class TMSRetryExhaustedError(TMSError):
     """Raised when retries are exhausted and reconciliation did not confirm the write."""
 
 
+class TMSReconciliationNeededError(TMSError):
+    """Raised when write outcome is ambiguous or already in flight and requires reconciliation."""
+
+
 def canonical_json(payload: dict[str, Any]) -> str:
     return json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
 def compute_idempotency_key(
-    key_hash: str, awb: str, action_type: str, payload: dict[str, Any]
+    key_hash: str,
+    awb: str,
+    action_type: str,
+    payload: dict[str, Any],
+    *,
+    conversation_id: str | None = None,
+    action_seq: int | None = None,
 ) -> str:
-    raw = f"{key_hash}:{awb}:{action_type}:{canonical_json(payload)}"
+    conv_part = str(conversation_id or "").strip()
+    seq_part = int(action_seq or 0)
+    raw = f"{key_hash}:{awb}:{conv_part}:{seq_part}:{action_type}:{canonical_json(payload)}"
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
@@ -95,6 +111,20 @@ def _ensure_utc(dt: Any) -> Any:
     if getattr(dt, "tzinfo", None) is None:
         return dt.replace(tzinfo=timezone.utc)
     return dt.astimezone(timezone.utc)
+
+
+def _parse_timestamp_utc(value: Any) -> datetime | None:
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return _ensure_utc(value)
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        return _ensure_utc(datetime.fromisoformat(text.replace("Z", "+00:00")))
+    except ValueError:
+        return None
 
 
 def _norm_text(value: Any) -> str:
@@ -134,7 +164,7 @@ class TokenBucket:
         self._last = self._clock()
         self._lock = threading.Lock()
 
-    def acquire(self) -> float:
+    def acquire(self, max_wait_sec: float | None = None) -> float:
         """Consume 1 token, sleeping only if depleted. Returns seconds waited."""
         waited = 0.0
         while True:
@@ -148,6 +178,76 @@ class TokenBucket:
                     return waited
                 deficit = 1.0 - self._tokens
                 wait_for = deficit / self.refill_per_sec
+            if max_wait_sec is not None and waited + wait_for > max_wait_sec:
+                raise TMSRetryExhaustedError(
+                    "Rate limiter wait exceeded synchronous retry budget",
+                    status_code=429,
+                    error_code="RETRY_BUDGET_EXCEEDED",
+                )
+            self._sleep(wait_for)
+            waited += wait_for
+
+
+class DBSlidingWindowRateLimiter:
+    """DB-backed sliding-window rate limiter shared across serverless/multi-worker instances."""
+
+    def __init__(
+        self,
+        session_factory: sessionmaker[Session],
+        key_hash: str,
+        rate_per_minute: int = MAX_ALLOWED_RPM,
+        *,
+        sleep_fn: Callable[[float], None] = time.sleep,
+    ) -> None:
+        self._session_factory = session_factory
+        self.key_hash = key_hash
+        self.rate_per_minute = max(1, min(MAX_ALLOWED_RPM, int(rate_per_minute)))
+        self._sleep = sleep_fn
+
+    def acquire(self, max_wait_sec: float | None = None) -> float:
+        waited = 0.0
+        while True:
+            now = now_utc()
+            cutoff = now - timedelta(seconds=60)
+            wait_for = 0.0
+            with self._session_factory() as session:
+                session.execute(
+                    delete(TMSRateHit).where(
+                        TMSRateHit.key_hash == self.key_hash,
+                        TMSRateHit.hit_at < cutoff,
+                    )
+                )
+                count = int(
+                    session.execute(
+                        select(func.count(TMSRateHit.id)).where(
+                            TMSRateHit.key_hash == self.key_hash,
+                            TMSRateHit.hit_at >= cutoff,
+                        )
+                    ).scalar()
+                    or 0
+                )
+                if count < self.rate_per_minute:
+                    session.add(TMSRateHit(key_hash=self.key_hash, hit_at=now))
+                    session.commit()
+                    return waited
+                oldest = session.execute(
+                    select(func.min(TMSRateHit.hit_at)).where(
+                        TMSRateHit.key_hash == self.key_hash,
+                        TMSRateHit.hit_at >= cutoff,
+                    )
+                ).scalar()
+                session.commit()
+                if oldest is not None:
+                    oldest_utc = _ensure_utc(oldest)
+                    wait_for = max(0.05, 60.0 - (now - oldest_utc).total_seconds())
+                else:
+                    wait_for = 0.25
+            if max_wait_sec is not None and waited + wait_for > max_wait_sec:
+                raise TMSRetryExhaustedError(
+                    "DB rate limiter wait exceeded synchronous retry budget",
+                    status_code=429,
+                    error_code="RETRY_BUDGET_EXCEEDED",
+                )
             self._sleep(wait_for)
             waited += wait_for
 
@@ -180,10 +280,32 @@ class KeyedRateLimiterRegistry:
 RATE_LIMITER_REGISTRY = KeyedRateLimiterRegistry()
 
 
+def _entry_timestamp_is_fresh(entry: dict[str, Any], action_created_at: datetime | None) -> bool | None:
+    """Return True if fresh, False if strictly older than action_created_at, None if no timestamp."""
+    if action_created_at is None:
+        return True
+    raw_ts = entry.get("at") or entry.get("timestamp") or entry.get("occurred_at") or entry.get("created_at")
+    parsed = _parse_timestamp_utc(raw_ts)
+    if parsed is None:
+        return None
+    threshold = _ensure_utc(action_created_at) - timedelta(seconds=RECONCILE_CLOCK_SKEW_SEC)
+    return parsed >= threshold
+
+
 def _reconcile_shipment(
-    action_type: str, payload: dict[str, Any], shipment: dict[str, Any]
+    action_type: str,
+    payload: dict[str, Any],
+    shipment: dict[str, Any],
+    *,
+    action_created_at: datetime | None = None,
 ) -> dict[str, Any] | None:
-    """Check GET /v1/shipments/{awb} payload to confirm whether a lost write landed."""
+    """Check GET /v1/shipments/{awb} to confirm whether a lost write landed.
+
+    When action_created_at is provided and timeline entries carry timestamps,
+    entries strictly older than action_created_at (minus skew tolerance) are
+    treated as stale prior state. Ambiguous matches return None so callers mark
+    NEEDS_RECONCILIATION instead of falsely confirming success.
+    """
     if not isinstance(shipment, dict):
         return None
     timeline = shipment.get("timeline") or []
@@ -193,6 +315,24 @@ def _reconcile_shipment(
     if action_type == "reattempt":
         want_date = str(payload.get("date", "")).strip()
         want_slot = str(payload.get("slot", "")).strip().lower()
+        matching_entries: list[dict[str, Any]] = []
+        for entry in timeline:
+            if not isinstance(entry, dict):
+                continue
+            ev = str(entry.get("event", "")).upper()
+            detail = str(entry.get("detail", "")).lower()
+            if "REATTEMPT" in ev and want_date and want_date in detail:
+                if not want_slot or want_slot in detail:
+                    matching_entries.append(entry)
+        if matching_entries:
+            fresh_hits = [e for e in matching_entries if _entry_timestamp_is_fresh(e, action_created_at) is True]
+            if fresh_hits:
+                return _recovered_response(shipment, action_type)
+            # Only stale prior entries match this date/slot
+            if action_created_at is not None and all(
+                _entry_timestamp_is_fresh(e, action_created_at) is False for e in matching_entries
+            ):
+                return {"__ambiguous__": True, "reason": "STALE_TIMELINE_MATCH"}
         next_attempt = shipment.get("next_attempt")
         if isinstance(next_attempt, dict):
             got_date = str(next_attempt.get("date", "")).strip()
@@ -201,14 +341,6 @@ def _reconcile_shipment(
                 return _recovered_response(shipment, action_type)
         elif isinstance(next_attempt, str) and want_date and want_date in next_attempt:
             return _recovered_response(shipment, action_type)
-        for entry in timeline:
-            if not isinstance(entry, dict):
-                continue
-            ev = str(entry.get("event", "")).upper()
-            detail = str(entry.get("detail", "")).lower()
-            if "REATTEMPT" in ev and want_date and want_date in detail:
-                if not want_slot or want_slot in detail:
-                    return _recovered_response(shipment, action_type)
         return None
 
     if action_type == "address":
@@ -227,32 +359,61 @@ def _reconcile_shipment(
             return None
         if want_landmark and want_landmark != got_landmark:
             return None
+        addr_entries = [
+            e for e in timeline if isinstance(e, dict) and "ADDRESS" in str(e.get("event", "")).upper()
+        ]
+        if action_created_at is not None and addr_entries:
+            fresh_addr = [e for e in addr_entries if _entry_timestamp_is_fresh(e, action_created_at) is True]
+            if not fresh_addr and all(_entry_timestamp_is_fresh(e, action_created_at) is False for e in addr_entries):
+                return {"__ambiguous__": True, "reason": "STALE_ADDRESS_TIMELINE"}
         return _recovered_response(shipment, action_type)
 
     if action_type == "payment_mode":
         if str(shipment.get("payment_mode", "")).upper() == "PREPAID_PENDING":
             payment_link = shipment.get("payment_link")
+            pay_entries = [
+                e for e in timeline if isinstance(e, dict) and "PAYMENT_LINK" in str(e.get("event", "")).upper()
+            ]
+            if action_created_at is not None and pay_entries:
+                fresh_pay = [e for e in pay_entries if _entry_timestamp_is_fresh(e, action_created_at) is True]
+                if not fresh_pay and all(_entry_timestamp_is_fresh(e, action_created_at) is False for e in pay_entries):
+                    return {"__ambiguous__": True, "reason": "STALE_PAYMENT_TIMELINE"}
             if not payment_link:
-                for entry in reversed(timeline):
-                    if isinstance(entry, dict) and "PAYMENT_LINK" in str(
-                        entry.get("event", "")
-                    ).upper():
-                        payment_link = entry.get("detail")
-                        if payment_link:
+                for entry in reversed(pay_entries):
+                    if _entry_timestamp_is_fresh(entry, action_created_at) is not False:
+                        detail = entry.get("detail")
+                        if detail:
+                            payment_link = detail
                             break
+            if not payment_link:
+                # Never fabricate a missing payment link
+                return {"__ambiguous__": True, "reason": "MISSING_PAYMENT_LINK"}
             recovered = _recovered_response(shipment, action_type)
-            if payment_link:
-                recovered["payment_link"] = payment_link
+            recovered["payment_link"] = payment_link
             return recovered
         return None
 
     if action_type == "rto":
         if str(shipment.get("status", "")).upper() == "RTO_CONFIRMED":
+            rto_entries = [
+                e for e in timeline if isinstance(e, dict) and "RTO" in str(e.get("event", "")).upper()
+            ]
+            if action_created_at is not None and rto_entries:
+                fresh_rto = [e for e in rto_entries if _entry_timestamp_is_fresh(e, action_created_at) is True]
+                if not fresh_rto and all(_entry_timestamp_is_fresh(e, action_created_at) is False for e in rto_entries):
+                    return {"__ambiguous__": True, "reason": "STALE_RTO_TIMELINE"}
             return _recovered_response(shipment, action_type)
         return None
 
     if action_type == "opt_out":
         if shipment.get("opted_out") is True:
+            opt_entries = [
+                e for e in timeline if isinstance(e, dict) and "OPT" in str(e.get("event", "")).upper()
+            ]
+            if action_created_at is not None and opt_entries:
+                fresh_opt = [e for e in opt_entries if _entry_timestamp_is_fresh(e, action_created_at) is True]
+                if not fresh_opt and all(_entry_timestamp_is_fresh(e, action_created_at) is False for e in opt_entries):
+                    return {"__ambiguous__": True, "reason": "STALE_OPT_OUT_TIMELINE"}
             return _recovered_response(shipment, action_type)
         return None
 
@@ -278,13 +439,14 @@ class TMSClient:
         session_factory: sessionmaker[Session] | None = None,
         rate_limit_per_min: int | None = None,
         max_retries: int | None = None,
+        max_retry_budget_sec: float | None = None,
         timeout: float = 15.0,
         backoff_base: float = 0.25,
         backoff_max: float = 4.0,
         sleep_fn: Callable[[float], None] = time.sleep,
         rng: random.Random | None = None,
         transport: httpx.BaseTransport | None = None,
-        token_bucket: TokenBucket | None = None,
+        token_bucket: TokenBucket | DBSlidingWindowRateLimiter | None = None,
         http_client: httpx.Client | None = None,
     ) -> None:
         settings = load_settings()
@@ -298,13 +460,36 @@ class TMSClient:
             1, min(MAX_ALLOWED_RPM, int(rate_limit_per_min or settings.tms_rate_limit_per_min))
         )
         self.max_retries = max(1, int(max_retries or settings.tms_max_retries))
+        self.max_retry_budget_sec = (
+            float(max_retry_budget_sec)
+            if max_retry_budget_sec is not None
+            else float(settings.max_sync_retry_budget_sec)
+        )
         self.backoff_base = backoff_base
         self.backoff_max = backoff_max
         self._sleep = sleep_fn
         self._rng = rng or random.Random()
-        self._bucket = token_bucket or RATE_LIMITER_REGISTRY.get_bucket(
-            self.key_hash, self.rate_limit_per_min
-        )
+
+        use_db_limiter = False
+        if token_bucket is None and self._session_factory is not None:
+            bind = getattr(self._session_factory, "kw", {}).get("bind")
+            dialect = bind.dialect.name if bind is not None else ""
+            if _is_serverless_db_mode() or dialect == "postgresql":
+                use_db_limiter = True
+
+        if token_bucket is not None:
+            self._bucket: TokenBucket | DBSlidingWindowRateLimiter = token_bucket
+        elif use_db_limiter and self._session_factory is not None:
+            self._bucket = DBSlidingWindowRateLimiter(
+                self._session_factory,
+                self.key_hash,
+                rate_per_minute=self.rate_limit_per_min,
+                sleep_fn=self._sleep,
+            )
+        else:
+            self._bucket = RATE_LIMITER_REGISTRY.get_bucket(
+                self.key_hash, self.rate_limit_per_min
+            )
         self._owns_client = http_client is None
         self._client = http_client or httpx.Client(
             base_url=self.base_url,
@@ -344,6 +529,16 @@ class TMSClient:
             return {}
         return response.json()
 
+    def _sleep_within_budget(self, delay: float, deadline: float | None, method: str, path: str) -> None:
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0 or delay > remaining:
+                raise TMSRetryExhaustedError(
+                    f"TMS request {method} {path} exceeded retry budget ({self.max_retry_budget_sec:.1f}s)",
+                    error_code="RETRY_BUDGET_EXCEEDED",
+                )
+        self._sleep(delay)
+
     def _request_with_retry(
         self,
         method: str,
@@ -353,15 +548,25 @@ class TMSClient:
         json_body: dict[str, Any] | None = None,
         headers: dict[str, str] | None = None,
         on_attempt: Callable[[int], None] | None = None,
+        budget_sec: float | None = None,
     ) -> tuple[int, Any]:
         last_error: Exception | None = None
         last_status: int | None = None
         req_headers = self._headers(headers)
+        effective_budget = self.max_retry_budget_sec if budget_sec is None else budget_sec
+        deadline = (time.monotonic() + effective_budget) if effective_budget and effective_budget > 0 else None
 
         for attempt in range(1, self.max_retries + 1):
             if on_attempt is not None:
                 on_attempt(attempt)
-            self._bucket.acquire()
+            remaining = (deadline - time.monotonic()) if deadline is not None else None
+            if remaining is not None and remaining <= 0.0:
+                raise TMSRetryExhaustedError(
+                    f"TMS request {method} {path} exceeded retry budget ({effective_budget:.1f}s)",
+                    status_code=last_status,
+                    error_code="RETRY_BUDGET_EXCEEDED",
+                )
+            self._bucket.acquire(max_wait_sec=remaining)
             try:
                 response = self._client.request(
                     method,
@@ -382,7 +587,7 @@ class TMSClient:
                 if attempt < self.max_retries:
                     delay = min(self.backoff_max, self.backoff_base * (2 ** (attempt - 1)))
                     jitter = self._rng.uniform(0.0, 0.25 * delay)
-                    self._sleep(delay + jitter)
+                    self._sleep_within_budget(delay + jitter, deadline, method, path)
                     continue
                 raise TMSRetryExhaustedError(
                     f"TMS request {method} {path} failed after {attempt} attempts: {exc}"
@@ -399,7 +604,7 @@ class TMSClient:
                     error_code="RATE_LIMITED",
                 )
                 if attempt < self.max_retries:
-                    self._sleep(retry_after)
+                    self._sleep_within_budget(retry_after, deadline, method, path)
                     continue
                 raise TMSRetryExhaustedError(
                     f"TMS rate limit persisted after {attempt} attempts on {method} {path}",
@@ -421,7 +626,7 @@ class TMSClient:
                 if attempt < self.max_retries:
                     delay = min(self.backoff_max, self.backoff_base * (2 ** (attempt - 1)))
                     jitter = self._rng.uniform(0.0, 0.25 * delay)
-                    self._sleep(delay + jitter)
+                    self._sleep_within_budget(delay + jitter, deadline, method, path)
                     continue
                 raise TMSRetryExhaustedError(
                     f"TMS server error ({status}) persisted after {attempt} attempts on {method} {path}",
@@ -448,7 +653,7 @@ class TMSClient:
                 last_error = exc
                 if attempt < self.max_retries:
                     delay = min(self.backoff_max, self.backoff_base * (2 ** (attempt - 1)))
-                    self._sleep(delay)
+                    self._sleep_within_budget(delay, deadline, method, path)
                     continue
                 raise TMSRetryExhaustedError(
                     f"TMS response body unreadable on {method} {path}: {exc}",
@@ -528,7 +733,7 @@ class TMSClient:
     def check_pincode(self, pincode: str) -> dict[str, Any]:
         """Validate pincode format locally, check 24h DB cache, then query TMS.
 
-        Never caches 5xx or network failures.
+        Never caches 5xx or transient network failures.
         """
         cleaned = str(pincode or "").strip()
         if not PINCODE_RE.match(cleaned):
@@ -536,6 +741,7 @@ class TMSClient:
                 "pincode": cleaned,
                 "valid_format": False,
                 "serviceable": False,
+                "lookup_failed": False,
                 "error_code": "INVALID_PINCODE_FORMAT",
                 "city": None,
                 "state": None,
@@ -554,6 +760,7 @@ class TMSClient:
                         "pincode": cleaned,
                         "valid_format": True,
                         "serviceable": bool(cached.serviceable),
+                        "lookup_failed": False,
                         "error_code": None if cached.serviceable else "NOT_SERVICEABLE",
                         "city": cached.city,
                         "state": cached.state,
@@ -576,6 +783,7 @@ class TMSClient:
                     "pincode": cleaned,
                     "valid_format": True,
                     "serviceable": False,
+                    "lookup_failed": False,
                     "error_code": exc.error_code or "NOT_SERVICEABLE",
                     "city": None,
                     "state": None,
@@ -599,6 +807,7 @@ class TMSClient:
             "pincode": cleaned,
             "valid_format": True,
             "serviceable": serviceable,
+            "lookup_failed": False,
             "error_code": None if serviceable else "NOT_SERVICEABLE",
             "city": city,
             "state": state,
@@ -649,66 +858,98 @@ class TMSClient:
         payload: dict[str, Any],
         *,
         conversation_id: str | None = None,
+        action_seq: int | None = None,
         idempotency_key: str | None = None,
+        claimed_action_id: int | None = None,
     ) -> dict[str, Any]:
         idem_key = idempotency_key or compute_idempotency_key(
-            self.key_hash, awb, action_type, payload
+            self.key_hash,
+            awb,
+            action_type,
+            payload,
+            conversation_id=conversation_id,
+            action_seq=action_seq,
         )
         canonical = canonical_json(payload)
         factory = self._sessions()
+        action_created_at: datetime | None = None
 
-        # Step 1: check existing outbox record or persist PENDING before network call.
+        # Step 1: persist or reuse claimed outbox record marked IN_FLIGHT before HTTP POST.
         with factory() as session:
-            existing = (
-                session.query(TMSAction)
-                .filter(TMSAction.idempotency_key == idem_key)
-                .one_or_none()
-            )
-            if existing is not None:
-                if existing.status in ("CONFIRMED", "RECONCILED") and existing.response_json:
-                    cached = json_loads(existing.response_json, {})
-                    if isinstance(cached, dict):
-                        return cached
-                action_id = existing.id
-                existing.status = "PENDING"
-                existing.error_message = None
-                existing.updated_at = now_utc()
-                session.commit()
-            else:
-                row = TMSAction(
-                    conversation_id=conversation_id,
-                    awb=awb,
-                    action_type=action_type,
-                    idempotency_key=idem_key,
-                    status="PENDING",
-                    request_json=canonical,
-                    response_json=None,
-                    attempts=0,
-                    reconciled=False,
-                    tenant_key_hash=self.key_hash,
-                )
-                session.add(row)
-                try:
-                    session.commit()
+            if claimed_action_id is not None:
+                row = session.get(TMSAction, claimed_action_id)
+                if row is not None:
                     action_id = row.id
-                except IntegrityError:
-                    session.rollback()
-                    raced = (
-                        session.query(TMSAction)
-                        .filter(TMSAction.idempotency_key == idem_key)
-                        .one_or_none()
-                    )
-                    if raced is None:
-                        raise
-                    if raced.status in ("CONFIRMED", "RECONCILED") and raced.response_json:
-                        cached = json_loads(raced.response_json, {})
+                    action_created_at = _ensure_utc(row.created_at) or now_utc()
+                    if row.status in ("CONFIRMED", "RECONCILED") and row.response_json:
+                        cached = json_loads(row.response_json, {})
                         if isinstance(cached, dict):
                             return cached
-                    action_id = raced.id
-                    raced.status = "PENDING"
-                    raced.error_message = None
-                    raced.updated_at = now_utc()
+                    row.status = "IN_FLIGHT"
+                    row.error_message = None
+                    row.updated_at = now_utc()
                     session.commit()
+                else:
+                    claimed_action_id = None
+
+            if claimed_action_id is None:
+                existing = (
+                    session.query(TMSAction)
+                    .filter(TMSAction.idempotency_key == idem_key)
+                    .one_or_none()
+                )
+                if existing is not None:
+                    if existing.status in ("CONFIRMED", "RECONCILED") and existing.response_json:
+                        cached = json_loads(existing.response_json, {})
+                        if isinstance(cached, dict):
+                            return cached
+                    action_id = existing.id
+                    action_created_at = _ensure_utc(existing.created_at) or now_utc()
+                    existing.status = "IN_FLIGHT"
+                    existing.error_message = None
+                    existing.updated_at = now_utc()
+                    session.commit()
+                else:
+                    created = now_utc()
+                    row = TMSAction(
+                        conversation_id=conversation_id,
+                        awb=awb,
+                        action_type=action_type,
+                        action_seq=int(action_seq or 0),
+                        idempotency_key=idem_key,
+                        status="IN_FLIGHT",
+                        request_json=canonical,
+                        response_json=None,
+                        attempts=0,
+                        reconciled=False,
+                        tenant_key_hash=self.key_hash,
+                        created_at=created,
+                        updated_at=created,
+                    )
+                    session.add(row)
+                    try:
+                        session.commit()
+                        action_id = row.id
+                        action_created_at = created
+                    except IntegrityError:
+                        session.rollback()
+                        raced = (
+                            session.query(TMSAction)
+                            .filter(TMSAction.idempotency_key == idem_key)
+                            .one_or_none()
+                        )
+                        if raced is None:
+                            raise
+                        if raced.status in ("CONFIRMED", "RECONCILED") and raced.response_json:
+                            cached = json_loads(raced.response_json, {})
+                            if isinstance(cached, dict):
+                                return cached
+                        action_id = raced.id
+                        action_created_at = _ensure_utc(raced.created_at) or now_utc()
+                        raced.status = "IN_FLIGHT"
+                        raced.error_message = None
+                        raced.updated_at = now_utc()
+                        session.commit()
 
         attempt_counter = {"count": 0}
 
@@ -754,12 +995,24 @@ class TMSClient:
             raise
 
         except (TMSRetryExhaustedError, TMSError) as exc:
-            # Step 3: lost response or exhausted retries -> reconcile via GET /v1/shipments/{awb}.
+            # Step 3: lost response or exhausted retries -> timestamp-aware reconcile via GET /v1/shipments/{awb}.
             reconciled_resp: dict[str, Any] | None = None
+            ambiguous_reason: str | None = None
             try:
                 shipment = self.get_shipment(awb)
-                reconciled_resp = _reconcile_shipment(action_type, payload, shipment)
+                candidate = _reconcile_shipment(
+                    action_type,
+                    payload,
+                    shipment,
+                    action_created_at=action_created_at,
+                )
+                if isinstance(candidate, dict) and candidate.get("__ambiguous__"):
+                    ambiguous_reason = str(candidate.get("reason") or "AMBIGUOUS_STATE")
+                    reconciled_resp = None
+                else:
+                    reconciled_resp = candidate
             except Exception as rec_exc:
+                ambiguous_reason = f"RECONCILE_LOOKUP_FAILED:{type(rec_exc).__name__}"
                 logger.warning(
                     "TMS reconciliation lookup failed for awb=%s action=%s: %s",
                     awb,
@@ -778,6 +1031,10 @@ class TMSClient:
                         row.reconciled = True
                         row.response_json = json_dumps(reconciled_resp)
                         row.error_message = None
+                    elif ambiguous_reason is not None:
+                        row.status = "NEEDS_RECONCILIATION"
+                        row.reconciled = False
+                        row.error_message = f"{ambiguous_reason}: {exc}"
                     else:
                         row.status = "FAILED"
                         row.error_message = str(exc)
@@ -785,6 +1042,12 @@ class TMSClient:
 
             if reconciled_resp is not None:
                 return reconciled_resp
+            if ambiguous_reason is not None:
+                raise TMSReconciliationNeededError(
+                    f"TMS write outcome ambiguous for {action_type} on {awb}: {ambiguous_reason}",
+                    status_code=exc.status_code,
+                    error_code=ambiguous_reason,
+                ) from exc
             raise
 
     def schedule_reattempt(
@@ -795,7 +1058,9 @@ class TMSClient:
         note: str = "",
         *,
         conversation_id: str | None = None,
+        action_seq: int | None = None,
         idempotency_key: str | None = None,
+        claimed_action_id: int | None = None,
     ) -> dict[str, Any]:
         payload = {"date": date, "slot": slot, "note": note}
         return self._execute_idempotent_write(
@@ -804,7 +1069,9 @@ class TMSClient:
             f"/v1/shipments/{awb}/reattempt",
             payload,
             conversation_id=conversation_id,
+            action_seq=action_seq,
             idempotency_key=idempotency_key,
+            claimed_action_id=claimed_action_id,
         )
 
     def update_address(
@@ -816,7 +1083,9 @@ class TMSClient:
         pincode: str,
         *,
         conversation_id: str | None = None,
+        action_seq: int | None = None,
         idempotency_key: str | None = None,
+        claimed_action_id: int | None = None,
     ) -> dict[str, Any]:
         payload = {
             "line1": line1,
@@ -830,7 +1099,9 @@ class TMSClient:
             f"/v1/shipments/{awb}/address",
             payload,
             conversation_id=conversation_id,
+            action_seq=action_seq,
             idempotency_key=idempotency_key,
+            claimed_action_id=claimed_action_id,
         )
 
     def switch_to_prepaid(
@@ -838,7 +1109,9 @@ class TMSClient:
         awb: str,
         *,
         conversation_id: str | None = None,
+        action_seq: int | None = None,
         idempotency_key: str | None = None,
+        claimed_action_id: int | None = None,
     ) -> dict[str, Any]:
         payload = {"mode": "prepaid"}
         return self._execute_idempotent_write(
@@ -847,7 +1120,9 @@ class TMSClient:
             f"/v1/shipments/{awb}/payment-mode",
             payload,
             conversation_id=conversation_id,
+            action_seq=action_seq,
             idempotency_key=idempotency_key,
+            claimed_action_id=claimed_action_id,
         )
 
     def confirm_rto(
@@ -856,7 +1131,9 @@ class TMSClient:
         reason: str,
         *,
         conversation_id: str | None = None,
+        action_seq: int | None = None,
         idempotency_key: str | None = None,
+        claimed_action_id: int | None = None,
     ) -> dict[str, Any]:
         payload = {"reason": reason}
         return self._execute_idempotent_write(
@@ -865,7 +1142,9 @@ class TMSClient:
             f"/v1/shipments/{awb}/rto",
             payload,
             conversation_id=conversation_id,
+            action_seq=action_seq,
             idempotency_key=idempotency_key,
+            claimed_action_id=claimed_action_id,
         )
 
     def opt_out(
@@ -873,7 +1152,9 @@ class TMSClient:
         awb: str,
         *,
         conversation_id: str | None = None,
+        action_seq: int | None = None,
         idempotency_key: str | None = None,
+        claimed_action_id: int | None = None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {}
         return self._execute_idempotent_write(
@@ -882,7 +1163,9 @@ class TMSClient:
             f"/v1/shipments/{awb}/opt-out",
             payload,
             conversation_id=conversation_id,
+            action_seq=action_seq,
             idempotency_key=idempotency_key,
+            claimed_action_id=claimed_action_id,
         )
 
     def register_webhook(self, url: str) -> dict[str, Any]:
@@ -905,6 +1188,7 @@ class TMSClient:
 
 
 __all__ = [
+    "DBSlidingWindowRateLimiter",
     "KeyedRateLimiterRegistry",
     "MAX_ALLOWED_RPM",
     "PINCODE_CACHE_TTL",
@@ -913,6 +1197,7 @@ __all__ = [
     "TMSClient",
     "TMSError",
     "TMSNonRetryableError",
+    "TMSReconciliationNeededError",
     "TMSRetryExhaustedError",
     "TokenBucket",
     "canonical_json",
