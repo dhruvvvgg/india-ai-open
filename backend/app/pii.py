@@ -188,6 +188,18 @@ class PIIVault:
                 out = out.replace(token, self.token_to_value[token])
         return out
 
+    def detokenize_customer_reply(self, text: str) -> str:
+        """Restore ONLY safe flat/house address tokens for customer-facing replies.
+
+        Never restores raw phones, emails, payment IDs, customer names, or API secrets.
+        """
+        out = text or ""
+        for token in sorted(self.token_to_value.keys(), key=len, reverse=True):
+            if token.startswith("[FLAT_") or token == "[FLAT]":
+                if token in out:
+                    out = out.replace(token, self.token_to_value[token])
+        return out
+
     def detokenize_dict(self, data: dict[str, Any]) -> dict[str, Any]:
         """Recursively detokenize string values in a payload dictionary."""
         result: dict[str, Any] = {}

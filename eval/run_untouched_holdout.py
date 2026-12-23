@@ -168,25 +168,50 @@ def _score_case(case: dict[str, Any], tms: _HoldoutTMS, conv_outcome: str | None
 
 
 def main() -> int:
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Run untouched holdout benchmark live on gpt-6.2-sol.")
+    parser.add_argument("--dataset", type=str, default=str(DATASET_PATH))
+    parser.add_argument("--output", type=str, default=str(OUT_MAIN))
+    parser.add_argument("--mirror", type=str, default="")
+    parser.add_argument("--max-spend-usd", type=float, default=MAX_SPEND_USD)
+    parser.add_argument("--label", type=str, default="untouched_holdout_v1")
+    parser.add_argument("--frozen-first-pass", action="store_true")
+    args = parser.parse_args()
+
+    dataset_path = Path(args.dataset)
+    out_main = Path(args.output)
+    out_mirror = Path(args.mirror) if args.mirror else None
+    max_spend = float(args.max_spend_usd)
+
+    # Hard immutability guard: never overwrite frozen v1 raw first-pass record
+    if out_main.name == "untouched_holdout_v1_results.json" and out_main.exists():
+        print("ERROR: Refusing to overwrite frozen untouched_holdout_v1_results.json.", file=sys.stderr)
+        return 3
+    if out_mirror and out_mirror.name == "untouched_holdout_v1_results.json" and out_mirror.exists():
+        print("ERROR: Refusing to overwrite frozen mirror untouched_holdout_v1_results.json.", file=sys.stderr)
+        return 3
+
     if not os.getenv("OPENAI_API_KEY", "").strip():
         print("ERROR: OPENAI_API_KEY missing.", file=sys.stderr)
         return 2
     os.environ["OPENAI_PRIMARY_MODEL"] = MODEL
     os.environ["ENABLE_ASTRA_ESCALATION"] = "false"
-    os.environ["MAX_LLM_SPEND_USD"] = f"{MAX_SPEND_USD:.2f}"
+    os.environ["MAX_LLM_SPEND_USD"] = f"{max_spend:.2f}"
     os.environ["USD_TO_INR"] = f"{USD_TO_INR:.2f}"
 
+    rel_ds = str(dataset_path.relative_to(ROOT)) if dataset_path.is_relative_to(ROOT) else str(dataset_path)
     try:
         dataset_sha = subprocess.check_output(
-            ["git", "log", "-n", "1", "--format=%H", "--", "eval/untouched_holdout_v1.jsonl"],
+            ["git", "log", "-n", "1", "--format=%H", "--", rel_ds],
             cwd=str(ROOT),
             text=True,
         ).strip()
     except Exception:
         dataset_sha = "unknown"
 
-    cases = [json.loads(line) for line in DATASET_PATH.read_text(encoding="utf-8").splitlines() if line.strip()]
-    assert len(cases) == 45, f"Expected 45 cases, got {len(cases)}"
+    cases = [json.loads(line) for line in dataset_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(cases) > 0, f"Dataset is empty: {dataset_path}"
 
     settings = load_settings()
     adapter = LLMAdapter(settings=settings)
@@ -321,13 +346,13 @@ def main() -> int:
     passed_total = sum(1 for r in results if r["passed"])
 
     payload = {
-        "benchmark": "untouched_holdout_v1",
-        "frozen_first_pass": True,
+        "benchmark": args.label,
+        "frozen_first_pass": bool(args.frozen_first_pass),
         "dataset_commit_sha": dataset_sha,
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "model": MODEL,
         "astra_escalation_enabled": False,
-        "max_spend_usd": MAX_SPEND_USD,
+        "max_spend_usd": max_spend,
         "usd_to_inr": USD_TO_INR,
         "total": len(results),
         "passed": passed_total,
@@ -361,12 +386,13 @@ def main() -> int:
         "cases": results,
     }
 
-    OUT_MAIN.parent.mkdir(parents=True, exist_ok=True)
-    OUT_MIRROR.parent.mkdir(parents=True, exist_ok=True)
+    out_main.parent.mkdir(parents=True, exist_ok=True)
     raw = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
-    OUT_MAIN.write_text(raw, encoding="utf-8")
-    OUT_MIRROR.write_text(raw, encoding="utf-8")
-    print(f"\nDONE: {passed_total}/{len(results)} ({payload['accuracy_pct']}%) | T0={tier0_total} T1={tier1_total} | P50={p50}ms P95={p95}ms | USD=${total_usd:.6f} (INR {total_inr:.4f})")
+    out_main.write_text(raw, encoding="utf-8")
+    if out_mirror is not None:
+        out_mirror.parent.mkdir(parents=True, exist_ok=True)
+        out_mirror.write_text(raw, encoding="utf-8")
+    print(f"\nDONE ({args.label}): {passed_total}/{len(results)} ({payload['accuracy_pct']}%) | T0={tier0_total} T1={tier1_total} | P50={p50}ms P95={p95}ms | USD=${total_usd:.6f} (INR {total_inr:.4f})")
     return 0
 
 

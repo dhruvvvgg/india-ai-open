@@ -1473,4 +1473,20 @@ def get_eval_report(mode: str | None = Query(default=None)) -> dict[str, Any]:
         if isinstance(uh_data, dict):
             data["untouched_holdout"] = uh_data
 
+    untouched_pf_path = data_dir / "untouched_holdout_v1_postfix_regression.json"
+    if not untouched_pf_path.exists():
+        untouched_pf_path = repo_reports / "untouched_holdout_v1_postfix_regression.json"
+    if untouched_pf_path.exists():
+        uh_pf_data = json_loads(untouched_pf_path.read_text(encoding="utf-8"), None)
+        if isinstance(uh_pf_data, dict):
+            data["untouched_holdout_v1_postfix"] = uh_pf_data
+
+    untouched_v2_path = data_dir / "untouched_holdout_v2_results.json"
+    if not untouched_v2_path.exists():
+        untouched_v2_path = repo_reports / "untouched_holdout_v2_results.json"
+    if untouched_v2_path.exists():
+        uh_v2_data = json_loads(untouched_v2_path.read_text(encoding="utf-8"), None)
+        if isinstance(uh_v2_data, dict):
+            data["untouched_holdout_v2"] = uh_v2_data
+
     return data

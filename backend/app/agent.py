@@ -398,7 +398,8 @@ def _save_outbound(
     channel: str = "whatsapp",
     metadata: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    safe_text, flags = enforce_output_safety(text, conv.language, customer_phone=customer_phone)
+    customer_text = vault.detokenize_customer_reply(text)
+    safe_text, flags = enforce_output_safety(customer_text, conv.language, customer_phone=customer_phone)
     masked = vault.mask(safe_text, known_phones=[customer_phone] if customer_phone else None, mask_flat_numbers=False)
     row = Message(
         conversation_id=conv.id,
@@ -1320,13 +1321,13 @@ def _handle_address_candidate(
                 "pincode": pincode,
             }
             _set_pending_action(conv, draft)
-            conv.state = "AWAITING_ADDRESS"
+            conv.state = "AWAITING_INFO"
             ask = {
-                "en": f"Pincode {pincode} is valid. Please share the full house/flat number and street address.",
-                "hinglish": f"Pincode {pincode} valid hai. Kripya pura house/flat number aur street address bhejein.",
-                "hi": f"पिनकोड {pincode} मान्य है। कृपया पूरा घर/फ्लैट नंबर और पता साझा करें।",
-                "ta": f"பின்கோடு {pincode} செல்லுபடியாகும். முழு வீட்டு எண் மற்றும் தெரு முகவரியைப் பகிரவும்.",
-            }.get(conv.language, f"Pincode {pincode} is valid. Please share your complete street address.")
+                "en": f"Pincode {pincode} is valid. Please share your house/flat number, street address, and a nearby landmark.",
+                "hinglish": f"Pincode {pincode} valid hai. Kripya apna house/flat number, street address aur nearby landmark bhejein.",
+                "hi": f"पिनकोड {pincode} मान्य है। कृपया अपना घर/फ्लैट नंबर, पूरा पता और पास का पहचान-चिह्न (landmark) साझा करें।",
+                "ta": f"பின்கோடு {pincode} செல்லுபடியாகும். முழு வீட்டு எண், தெரு முகவரி மற்றும் அருகிலுள்ள அடையாளத்தைப் (landmark) பகிரவும்.",
+            }.get(conv.language, f"Pincode {pincode} is valid. Please share your house/flat number, street address, and landmark.")
             msg = _save_outbound(session, conv, ask, vault=vault, customer_phone=customer_phone, channel=channel)
             return msg, None
 
@@ -1561,7 +1562,8 @@ def _propose_reattempt_with_ist_guard(
     session: Session,
     conv: Conversation,
     *,
-    day_offset: int,
+    date_iso: str | None = None,
+    day_offset: int | None = None,
     slot: str,
     vault: PIIVault,
     policy: dict[str, Any],
@@ -1578,14 +1580,26 @@ def _propose_reattempt_with_ist_guard(
         return _response_dict(conv, [msg])
 
     base_d = (reference_utc or now_utc()).astimezone(IST).date()
-    cand_date = base_d + timedelta(days=int(day_offset))
+    cand_date = None
+    if date_iso:
+        try:
+            cand_date = datetime.fromisoformat(str(date_iso).strip()[:10]).date()
+        except ValueError:
+            cand_date = None
+    if cand_date is None and day_offset is not None:
+        cand_date = base_d + timedelta(days=int(day_offset))
+    if cand_date is None:
+        valid_dates_fallback = valid_reattempt_dates_ist(reference_utc=reference_utc)
+        cand_date = datetime.fromisoformat(valid_dates_fallback[0]).date()
+
+    resolved_offset = (cand_date - base_d).days
     valid_dates = valid_reattempt_dates_ist(reference_utc=reference_utc)
     target_slot = slot if slot in ("morning", "afternoon", "evening") else "afternoon"
 
     if cand_date.weekday() == 6 or cand_date.isoformat() not in valid_dates:
         # Pick next valid non-Sunday date within [today_ist, today_ist + 3]
         sug_iso = None
-        for offset in range(max(0, int(day_offset) + 1), 4):
+        for offset in range(max(0, resolved_offset + 1), 4):
             d = base_d + timedelta(days=offset)
             if d.weekday() != 6:
                 sug_iso = d.isoformat()
@@ -1614,7 +1628,7 @@ def _propose_reattempt_with_ist_guard(
     cand_iso = cand_date.isoformat()
     _set_pending_action(
         conv,
-        {"type": "reattempt", "date": cand_iso, "day_offset": int(day_offset), "slot": target_slot},
+        {"type": "reattempt", "date": cand_iso, "day_offset": resolved_offset, "slot": target_slot},
     )
     conv.state = "AWAITING_CONFIRMATION"
     day_lbl = _format_day_label(cand_iso, conv.language, reference_utc=reference_utc)
@@ -1986,17 +2000,17 @@ def handle_customer_message(
                 session.commit()
                 return _response_dict(conv, [msg])
 
-        # (3) malformed 5-digit pincode rejection
+        # (3) malformed 5-digit pincode OR bare 6-digit pincode reply on active address_draft
         if isinstance(pending, dict) and pending.get("type") == "address_draft":
-            _good_pin, bad_pin = is_only_pincode_update(clean_text)
-            if bad_pin:
+            good_pin, bad_pin = is_only_pincode_update(clean_text)
+            if bad_pin or good_pin:
                 _bump_tier0(conv)
                 msg, rej = _handle_address_candidate(
                     session,
                     conv,
                     line1=pending.get("line1") or None,
                     landmark=pending.get("landmark") or None,
-                    pincode=None,
+                    pincode=good_pin,
                     malformed_pincode=bad_pin,
                     vault=vault,
                     tms_client=tms_client,
@@ -2046,6 +2060,7 @@ def handle_customer_message(
             conversation_id=conv.id,
             convo_llm_calls=conv.llm_calls_count,
             convo_astra_calls=conv.astra_calls_count,
+            reference_utc=reference_utc,
         )
         if llm_res.tier >= 1:
             conv.llm_calls_count += 1
@@ -2100,12 +2115,13 @@ def handle_customer_message(
                 return _handle_no_promise(session, conv, vault=vault, customer_phone=ctx["customer_phone"], channel=channel)
             if cls.intent == "redirect":
                 return _handle_redirect(session, conv, vault=vault, customer_phone=ctx["customer_phone"], channel=channel)
-            if cls.intent == "reattempt" and cls.day_offset is not None and cls.slot:
+            if cls.intent == "reattempt" and (cls.date_iso or cls.day_offset is not None):
                 return _propose_reattempt_with_ist_guard(
                     session,
                     conv,
+                    date_iso=cls.date_iso,
                     day_offset=cls.day_offset,
-                    slot=cls.slot,
+                    slot=cls.slot or "afternoon",
                     vault=vault,
                     policy=policy,
                     customer_phone=ctx["customer_phone"],
@@ -2116,10 +2132,17 @@ def handle_customer_message(
             elif cls.intent == "address_update":
                 re_date = None
                 re_slot = None
-                if cls.day_offset is not None and cls.slot in ("morning", "afternoon", "evening"):
+                if (cls.date_iso or cls.day_offset is not None) and cls.slot in ("morning", "afternoon", "evening"):
                     base_d = (reference_utc or now_utc()).astimezone(IST).date()
-                    cand_d = base_d + timedelta(days=int(cls.day_offset))
-                    if cand_d.weekday() != 6 and cand_d.isoformat() in valid_reattempt_dates_ist(reference_utc=reference_utc):
+                    cand_d = None
+                    if cls.date_iso:
+                        try:
+                            cand_d = datetime.fromisoformat(str(cls.date_iso).strip()[:10]).date()
+                        except ValueError:
+                            cand_d = None
+                    if cand_d is None and cls.day_offset is not None:
+                        cand_d = base_d + timedelta(days=int(cls.day_offset))
+                    if cand_d is not None and cand_d.weekday() != 6 and cand_d.isoformat() in valid_reattempt_dates_ist(reference_utc=reference_utc):
                         re_date = cand_d.isoformat()
                         re_slot = cls.slot
                 use_line1 = cls.line1 or (pending.get("line1") if isinstance(pending, dict) and pending.get("type") == "address_draft" else None)

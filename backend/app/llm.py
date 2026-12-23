@@ -7,6 +7,7 @@ import logging
 import threading
 import time
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta
 from typing import Any
 from uuid import uuid4
 
@@ -15,7 +16,7 @@ from pydantic import BaseModel, Field, ValidationError
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from .config import Settings, compute_llm_cost_inr, compute_llm_cost_usd, load_settings, now_utc
+from .config import IST, Settings, compute_llm_cost_inr, compute_llm_cost_usd, load_settings, now_utc
 from .db import (
     LLMSpendReservation,
     LLMUsageLog,
@@ -40,7 +41,16 @@ SYSTEM_PROMPT_PREFIX = (
     "Never invent order details, never promise refunds, discounts, coupons, cashback, compensation, or free delivery, "
     "and always mirror the customer's language/script (en, hinglish, hi in Devanagari, ta in Tamil script). "
     "Valid intents: reattempt, address_update, prepaid, rto, confirm, reject, opt_out, close_politely, no_promise, redirect, clarify. "
-    "When pending_action is non-null, classify customer agreement as 'confirm' and disagreement/cancellation of the proposed action as 'reject'. "
+    "DATES: Use today_ist, valid_dates_ist_labeled, and invalid_sunday_dates as strict anchors. Whenever the customer mentions "
+    "a date, relative day, or weekday (even a Sunday or out-of-window date), set date_iso to that exact YYYY-MM-DD value "
+    "(prefer date_iso over day_offset). Do NOT reject Sundays in prose alone; classify as intent='reattempt' with date_iso set "
+    "so the server can reject the Sunday deterministically and propose the nearest valid IST date. "
+    "ADDRESSES: When pending_action is 'address_draft' and the customer provides only a 6-digit pincode without a street address, "
+    "classify as intent='address_update' with pincode set and line1=null (never claim the update is confirmed). "
+    "ABUSE: Classify mixed-script insults, profanity, or hostility (such as Devanagari + Roman Hinglish words like 'bakwas', "
+    "'ghatiya', 'useless', or 'stop wasting my time' combined with insults/frustration) as intent='close_politely' with zero TMS writes. "
+    "When pending_action is 'reattempt', 'address_update', 'prepaid', or 'rto', classify customer agreement as 'confirm' and "
+    "disagreement/cancellation of the proposed action as 'reject'. "
     "Return ONLY valid JSON with no markdown fences."
 )
 
@@ -70,6 +80,7 @@ STRICT_JSON_SCHEMA: dict[str, Any] = {
                 "intent": {"type": "string", "enum": sorted(ALLOWED_INTENTS)},
                 "confidence": {"type": "number"},
                 "reply": {"type": "string"},
+                "date_iso": {"type": ["string", "null"]},
                 "day_offset": {"type": ["integer", "null"]},
                 "slot": {"type": ["string", "null"], "enum": ["morning", "afternoon", "evening", None]},
                 "line1": {"type": ["string", "null"]},
@@ -81,6 +92,7 @@ STRICT_JSON_SCHEMA: dict[str, Any] = {
                 "intent",
                 "confidence",
                 "reply",
+                "date_iso",
                 "day_offset",
                 "slot",
                 "line1",
@@ -102,6 +114,7 @@ class LLMClassification(BaseModel):
     intent: str
     confidence: float = Field(ge=0.0, le=1.0)
     reply: str = ""
+    date_iso: str | None = None
     day_offset: int | None = None
     slot: str | None = None
     line1: str | None = None
@@ -128,6 +141,14 @@ class LLMResult:
     masked_prompt_sent: str | None = None
 
 
+def _label_iso_date(iso_str: str) -> str:
+    try:
+        dt = datetime.fromisoformat(iso_str).date()
+        return f"{dt.isoformat()} ({dt.strftime('%a')})"
+    except ValueError:
+        return iso_str
+
+
 def _build_user_payload(
     masked_text: str,
     language: str,
@@ -136,7 +157,16 @@ def _build_user_payload(
     attempt_no: int,
     pending_action_type: str | None,
     valid_dates: list[str],
+    reference_utc: datetime | None = None,
 ) -> str:
+    base_d = (reference_utc or now_utc()).astimezone(IST).date()
+    today_labeled = f"{base_d.isoformat()} ({base_d.strftime('%a')})"
+    valid_labeled = [_label_iso_date(d) for d in valid_dates]
+    invalid_sundays = [
+        f"{(base_d + timedelta(days=offset)).isoformat()} (Sun)"
+        for offset in range(0, 8)
+        if (base_d + timedelta(days=offset)).weekday() == 6
+    ]
     return json.dumps(
         {
             "language": language,
@@ -144,7 +174,10 @@ def _build_user_payload(
             "courier_remark": courier_remark,
             "attempt_no": attempt_no,
             "pending_action": pending_action_type,
+            "today_ist": today_labeled,
             "valid_dates_ist": valid_dates,
+            "valid_dates_ist_labeled": valid_labeled,
+            "invalid_sunday_dates": invalid_sundays,
             "customer_message": masked_text,
         },
         ensure_ascii=False,
@@ -434,6 +467,7 @@ class LLMAdapter:
         convo_llm_calls: int = 0,
         convo_astra_calls: int = 0,
         use_fast_model: bool = False,
+        reference_utc: datetime | None = None,
     ) -> LLMResult:
         """Mask text via PIIVault and invoke Tier 1 (with 1 schema retry) and gated Tier 2 Astra escalation."""
         if not self.is_live_enabled:
@@ -456,6 +490,7 @@ class LLMAdapter:
             attempt_no=attempt_no,
             pending_action_type=pending_action_type,
             valid_dates=valid_dates,
+            reference_utc=reference_utc,
         )
 
         primary_model = self.settings.openai_fast_model if use_fast_model else self.settings.openai_primary_model

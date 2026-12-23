@@ -1,6 +1,6 @@
 {
   "mode": "deterministic",
-  "generated_at": "2026-12-23T06:17:37.375233+00:00",
+  "generated_at": "2026-12-23T06:36:10.043971+00:00",
   "total": 300,
   "passed": 300,
   "accuracy": 1.0,
@@ -15,7 +15,7 @@
   "total_customer_turns": 499,
   "tier0_turns": 499,
   "tier1_turns": 0,
-  "elapsed_sec": 10.585,
+  "elapsed_sec": 10.222,
   "by_language": {
     "en": {
       "total": 94,
