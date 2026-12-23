@@ -8,7 +8,7 @@ make setup
 make build-web
 make verify
 ```
-`make verify` runs `pytest -v` (113/113), `eval/run_eval.py --mode deterministic` (300/300 fixture replay over 49 templates), auto-starts uvicorn on `127.0.0.1:8765` to run Playwright E2E (12/12) and tears it down cleanly, and executes `scripts/audit_numbers.py`.
+`make verify` runs `pytest -v` (117/117), `eval/run_eval.py --mode deterministic` (300/300 fixture replay over 49 templates), auto-starts uvicorn on `127.0.0.1:8765` to run Playwright E2E (12/12) and tears it down cleanly, and executes `scripts/audit_numbers.py`.
 
 To run the app interactively:
 ```bash
@@ -46,7 +46,7 @@ curl -s http://localhost:8000/api/health | jq
 1. Navigate to `http://localhost:8000/analytics`.
 2. Inspect live JSON served from `/api/ops/eval-report`:
    - 300/300 deterministic fixture replay (49 repeated templates), 11/11 malformed pincode rejections, 118/118 script fidelity, 0 safety violations.
-   - Generalization progression: `6/25 -> 25/25` red-team suite, `11/15 -> 15/15` first holdout, and raw first-pass **`30/45 (66.67%)`** on the frozen untouched holdout (`b904480`).
+   - Generalization progression: `6/25 -> 25/25` red-team audit v1, `11/15 -> 15/15` blind holdout v1, `30/45 -> 35/45` untouched holdout v1 (`b904480`, capped at `$0.18` on regression), and **`11/15` raw first-pass** on frozen untouched holdout v2 (`5bca1a7`).
    - Scenario unit economics (`INR 0.4549` per contacted NDR, `INR 0.7457` per actioned rescue at 61.0%, `INR 1.0653` per delivered rescue at 70% delivery) vs the INR 10.00 ceiling, plus interactive RTO savings calculator.
 
 ## 6. Automated Judge Eval Hooks

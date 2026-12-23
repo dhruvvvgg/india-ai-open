@@ -31,14 +31,15 @@ Status: Frozen after red-team audit remediation, full `make verify`, and 9/9 liv
 | Rem-Web | `efeb3c1` | Backend-aligned status filter, unmasked manual address guard, IST date picker, Voice modal fixes, fixed RTO calculator, stricter E2E |
 | Rem-QA | `e452ebd` | Expanded live TMS sandbox verification (9/9 scenarios) |
 
-## Post-Remediation & Phase 7 Verification Snapshot
+## Post-Remediation & Phase 8 Verification Snapshot
 - **`make verify`:** Exit 0 (auto-started uvicorn on `127.0.0.1:8765`, cleanly torn down).
-- **Backend, safety, concurrency & chaos tests (`pytest -v`):** **113/113 passed, 0 failed, 0 skipped** (includes independent zero-shared-code safety tests + crash-restart/race tests).
+- **Backend, safety, concurrency & chaos tests (`pytest -v`):** **117/117 passed, 0 failed, 0 skipped** (includes independent zero-shared-code safety tests, crash-restart/race tests, and `tests/test_phase8_fixes.py`).
 - **Live PostgreSQL 16 compatibility (`scripts/verify_postgres.py`):** **8/8 checks passed** on temporary Docker `postgres:16-alpine` (`prepare_threshold=None` with 0 server-side prepared statements, 11 brands seeded, concurrent two-tenant isolation, Fernet cross-engine round-trip, `SELECT ... FOR UPDATE`, `IntegrityError`, DB sliding-window limiter, advisory-lock spend reservation).
 - **Deterministic fixture replay (`n=300`, 49 repeated templates):** **300/300 (100.00%)**, `11/11` pincode rejections, `118/118` (100.00%) script fidelity, `0` safety violations.
-- **Red-team adversarial progression (`tests/test_adversarial_eval.py`):** **`6/25 -> 25/25`** (100.0%).
-- **First messy live holdout (`eval/blind_holdout_cases.jsonl`, tuned once):** **`11/15 -> 15/15`** (`gpt-6.2-sol`: `$0.0124`; `gpt-6-luna`: `$0.0012`).
-- **Frozen untouched live holdout (`eval/untouched_holdout_v1.jsonl` at `b904480`, raw first pass):** **`30/45 (66.67%)`**, `0` safety violations, `18/18` script fidelity, `T0=1 / T1=86`, P50 `2330.7 ms`, P95 `5120.8 ms`, `$0.160750` (`en` 7/9, `hinglish` 5/9, `hi` 5/9, `ta` 6/9, `tanglish` 7/9). Not retuned; failures logged honestly in `docs/DECISIONS.md` (`D24`).
+- **Red-team audit v1 (`tests/test_adversarial_eval.py`):** **`6/25 raw -> 25/25 regression`** (100.0%).
+- **Blind holdout v1 (`eval/blind_holdout_cases.jsonl`):** **`11/15 raw -> 15/15 regression`** (`gpt-6.2-sol`: `$0.0124`; `gpt-6-luna`: `$0.0012`).
+- **Untouched holdout v1 (`eval/untouched_holdout_v1.jsonl` at `b904480`):** **`30/45 raw -> 35/45 regression`** (`$0.18` cap hit at `UH-40`; `0` safety violations; all 9 targeted live fixes flipped to PASS). Frozen raw record never overwritten.
+- **Frozen untouched holdout v2 (`eval/untouched_holdout_v2.jsonl` at `5bca1a7`):** **`11/15 (73.33%)` raw first pass**, `0` safety violations, `6/6` script fidelity, `T0=2 / T1=27`, P50 `2392.2 ms`, P95 `2778.5 ms`, `$0.069494`. Not retuned (`docs/DECISIONS.md` `D26`).
 - **Live TMS sandbox (`RUN_LIVE_TMS=1 python3 tests/test_live_sandbox.py`):** **9/9 scenarios passed** against `https://d2fx6o52qv8n2b.cloudfront.net`.
 - **Playwright E2E (`CHROMIUM_PATH=/usr/bin/google-chrome`):** **12/12 passed** across desktop (`1440x900`) and mobile (`390x844`), zero console/page errors, zero 404s.
 - **Git history secret/raw scan:** 0 real secrets, 0 `.env`/`.db`/`data/raw*` files across all historical commits.

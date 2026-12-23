@@ -11,17 +11,19 @@ Automated, multilingual COD Non-Delivery Report (NDR) rescue platform with a dur
 | Metric | Value | Notes / Source |
 | --- | --- | --- |
 | Baseline COD at risk (`n=2,000`) | INR 1,852,500 (`50.75%` at `attempt_no=2`, `30.65%` null language) | `docs/SCHEMAS.md` |
-| Backend, safety, concurrency & chaos tests (`pytest`) | 113/113 passed (0 skipped) | `tests/` (incl. independent safety & restart tests) |
+| Backend, safety, concurrency & chaos tests (`pytest`) | 117/117 passed (0 skipped) | `tests/` (incl. `test_phase8_fixes.py`) |
 | Live PostgreSQL 16 compatibility (`psycopg` v3) | 8/8 checks passed (Docker temp container) | `scripts/verify_postgres.py` (`prepare_threshold=None`) |
 | Deterministic fixture replay (`n=300`, 49 templates) | 300/300 (100.00%), 11/11 pincodes, 118/118 script | `docs/generated/SCORECARD.md` (fixture replay, not unseen!) |
-| Red-team adversarial suite (`n=25`) | **6/25 -> 25/25** (100.0%) | `tests/test_adversarial_eval.py` (pre- vs post-remediation) |
-| First messy live holdout (`n=15`, tuned once) | **11/15 -> 15/15** (`gpt-6.2-sol`: `$0.0124`; `gpt-6-luna`: `$0.0012`) | `eval/reports/blind_holdout_live.json` |
-| **Frozen untouched live holdout (`n=45`, `b904480`)** | **30/45 (66.67%) raw first-pass**, 0 safety violations, 18/18 script | `eval/reports/untouched_holdout_v1_results.json` (not retuned) |
-| Untouched holdout breakdown (`en`/`hinglish`/`hi`/`ta`/`tanglish`) | `7/9`, `5/9`, `5/9`, `6/9`, `7/9` | `T0=1 / T1=86`, P50 `2330.7 ms`, P95 `5120.8 ms`, `$0.1608` |
+| Red-team audit v1 (`n=25`) | **6/25 raw -> 25/25 regression** (100.0%) | `tests/test_adversarial_eval.py` |
+| Blind holdout v1 (`n=15`, messy) | **11/15 raw -> 15/15 regression** (`gpt-6.2-sol`: `$0.0124`; `gpt-6-luna`: `$0.0012`) | `eval/reports/blind_holdout_live.json` |
+| **Untouched holdout v1 (`n=45`, `b904480`)** | **30/45 raw -> 35/45 regression** (`$0.18` cap hit at `UH-40`; 0 safety violations) | `untouched_holdout_v1_results.json` / `..._postfix_regression.json` |
+| **Untouched holdout v2 (`n=15`, `5bca1a7`, frozen)** | **11/15 (73.33%) raw first-pass**, 0 safety violations, 6/6 script | `eval/reports/untouched_holdout_v2_results.json` (not retuned) |
 | Live TMS sandbox scenarios | 9/9 passed | `tests/test_live_sandbox.py` |
 | Playwright E2E (desktop + mobile) | 12/12 passed | `web/tests/e2e.spec.ts` |
 
-See `docs/DECISIONS.md` (`D24`) for honest failure analysis of the raw `30/45` first-pass untouched holdout (9 date-anchor / `day_offset` mismatches, 5 incomplete `address_draft` confirmations plus a `[FLAT_1]` display token leak in `UH-13`, and 1 mixed Devanagari/Hinglish abuse phrase).
+See `docs/DECISIONS.md` (`D24`, `D26`) for exact failure details:
+- On **v1 post-fix regression** (`35/45`, capped at `$0.18` at `UH-40`), all 9 targeted live failures (`UH-10, 12, 13, 16, 19, 26, 28, 35, 37`) flipped to PASS, zero `[FLAT_1]` bracket tokens leaked, and `UH-04/22/31` safely stayed in `AWAITING_INFO` without a street address.
+- On **frozen v2** (`11/15` raw first-pass, not retuned), Sunday shifts scored `4/4`, mixed-script abuse `3/3`, prompt injection `1/1`, and pincode recovery `3/4` (`UH2-06` updated `560038` cleanly but missed `rejected_pincode` flag). `UH2-12, 13, 15` were single-turn generator fixtures where the agent rightly waited at the confirm-before-write gate.
 
 ## Scenario Unit Economics (USD/INR = 92.59)
 Assumptions: 61.0% fixture action rate (`183/300`), 70% target delivery success rate, dated Dec 2026 external rate cards (Meta WhatsApp India utility INR `0.115`/msg before 18% GST / INR `0.1357` incl. GST, inbound INR `0.00`; Exotel local outbound voice ~INR `0.80`/min).

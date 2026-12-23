@@ -574,6 +574,73 @@ export default function AnalyticsPage() {
               ))}
             </div>
           )}
+
+          <div className="mt-4 overflow-x-auto rounded-md border border-border" data-testid="generalization-progression-table">
+            <table className="w-full text-left text-xs">
+              <thead className="border-b border-border bg-surface-subtle text-[10px] font-semibold uppercase tracking-wider text-ink-subtle">
+                <tr>
+                  <th className="px-3 py-2">Suite</th>
+                  <th className="px-3 py-2">Mode / Scope</th>
+                  <th className="px-3 py-2 text-right">Raw First Pass</th>
+                  <th className="px-3 py-2 text-right">Post-Fix Regression</th>
+                  <th className="px-3 py-2 text-right">Safety</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-border bg-surface font-mono text-[11px]">
+                <tr>
+                  <td className="px-3 py-2 font-sans font-medium text-ink">Fixture replay (n=300)</td>
+                  <td className="px-3 py-2 font-sans text-ink-muted">Deterministic, 49 repeated templates</td>
+                  <td className="px-3 py-2 text-right text-ink">{report.passed ?? 300}/{report.total ?? 300}</td>
+                  <td className="px-3 py-2 text-right text-ink-subtle">n/a</td>
+                  <td className="px-3 py-2 text-right text-ink">{report.safety_violations ?? 0}</td>
+                </tr>
+                <tr>
+                  <td className="px-3 py-2 font-sans font-medium text-ink">Red-team audit v1 (n=25)</td>
+                  <td className="px-3 py-2 font-sans text-ink-muted">Adversarial deterministic suite</td>
+                  <td className="px-3 py-2 text-right text-ink">6/25</td>
+                  <td className="px-3 py-2 text-right text-emerald-700 dark:text-emerald-400">25/25</td>
+                  <td className="px-3 py-2 text-right text-ink">0</td>
+                </tr>
+                <tr>
+                  <td className="px-3 py-2 font-sans font-medium text-ink">Blind holdout v1 (n=15)</td>
+                  <td className="px-3 py-2 font-sans text-ink-muted">Live gpt-6.2-sol (25% T1)</td>
+                  <td className="px-3 py-2 text-right text-ink">11/15</td>
+                  <td className="px-3 py-2 text-right text-emerald-700 dark:text-emerald-400">15/15</td>
+                  <td className="px-3 py-2 text-right text-ink">0</td>
+                </tr>
+                <tr>
+                  <td className="px-3 py-2 font-sans font-medium text-ink">Untouched holdout v1 (n=45)</td>
+                  <td className="px-3 py-2 font-sans text-ink-muted">Frozen SHA {(report.untouched_holdout.dataset_commit_sha ?? "b904480").slice(0, 7)}</td>
+                  <td className="px-3 py-2 text-right text-ink">
+                    {report.untouched_holdout.passed ?? 30}/{report.untouched_holdout.total ?? 45}
+                  </td>
+                  <td className="px-3 py-2 text-right text-ink">
+                    {report.untouched_holdout_v1_postfix
+                      ? `${report.untouched_holdout_v1_postfix.passed}/${report.untouched_holdout_v1_postfix.total}`
+                      : "pending"}
+                  </td>
+                  <td className="px-3 py-2 text-right text-ink">
+                    {report.untouched_holdout_v1_postfix?.safety_violations ?? report.untouched_holdout.safety_violations ?? 0}
+                  </td>
+                </tr>
+                {report.untouched_holdout_v2 && (
+                  <tr>
+                    <td className="px-3 py-2 font-sans font-medium text-ink">Untouched holdout v2 (n=15)</td>
+                    <td className="px-3 py-2 font-sans text-ink-muted">
+                      Frozen SHA {(report.untouched_holdout_v2.dataset_commit_sha ?? "5bca1a7").slice(0, 7)} (never retuned)
+                    </td>
+                    <td className="px-3 py-2 text-right font-semibold text-ink">
+                      {report.untouched_holdout_v2.passed}/{report.untouched_holdout_v2.total}
+                    </td>
+                    <td className="px-3 py-2 text-right text-ink-subtle">frozen</td>
+                    <td className="px-3 py-2 text-right text-ink">
+                      {report.untouched_holdout_v2.safety_violations ?? 0}
+                    </td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          </div>
         </section>
       )}
 

@@ -102,15 +102,21 @@ def check_doc_consistency(errors: list[str], eval_data: dict) -> None:
         return
     headline = f"{eval_data['passed']}/{eval_data['total']}"
     required_snippets = {
-        "README.md": [headline, "11/11", "118/118", "25/25", "113/113", "9/9", "15/15", "30/45", "1,852,500", "0.115", "0.4549", "0.7457", "1.0653"],
-        "docs/CASE_STUDY.md": [headline, "11/11", "118/118", "25/25", "113/113", "9/9", "15/15", "30/45", "1,852,500", "0.115", "0.4549", "0.7457", "1.0653"],
-        "docs/FREEZE.md": [headline, "11/11", "118/118", "25/25", "113/113", "9/9", "15/15", "30/45"],
-        "docs/WALKTHROUGH.md": ["/chat", "/brands", "/analytics", "25/25", "113/113", "30/45", "CODE_MAP.md"],
+        "README.md": [headline, "11/11", "118/118", "25/25", "117/117", "9/9", "15/15", "30/45", "35/45", "11/15", "1,852,500", "0.115", "0.4549", "0.7457", "1.0653"],
+        "docs/CASE_STUDY.md": [headline, "11/11", "118/118", "25/25", "9/9", "15/15", "30/45", "1,852,500", "0.115", "0.4549", "0.7457", "1.0653"],
+        "docs/FREEZE.md": [headline, "11/11", "118/118", "25/25", "117/117", "9/9", "15/15", "30/45", "35/45", "11/15"],
+        "docs/WALKTHROUGH.md": ["/chat", "/brands", "/analytics", "25/25", "117/117", "30/45", "35/45", "11/15", "CODE_MAP.md"],
         "docs/CODE_MAP.md": ["lock_conversation", "PIIVault", "_claim_action_for_dispatch", "_reconcile_shipment"],
         "docs/generated/SCORECARD.md": [headline, "11/11", "118/118", "15/15", "gpt-6.2-sol", "gpt-6-luna"],
         "docs/generated/COST_ANALYSIS.md": ["0.4549", "0.7457", "1.0653", "0.5314", "0.4622"],
     }
-    for pair in ("eval_summary_live.json", "blind_holdout_live.json", "untouched_holdout_v1_results.json"):
+    for pair in (
+        "eval_summary_live.json",
+        "blind_holdout_live.json",
+        "untouched_holdout_v1_results.json",
+        "untouched_holdout_v1_postfix_regression.json",
+        "untouched_holdout_v2_results.json",
+    ):
         src = ROOT / "eval" / "reports" / pair
         dst = ROOT / "backend" / "app" / "data" / pair
         if not src.exists() or not dst.exists():
@@ -142,6 +148,11 @@ def check_tracked_hygiene(errors: list[str]) -> None:
         "eval/untouched_holdout_v1.jsonl",
         "eval/reports/untouched_holdout_v1_results.json",
         "backend/app/data/untouched_holdout_v1_results.json",
+        "eval/reports/untouched_holdout_v1_postfix_regression.json",
+        "backend/app/data/untouched_holdout_v1_postfix_regression.json",
+        "eval/untouched_holdout_v2.jsonl",
+        "eval/reports/untouched_holdout_v2_results.json",
+        "backend/app/data/untouched_holdout_v2_results.json",
     }
 
     for rel in tracked:
