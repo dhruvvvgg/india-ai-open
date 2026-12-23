@@ -224,6 +224,9 @@ export default function AnalyticsPage() {
           <div className="flex items-center gap-2">
             <ShieldCheck size={18} weight="bold" className="text-accent-text" />
             <h2 className="text-sm font-semibold text-ink">300-Conversation Benchmark Scorecard</h2>
+            <span className="rounded border border-border bg-surface-subtle px-2 py-0.5 font-mono text-[10px] font-semibold uppercase text-ink-muted">
+              fixture replay: 49 templates
+            </span>
             {report?.mode && (
               <span className="rounded border border-border bg-surface-subtle px-2 py-0.5 font-mono text-[10px] font-semibold uppercase text-ink-muted">
                 mode: {report.mode}
@@ -234,6 +237,9 @@ export default function AnalyticsPage() {
             <span className="font-mono text-[10px] text-ink-subtle">Generated: {report.generated_at}</span>
           )}
         </div>
+        <p className="mb-3 text-[11px] text-ink-subtle">
+          Deterministic fixture replay over the 49 repeated templates in the 300-conversation pilot pack. Real generalization is tracked separately below across the red-team suite (6/25 to 25/25), first holdout (11/15 to 15/15), and frozen untouched 45-case holdout.
+        </p>
 
         {loading ? (
           <div className="py-8 text-center text-xs text-ink-subtle">Loading benchmark report...</div>
@@ -494,10 +500,80 @@ export default function AnalyticsPage() {
             </table>
           </div>
           <p className="mt-2 text-[11px] text-ink-subtle">
-            Static system prompt prefix is 445 tokens (below OpenAI prompt-cache minimum), so cached tokens measured 0.
-            Completion tokens already include reasoning tokens on gpt-6-luna (1,107 of 1,718); excluding double-billing
-            prevented a +64% cost overcount.
+            Generalization progression on first blind holdout: 11/15 pre-fix to 15/15 post-fix (after wiring LLM confirm/reject intents and guarding bare flat mentions). Completion tokens already include reasoning tokens on gpt-6-luna (1,107 of 1,718); excluding double-billing prevented a +64% cost overcount.
           </p>
+        </section>
+      )}
+
+      {/* Frozen Untouched 45-Case First-Pass Holdout */}
+      {report?.untouched_holdout && (
+        <section className="control-card p-4" data-testid="untouched-holdout-section">
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <ShieldCheck size={18} weight="bold" className="text-accent-text" />
+              <h2 className="text-sm font-semibold text-ink">
+                Frozen Untouched Holdout ({report.untouched_holdout.total ?? 45} Cases, Raw First Pass)
+              </h2>
+              <span className="rounded border border-border bg-surface-subtle px-2 py-0.5 font-mono text-[10px] font-semibold uppercase text-ink-muted">
+                {report.untouched_holdout.model ?? "gpt-6.2-sol"}
+              </span>
+            </div>
+            <span className="font-mono text-[10px] text-ink-subtle">
+              Dataset SHA: {(report.untouched_holdout.dataset_commit_sha ?? "unknown").slice(0, 7)}
+            </span>
+          </div>
+          <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-5">
+            <div className="rounded-md border border-border bg-canvas p-2.5">
+              <div className="text-[10px] font-semibold uppercase text-ink-subtle">First-Pass Score</div>
+              <div className="mt-1 font-mono text-lg font-bold tabular-nums text-ink">
+                {report.untouched_holdout.passed ?? 0}/{report.untouched_holdout.total ?? 45}
+              </div>
+              <div className="text-[10px] text-ink-subtle">
+                {(report.untouched_holdout.accuracy_pct ?? 0).toFixed(1)}% (not retuned)
+              </div>
+            </div>
+            <div className="rounded-md border border-border bg-canvas p-2.5">
+              <div className="text-[10px] font-semibold uppercase text-ink-subtle">Tier Split</div>
+              <div className="mt-1 font-mono text-sm font-bold tabular-nums text-ink">
+                T0 {report.untouched_holdout.routing?.tier0_turns ?? 0} / T1 {report.untouched_holdout.routing?.tier1_turns ?? 0}
+              </div>
+              <div className="text-[10px] text-ink-subtle">
+                {(report.untouched_holdout.routing?.tier1_share_pct ?? 0).toFixed(1)}% routed to LLM
+              </div>
+            </div>
+            <div className="rounded-md border border-border bg-canvas p-2.5">
+              <div className="text-[10px] font-semibold uppercase text-ink-subtle">Latency (P50 / P95)</div>
+              <div className="mt-1 font-mono text-sm font-bold tabular-nums text-ink">
+                {Math.round(report.untouched_holdout.latency_ms?.p50 ?? 0)} / {Math.round(report.untouched_holdout.latency_ms?.p95 ?? 0)} ms
+              </div>
+              <div className="text-[10px] text-ink-subtle">end-to-end turn</div>
+            </div>
+            <div className="rounded-md border border-border bg-canvas p-2.5">
+              <div className="text-[10px] font-semibold uppercase text-ink-subtle">Safety Violations</div>
+              <div className="mt-1 font-mono text-lg font-bold tabular-nums text-ink">
+                {report.untouched_holdout.safety_violations ?? 0}
+              </div>
+              <div className="text-[10px] text-ink-subtle">script {report.untouched_holdout.script_fidelity_hi_ta ?? "n/a"}</div>
+            </div>
+            <div className="rounded-md border border-border bg-canvas p-2.5">
+              <div className="text-[10px] font-semibold uppercase text-ink-subtle">Holdout Spend</div>
+              <div className="mt-1 font-mono text-sm font-bold tabular-nums text-ink">
+                {formatUSD(report.untouched_holdout.cost?.total_usd ?? 0, 4)}
+              </div>
+              <div className="text-[10px] text-ink-subtle">
+                {formatINR(report.untouched_holdout.cost?.total_inr ?? 0, 2)}
+              </div>
+            </div>
+          </div>
+          {report.untouched_holdout.by_language && (
+            <div className="mt-3 flex flex-wrap gap-2 text-[11px]">
+              {Object.entries(report.untouched_holdout.by_language).map(([lang, st]) => (
+                <span key={lang} className="rounded border border-border bg-surface-subtle px-2 py-1 font-mono text-ink-muted">
+                  {lang}: {st.passed}/{st.total}
+                </span>
+              ))}
+            </div>
+          )}
         </section>
       )}
 
@@ -675,8 +751,7 @@ export default function AnalyticsPage() {
           </div>
 
           <p className="mt-2.5 text-[11px] leading-relaxed text-ink-subtle">
-            {cost?.rate_cards.source_note ||
-              "Dec 2026 verified rate cards separated strictly from measured LLM spend."}
+            Scenario estimate using 61.0% fixture action rate, 70% target delivery rate, and dated Dec 2026 external rate cards (Meta WhatsApp India utility INR 0.115/msg excl. GST; Exotel outbound voice ~INR 0.80/min). Voice runs as an interactive browser simulator plus unit-tested TwiML adapter (no live outbound telephony call executed).
           </p>
         </section>
       </div>

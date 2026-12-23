@@ -29,33 +29,33 @@ Target outcomes over 4 weeks:
 
 ## Unit Economics & Cost Separation
 
-- **Verified Dec 2026 external rate cards:** Meta WhatsApp Business Platform India utility messages cost INR 0.115/msg before 18% GST (~INR 0.1357 incl. GST, effective 1 Oct 2026); inbound messages cost INR 0. Exotel India published local outbound voice reference is ~INR 0.80/min (national ~INR 1.15/min, 60-second pulse).
-- **Deterministic Tier 0 routing:** INR 0.00 LLM cost for structured intents, opt-out detection, regex pincode checks, and confirmations.
-- **Live OpenAI API cost (measured, USD/INR = 92.59, `$1.80` session cap):** Structured 300-convo live run hit 100% Tier 0 offload (`$0.00` LLM; INR `0.4549`/NDR, INR `0.7457`/actioned rescue at 61.0%, INR `1.0653`/delivered rescue at 42.7%). On the messy 15-case blind holdout (25% Tier 1 live), `gpt-6.2-sol` measured `$0.0124` (INR `0.0765`/NDR; blended INR `0.5314`/NDR, INR `0.8711`/actioned, INR `1.2445`/delivered) and `gpt-6-luna` measured `$0.0012` (INR `0.0073`/NDR; blended INR `0.4622`/NDR, INR `0.7577`/actioned, INR `1.0824`/delivered), both scoring 15/15.
+- **Verified Dec 2026 external rate cards:** Meta WhatsApp India utility costs INR 0.115/msg excl. 18% GST (~INR 0.1357 incl., effective 1 Oct 2026); inbound is INR 0. Exotel local outbound voice is ~INR 0.80/min (national ~INR 1.15/min, 60s pulse).
+- **Tier 0 routing:** INR 0.00 LLM cost for explicit opt-out, exact yes/no confirmations, and 5-digit pincodes.
+- **Scenario economics (USD/INR = 92.59; 61.0% actioned, 70% delivered):** 300-case fixture replay (49 repeated templates) hit 100% Tier 0 (`$0.00` LLM; INR `0.4549`/NDR, `0.7457`/actioned, `1.0653`/delivered). Messy 15-case holdout (25% Tier 1): `gpt-6.2-sol` `$0.0124` (blended INR `0.5314`/NDR), `gpt-6-luna` `$0.0012` (`0.4622`/NDR). Frozen 45-case holdout (`b904480`, 98.9% Tier 1): `gpt-6.2-sol` scored `30/45` raw (`$0.1608`, 0 safety violations).
 
 ## Scope vs Non-Scope
 
-**In scope (pilot):**
+**In scope:**
 
-- Reliable NDR ingestion via paginated polling plus webhook fast path, rate-limited at `<= 24 req/min` per key.
-- Multilingual chat resolution (English, Hindi, Hinglish, Tamil) within 30 minutes.
-- Write-back for reattempt (today to +3 days IST, no Sundays), address update (after 6-digit regex and `GET /v1/pincodes/{pincode}` check), COD-to-prepaid link echo, RTO on insistent refusal, and `STOP` opt-out.
-- Reversible `PIIVault` masking customer name, phone, email, payment IDs, API keys, and flat/house numbers before LLM calls while keeping locality, landmark, city, and pincode parseable for extraction, plus global redaction of raw addresses and PII from application logs.
-- Ops console showing every conversation, human takeover, SLA status, and rescue economics.
-- Voice escalation adapter (simulator default plus TwiML Twilio adapter) for non-responders after one reminder.
+- Paginated polling plus webhooks (`POST /api/webhooks/tms`, `POST /api/jobs/poll-ndr`), capped at `<= 24 req/min` per key.
+- Multilingual chat (English, Hindi, Hinglish, Tamil) in a WhatsApp-style simulator within 30 minutes.
+- Write-back: reattempt (today to +3 days IST, no Sundays), address update (after 6-digit and pincode checks), prepaid link echo, RTO on refusal, and `STOP` opt-out.
+- Reversible `PIIVault` masking known names, ASCII/Devanagari phones, emails, payment IDs, keys, and flat numbers (not arbitrary third-party NER), plus log/traceback redaction.
+- Ops console: conversations, human takeover, SLA status, and metrics excluding unverified writes, `PREPAID_PENDING`, and address-only edits.
+- Voice fallback: browser simulator plus unit-tested TwiML adapter (no live telephony calls).
 
-**Out of scope (pilot):**
+**Out of scope:**
 
-- Payment gateway collection or refunds (TMS issues `payment_link`; we only echo it).
-- Promising refunds, discounts, or free delivery (strictly prohibited by brands).
-- Multi-reminder outreach campaigns (capped at 1 reminder before human handoff).
-- Courier route optimization or warehouse exception handling.
+- Payment collection/refunds (TMS issues `payment_link`).
+- Refund, discount, or free-delivery promises.
+- Multi-reminder campaigns (hard-capped at 1 reminder).
+- Route optimization or warehouse exceptions.
 
 ## Key Risks & Mitigations
 
-1. **Double-booked re-attempts:** Durable `tms_actions` outbox stores `PENDING` before POST, reuses `Idempotency-Key`, and reconciles lost responses via `GET /v1/shipments/{awb}`.
-2. **PII leakage to third-party AI:** `PIIVault` strips names, phones, emails, payment IDs, API keys, and flat/house numbers prior to LLM calls (preserving locality, landmark, city, and pincode for parsing). Application logs redact raw addresses and PII globally; TMS API keys are Fernet-encrypted at rest.
-3. **Unserviceable or malformed pincodes:** Local `^\d{6}$` validation plus 24h `pincode_cache` blocks bad writes without wasting API quota.
-4. **Compliance violations (STOP, promises, spam):** Deterministic `STOP` handler triggers `/opt-out` and halts outreach permanently; clause-scoped safety guard blocks refund/discount promises; reminder count is hard-capped at 1.
-5. **Flaky TMS and dropped webhooks:** Polling remains primary; bounded retries honor `Retry-After` on 429 and backoff on 5xx; non-429 4xx fail fast.
-6. **Abusive or insistent-refusal customers:** Polite close with zero write-back on abuse; immediate RTO without arguing on insistent refusal.
+1. **Double-booked re-attempts:** Atomic `version`/`action_seq` claim logs `IN_FLIGHT` before POST, reuses `Idempotency-Key`, and reconciles lost responses via timestamp-checked `GET`.
+2. **PII leakage:** `PIIVault` masks known PII before LLM calls; logs/tracebacks scrub PII globally; TMS keys are Fernet-encrypted.
+3. **Bad pincodes:** `^\d{6}$` regex plus 24h `pincode_cache`; transient outages never cache as unserviceable.
+4. **Compliance:** Deterministic `STOP` triggers `/opt-out` permanently; clause-scoped guard blocks promises; max 1 reminder.
+5. **Flaky TMS:** Polling fallback, 429 `Retry-After`, 5xx backoff within 20s budget; non-429 4xx fail fast.
+6. **Abuse/refusal:** Polite close with zero writes on abuse; RTO on insistent refusal.

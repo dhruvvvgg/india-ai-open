@@ -332,6 +332,37 @@ export interface EvalReport {
       median_llm_ms: number;
     }>;
   };
+  untouched_holdout?: {
+    benchmark?: string;
+    frozen_first_pass?: boolean;
+    dataset_commit_sha?: string;
+    generated_at?: string;
+    model?: string;
+    total?: number;
+    passed?: number;
+    failed?: number;
+    accuracy_pct?: number;
+    safety_violations?: number;
+    script_fidelity_hi_ta?: string;
+    routing?: {
+      tier0_turns?: number;
+      tier1_turns?: number;
+      total_turns?: number;
+      tier1_share_pct?: number;
+    };
+    latency_ms?: {
+      p50?: number;
+      p95?: number;
+      max?: number;
+    };
+    cost?: {
+      llm_calls?: number;
+      total_usd?: number;
+      total_inr?: number;
+    };
+    by_language?: Record<string, { passed: number; total: number }>;
+    by_intent?: Record<string, { passed: number; total: number }>;
+  };
   raw?: Record<string, unknown>;
 }
 

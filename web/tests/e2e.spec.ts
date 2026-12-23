@@ -246,6 +246,11 @@ test.describe("Dellivery NDR Rescue Console E2E", () => {
     await expect(page.getByTestId("live-holdout-section")).toBeVisible();
     await expect(page.getByTestId("live-holdout-section").getByRole("cell", { name: "gpt-6.2-sol" })).toBeVisible();
     await expect(page.getByTestId("live-holdout-section").getByRole("cell", { name: "gpt-6-luna" })).toBeVisible();
+    if (report.untouched_holdout) {
+      const uh = page.getByTestId("untouched-holdout-section");
+      await expect(uh).toBeVisible();
+      await expect(uh).toContainText(`${report.untouched_holdout.passed}/${report.untouched_holdout.total}`);
+    }
     const main = page.getByRole("main");
     await expect(main.getByText("OpenAI Spend Circuit-Breaker")).toBeVisible();
     await expect(main.getByText("gpt-6.2-sol").last()).toBeVisible();

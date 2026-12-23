@@ -352,7 +352,7 @@ export function VoiceCallModal({
             </div>
             <div>
               <h2 id="voice-modal-title" className="text-sm font-semibold text-ink">
-                Outbound Voice Call Simulator
+                Interactive Browser Voice Simulator (TwiML Adapter)
               </h2>
               <div className="flex flex-wrap items-center gap-2 font-mono text-[11px] text-ink-muted">
                 <span>{awb}</span>

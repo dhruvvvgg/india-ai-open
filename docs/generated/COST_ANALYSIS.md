@@ -1,6 +1,6 @@
 # Unit Economics & Cost Analysis
 
-Generated: 2026-12-22T08:46:14.316214+00:00
+Generated: 2026-12-23T06:17:37.375233+00:00
 
 This report strictly separates **measured** LLM token spend from **external Dec 2026 channel rate cards**.
 
@@ -21,7 +21,7 @@ OpenAI hybrid pricing configured for live runs (USD per 1M tokens, USD/INR = 92.
 - Structured 300-convo live eval (`eval_summary_live.json`): 499/499 turns handled at Tier 0 (**$0.000000**).
 - Messy 15-case blind holdout (`gpt-6.2-sol`, 25% Tier 1 live): **$0.012394 (INR 1.1476)**, avg INR 0.0765/NDR. Blended with channel cost: INR 0.5314/NDR, INR 0.8711/actioned, INR 1.2445/delivered.
 - Messy 15-case blind holdout (`gpt-6-luna`, 25% Tier 1 live): **$0.001189 (INR 0.1101)**, avg INR 0.0073/NDR. Blended with channel cost: INR 0.4622/NDR, INR 0.7577/actioned, INR 1.0824/delivered.
-- Prompt cache note: static system prompt prefix is 445 tokens (below OpenAI's cache threshold), so `cached_tokens=0` was observed honestly. On `gpt-6-luna`, `completion_tokens` (1,718) already included `reasoning_tokens` (1,107); excluding double-billing prevented a +64% cost overcount.
+- Reasoning token billing note: on `gpt-6-luna`, `completion_tokens` (1,718) already included `reasoning_tokens` (1,107); excluding double-billing prevented a +64% cost overcount.
 
 ## 2. External Channel Rate Cards (Dec 2026 Verified Estimates)
 

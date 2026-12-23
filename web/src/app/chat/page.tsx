@@ -206,7 +206,7 @@ export default function ChatSimulatorPage() {
     <div className="flex flex-col gap-3">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 className="text-lg font-semibold tracking-tight text-ink">WhatsApp &amp; Voice Simulator</h1>
+          <h1 className="text-lg font-semibold tracking-tight text-ink">WhatsApp-Style Chat &amp; Voice Simulator</h1>
           <p className="text-xs text-ink-subtle">
             Test live multilingual conversations (English, Hinglish, Hindi Devanagari, Tamil script), pincode checks, prepaid links, and outbound voice calls.
           </p>

@@ -31,18 +31,21 @@ Status: Frozen after red-team audit remediation, full `make verify`, and 9/9 liv
 | Rem-Web | `efeb3c1` | Backend-aligned status filter, unmasked manual address guard, IST date picker, Voice modal fixes, fixed RTO calculator, stricter E2E |
 | Rem-QA | `e452ebd` | Expanded live TMS sandbox verification (9/9 scenarios) |
 
-## Post-Remediation & Phase 6 Verification Snapshot
+## Post-Remediation & Phase 7 Verification Snapshot
 - **`make verify`:** Exit 0 (auto-started uvicorn on `127.0.0.1:8765`, cleanly torn down).
-- **Backend, adversarial & chaos tests (`pytest -v`):** **97/97 passed, 0 failed, 0 skipped**.
-- **Unseen adversarial suite (`tests/test_adversarial_eval.py`):** **25/25 (100.0%)** (up from 6/25 pre-remediation).
-- **300-conversation deterministic & live eval (`eval/run_eval.py`):** **300/300 (100.00%)**, `11/11` pincode rejections, `118/118` (100.00%) script fidelity, `0` safety violations, `499/499` Tier 0 turns (`$0.000000`).
-- **15-case messy blind holdout (live OpenAI, USD/INR = 92.59):** `gpt-6.2-sol` **15/15** (`$0.012394` / INR `1.1476`, 3,066 ms median LLM); `gpt-6-luna` **15/15** (`$0.001189` / INR `0.1101`, 2,236 ms median LLM); 0 safety violations; total session spend `$0.032049` (INR `2.97`) vs `$1.80` cap.
+- **Backend, safety, concurrency & chaos tests (`pytest -v`):** **113/113 passed, 0 failed, 0 skipped** (includes independent zero-shared-code safety tests + crash-restart/race tests).
+- **Live PostgreSQL 16 compatibility (`scripts/verify_postgres.py`):** **8/8 checks passed** on temporary Docker `postgres:16-alpine` (`prepare_threshold=None` with 0 server-side prepared statements, 11 brands seeded, concurrent two-tenant isolation, Fernet cross-engine round-trip, `SELECT ... FOR UPDATE`, `IntegrityError`, DB sliding-window limiter, advisory-lock spend reservation).
+- **Deterministic fixture replay (`n=300`, 49 repeated templates):** **300/300 (100.00%)**, `11/11` pincode rejections, `118/118` (100.00%) script fidelity, `0` safety violations.
+- **Red-team adversarial progression (`tests/test_adversarial_eval.py`):** **`6/25 -> 25/25`** (100.0%).
+- **First messy live holdout (`eval/blind_holdout_cases.jsonl`, tuned once):** **`11/15 -> 15/15`** (`gpt-6.2-sol`: `$0.0124`; `gpt-6-luna`: `$0.0012`).
+- **Frozen untouched live holdout (`eval/untouched_holdout_v1.jsonl` at `b904480`, raw first pass):** **`30/45 (66.67%)`**, `0` safety violations, `18/18` script fidelity, `T0=1 / T1=86`, P50 `2330.7 ms`, P95 `5120.8 ms`, `$0.160750` (`en` 7/9, `hinglish` 5/9, `hi` 5/9, `ta` 6/9, `tanglish` 7/9). Not retuned; failures logged honestly in `docs/DECISIONS.md` (`D24`).
 - **Live TMS sandbox (`RUN_LIVE_TMS=1 python3 tests/test_live_sandbox.py`):** **9/9 scenarios passed** against `https://d2fx6o52qv8n2b.cloudfront.net`.
 - **Playwright E2E (`CHROMIUM_PATH=/usr/bin/google-chrome`):** **12/12 passed** across desktop (`1440x900`) and mobile (`390x844`), zero console/page errors, zero 404s.
-- **Hygiene & audit (`scripts/audit_numbers.py`):** `AUDIT PASSED`, eval mirror byte-identical, zero em/en dashes, zero tracked raw/secret/DB/tsbuildinfo files, zero AI attribution in git commits.
+- **Git history secret/raw scan:** 0 real secrets, 0 `.env`/`.db`/`data/raw*` files across all historical commits.
+- **Hygiene & audit (`scripts/audit_numbers.py`):** `AUDIT PASSED`.
 
 ## Known Non-Blocking Notes
-- Neon Postgres smoke test is skipped locally until `DATABASE_URL` is provisioned during deployment (driver normalization and `NullPool` covered by `tests/test_db_url.py`).
-- Raw pilot pack stays local in gitignored `data/raw/pack/`; `eval/sample_conversations.jsonl`, `eval/adversarial_cases.jsonl`, and `eval/blind_holdout_cases.jsonl` are tracked for reproducible verification.
-- Red-team audit summary is tracked in `docs/CRITIQUE_RESPONSE.md`.
+- External Neon Postgres verification is ready via `scripts/verify_postgres.py` once `DATABASE_URL` is provisioned at deploy time (already verified 8/8 on local Docker Postgres 16).
+- Voice runs as an interactive browser simulator plus unit-tested TwiML adapter (no live outbound telephony call executed).
+- Raw pilot pack stays local in gitignored `data/raw/pack/`; evaluation fixtures are tracked for reproducible verification.
 - Switch GitHub repository visibility from private to public before final submission.
