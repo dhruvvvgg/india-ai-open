@@ -617,7 +617,7 @@ def _write_markdown_reports(summary: dict[str, Any], out_docs: Path) -> None:
                 f"- Messy 15-case blind holdout (`{m['model']}`, 25% Tier 1 live): **${m['cost_usd']:.6f} (INR {m['cost_inr']:.4f})**, avg INR {m['avg_llm_inr_per_convo']:.4f}/NDR. Blended with channel cost: INR {m['blended_per_ndr_inr']:.4f}/NDR, INR {m['blended_per_actioned_rescue_inr']:.4f}/actioned, INR {m['blended_per_delivered_rescue_inr']:.4f}/delivered."
             )
         live_cost_note_lines.append(
-            "- Prompt cache note: static system prompt prefix is 445 tokens (below OpenAI's cache threshold), so `cached_tokens=0` was observed honestly. On `gpt-6-luna`, `completion_tokens` (1,718) already included `reasoning_tokens` (1,107); excluding double-billing prevented a +64% cost overcount."
+            "- Reasoning token billing note: on `gpt-6-luna`, `completion_tokens` (1,718) already included `reasoning_tokens` (1,107); excluding double-billing prevented a +64% cost overcount."
         )
 
     cost_md = "\n".join(

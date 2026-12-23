@@ -396,14 +396,19 @@ def test_llm_confirm_and_reject_intents_drive_pending_action():
     enum_vals = set(STRICT_JSON_SCHEMA["json_schema"]["schema"]["properties"]["intent"]["enum"])
     assert {"confirm", "reject"}.issubset(enum_vals)
 
-    intent_seq = iter(["confirm", "reject"])
+    payload_seq = iter([
+        {"intent": "reattempt", "confidence": 0.95, "reply": "", "day_offset": 1, "slot": "morning", "line1": None, "landmark": None, "pincode": None, "malformed_pincode": None},
+        {"intent": "confirm", "confidence": 0.95, "reply": "", "day_offset": None, "slot": None, "line1": None, "landmark": None, "pincode": None, "malformed_pincode": None},
+        {"intent": "reattempt", "confidence": 0.95, "reply": "", "day_offset": 1, "slot": "evening", "line1": None, "landmark": None, "pincode": None, "malformed_pincode": None},
+        {"intent": "reject", "confidence": 0.95, "reply": "", "day_offset": None, "slot": None, "line1": None, "landmark": None, "pincode": None, "malformed_pincode": None},
+    ])
 
     def handler(request: httpx.Request) -> httpx.Response:
-        intent = next(intent_seq)
+        body = next(payload_seq)
         return httpx.Response(
             200,
             json={
-                "choices": [{"message": {"content": json.dumps({"intent": intent, "confidence": 0.95, "reply": "", "day_offset": None, "slot": None, "line1": None, "landmark": None, "pincode": None, "malformed_pincode": None})}}],
+                "choices": [{"message": {"content": json.dumps(body)}}],
                 "usage": {"prompt_tokens": 300, "completion_tokens": 40},
             },
         )
@@ -427,8 +432,9 @@ def test_llm_confirm_and_reject_intents_drive_pending_action():
         with sf() as s:
             st = start_conversation(s, ndr, is_eval=True, source="eval")
             cid = st["conversation_id"]
-            # Propose reattempt (sets pending_action)
-            handle_customer_message(s, cid, "tomorrow morning", llm_adapter=adapter)
+            # Propose reattempt (narrowed live Tier 0 routes this to the LLM)
+            res_prop = handle_customer_message(s, cid, "tomorrow morning", llm_adapter=adapter)
+            assert res_prop["state"] == "AWAITING_CONFIRMATION"
             # Natural phrasing that falls past Tier 0 -> LLM returns "confirm"
             res_ok = handle_customer_message(s, cid, "yup ship it at that time", llm_adapter=adapter)
             assert res_ok["action_executed"] == "reattempt"
@@ -436,7 +442,8 @@ def test_llm_confirm_and_reject_intents_drive_pending_action():
 
             st2 = start_conversation(s, {**ndr, "ndr_id": "NDR-LLM-C2", "awb": "AWB_LLM_C2"}, is_eval=True, source="eval")
             cid2 = st2["conversation_id"]
-            handle_customer_message(s, cid2, "tomorrow evening", llm_adapter=adapter)
+            res_prop2 = handle_customer_message(s, cid2, "tomorrow evening", llm_adapter=adapter)
+            assert res_prop2["state"] == "AWAITING_CONFIRMATION"
             res_no = handle_customer_message(s, cid2, "actually skip that slot", llm_adapter=adapter)
             assert res_no["action_executed"] is None
             assert res_no["pending_action"] is None

@@ -7,7 +7,7 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.pool import NullPool
 
 from app.config import compute_llm_cost_usd, load_settings, normalize_database_url
-from app.db import NDREvent, _build_engine, configure_database, get_session_factory, reset_database
+from app.db import NDREvent, _build_engine, _build_engine_kwargs, configure_database, get_session_factory, reset_database
 
 
 @pytest.mark.parametrize(
@@ -58,8 +58,13 @@ def test_normalize_database_url_neon_variants(
 def test_serverless_postgres_uses_nullpool(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("SERVERLESS_DB", "1")
     url = normalize_database_url(
-        "postgresql://user:pass@ep-xyz.neon.tech/neondb?sslmode=require&channel_binding=require"
+        "postgresql://user:pass@ep-xyz-pooler.neon.tech/neondb?sslmode=require&channel_binding=require"
     )
+    kwargs = _build_engine_kwargs(url)
+    assert kwargs["connect_args"] == {"prepare_threshold": None}
+    assert kwargs["pool_pre_ping"] is True
+    assert kwargs["poolclass"] is NullPool
+
     engine = _build_engine(url)
     try:
         assert engine.dialect.name == "postgresql"
@@ -67,6 +72,19 @@ def test_serverless_postgres_uses_nullpool(monkeypatch: pytest.MonkeyPatch) -> N
         assert isinstance(engine.pool, NullPool)
     finally:
         engine.dispose()
+
+
+def test_pooled_postgres_non_serverless_keeps_prepare_threshold_none(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("SERVERLESS_DB", raising=False)
+    monkeypatch.delenv("VERCEL", raising=False)
+    url = normalize_database_url(
+        "postgresql://user:pass@ep-xyz-pooler.neon.tech/neondb?sslmode=require"
+    )
+    kwargs = _build_engine_kwargs(url)
+    assert kwargs["connect_args"] == {"prepare_threshold": None}
+    assert kwargs["pool_pre_ping"] is True
+    assert "poolclass" not in kwargs
+    assert kwargs["pool_recycle"] == 300
 
 
 def test_compute_llm_cost_usd_does_not_double_bill_reasoning() -> None:

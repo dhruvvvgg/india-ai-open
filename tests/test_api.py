@@ -27,6 +27,7 @@ def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> TestClient:
     monkeypatch.setenv("OPENAI_API_KEY", "")
     monkeypatch.setenv("TMS_API_KEY", "")
     monkeypatch.setenv("ENABLE_EVAL_HOOKS", "true")
+    monkeypatch.setenv("SEED_DEMO_DATA", "false")
     monkeypatch.setenv("CRON_SECRET", "top-secret-cron")
     monkeypatch.delenv("OPS_ADMIN_TOKEN", raising=False)
     monkeypatch.delenv("WEBHOOK_SECRET", raising=False)
@@ -312,3 +313,101 @@ def test_cron_uses_last_customer_or_outreach_at_and_retries_failed_opt_out(
     assert sw.json()["opt_out_retried"] == 1
     assert sw.json()["opt_out_succeeded"] == 1
     assert retried_awbs == [awb]
+
+
+def test_startup_demo_seeding_inserts_eight_ndrs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    db_file = tmp_path / "demo_seed.db"
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{db_file}")
+    monkeypatch.setenv("SEED_DEMO_DATA", "true")
+    monkeypatch.setenv("OPENAI_API_KEY", "")
+    monkeypatch.setenv("TMS_API_KEY", "")
+    configure_database(f"sqlite:///{db_file}", create_tables=True)
+    app = create_app()
+    with TestClient(app) as c:
+        res = c.get("/api/ops/conversations")
+        assert res.status_code == 200
+        body = res.json()
+        assert body["total"] == 8
+        awbs = {item["awb"] for item in body["conversations"]}
+        assert "DEMO-1001" in awbs and "DEMO-1008" in awbs
+        m = c.get("/api/ops/metrics").json()
+        assert m["needs_reconciliation_count"] >= 1
+    reset_database()
+
+
+def test_public_ip_rate_limit_blocks_chat_and_exempts_eval(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    from app.rate_limit import IP_RATE_LIMITER
+
+    IP_RATE_LIMITER.reset()
+    monkeypatch.setenv("PUBLIC_IP_RATE_LIMIT_PER_MIN", "3")
+    for _ in range(3):
+        r = client.post("/api/chat/spawn", json={"reason_code": "CUSTOMER_NOT_REACHABLE", "language": "en"})
+        assert r.status_code == 200
+    blocked = client.post("/api/chat/spawn", json={"reason_code": "CUSTOMER_NOT_REACHABLE", "language": "en"})
+    assert blocked.status_code == 429
+    assert "Retry-After" in blocked.headers
+
+    # /api/eval/* must NOT be blocked by public IP rate limit (returns 400/502/422 instead of 429)
+    ev = client.post("/api/eval/conversations", json={"awb": "", "tms_api_key": ""})
+    assert ev.status_code != 429
+    IP_RATE_LIMITER.reset()
+
+
+def test_in_flight_takeover_and_honest_metrics_exclusions(client: TestClient) -> None:
+    with get_session_factory()() as db:
+        rows = [
+            ("c-ok", "AWB-OK", "RESOLVED", "reattempt", "CONFIRMED"),
+            ("c-addr", "AWB-ADDR", "RESOLVED", "address_update", "CONFIRMED"),
+            ("c-prepaid", "AWB-PRE", "RESOLVED", "prepaid", "CONFIRMED"),
+            ("c-inflight", "AWB-INF", "RESOLVED", "reattempt", "IN_FLIGHT"),
+            ("c-recon", "AWB-REC", "NEEDS_OPS", "reattempt_pending_reconciliation", "NEEDS_RECONCILIATION"),
+            ("c-fail", "AWB-FAIL", "RESOLVED", "reattempt", "FAILED"),
+        ]
+        for cid, awb, st, out, act_st in rows:
+            db.add(
+                Conversation(
+                    id=cid,
+                    awb=awb,
+                    brand="boAt",
+                    reason_code="CUSTOMER_NOT_REACHABLE",
+                    attempt_no=1,
+                    city="Pune",
+                    language="en",
+                    status=st,
+                    outcome=out,
+                    is_eval=False,
+                    source="chat",
+                )
+            )
+            db.add(
+                TMSAction(
+                    conversation_id=cid,
+                    awb=awb,
+                    action_type="reattempt",
+                    idempotency_key=f"idem-{cid}",
+                    action_seq=1,
+                    status=act_st,
+                    request_json="{}",
+                    tenant_key_hash="t1",
+                )
+            )
+        db.commit()
+
+    # Takeover during IN_FLIGHT write must report in_flight_actions honestly
+    tk = client.post("/api/ops/conversations/c-inflight/takeover", json={"taken_over": True, "operator": "Lead"})
+    assert tk.status_code == 200
+    assert len(tk.json()["in_flight_actions"]) == 1
+    assert tk.json()["in_flight_actions"][0]["status"] == "IN_FLIGHT"
+
+    # Metrics must ONLY count c-ok as rescued (exclude address-only, prepaid pending, in-flight, recon, failed)
+    m = client.get("/api/ops/metrics").json()
+    assert m["total_contacted"] == 6
+    assert m["rescued_count"] == 1
+    assert m["delivered_rescued_count"] == 0
+    assert m["address_only_count"] == 1
+    assert m["prepaid_pending_count"] == 1
+    assert m["in_flight_actions_count"] == 1
+    assert m["needs_reconciliation_count"] == 1
+    assert m["unverified_action_count"] == 3
+    assert m["actioned_pending_count"] == 5
+
