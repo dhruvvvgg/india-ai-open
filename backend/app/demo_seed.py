@@ -314,4 +314,176 @@ def seed_demo_conversations(session: Session) -> int:
 
     session.commit()
     logger.info("Seeded %d demo NDR conversations", created)
+    created += seed_walkthrough_fixtures(session)
     return created
+
+
+def seed_walkthrough_fixtures(session: Session) -> int:
+    """Idempotently seed two clearly labeled synthetic walkthrough fixtures for the Ops Console drawer."""
+    now = now_utc()
+    created = 0
+
+    fixtures = [
+        {
+            "awb": "FIXTURE-ADDR-01",
+            "ndr_id": "NDR-FIXTURE-ADDR-01",
+            "brand": "Snitch",
+            "reason_code": "ADDRESS_ISSUE",
+            "courier_remark": "Fixture A (Synthetic): Malformed 56003 -> Hindi 560038 (NDR) -> separate slot",
+            "attempt_no": 2,
+            "cod_amount": 1349.0,
+            "city": "Bengaluru",
+            "pincode": "560038",
+            "line1": "Flat 304, 12th Main Indiranagar",
+            "landmark": "Near Indiranagar Metro Gate 2",
+            "name": "Kavya Nair",
+            "phone": "9000000201",
+            "language": "hi",
+            "status": "RESOLVED",
+            "outcome": "REATTEMPT",
+            "messages": [
+                ("inbound", "customer", "मेरा पता Flat 304, 12th Main Indiranagar, पिनकोड 56003 है।", ts := now - timedelta(minutes=28)),
+                ("outbound", "agent", "क्षमा कीजिए, '56003' मान्य पिनकोड नहीं है। कृपया सही 6 अंकों का पिनकोड बताएं।", ts + timedelta(seconds=12)),
+                ("inbound", "customer", "560038, Near Indiranagar Metro Gate 2", ts + timedelta(minutes=2)),
+                ("outbound", "agent", "पिनकोड 560038 सेवा योग्य है। कृपया पुष्टि करें: क्या मैं पता अपडेट कर दूँ? हाँ या नहीं में जवाब दें।", ts + timedelta(minutes=2, seconds=15)),
+                ("inbound", "customer", "हाँ", ts + timedelta(minutes=3)),
+                ("outbound", "agent", "धन्यवाद। आपका नया पता पिनकोड 560038 के साथ अपडेट कर दिया गया है (TMS स्थिति अभी NDR है)। क्या आप पसंदीदा डिलीवरी स्लॉट भी तय करना चाहते हैं?", ts + timedelta(minutes=3, seconds=10)),
+                ("inbound", "customer", "कल शाम", ts + timedelta(minutes=5)),
+                ("outbound", "agent", "पुष्टिकृत। आपकी डिलीवरी अगले कार्यदिवस शाम (4-8 PM) के लिए तय कर दी गई है।", ts + timedelta(minutes=6)),
+            ],
+            "timeline": [
+                ("PINCODE_REJECTED", "Validator rejected malformed 5-digit pincode 56003 locally (0 TMS RPM spent)", {"validator_verdict": "INVALID_FORMAT", "pincode": "56003", "actor": "tier0_validator"}),
+                ("ADDRESS_UPDATED", "POST /address confirmed (status remains NDR); asked separately for delivery slot", {"validator_verdict": "SERVICEABLE", "pincode": "560038", "tms_status": "NDR", "actor": "agent_confirmed"}),
+                ("REATTEMPT_SCHEDULED", "Separate confirmed POST /reattempt booked after customer replied 'कल शाम'", {"validator_verdict": "VALID_IST_SLOT", "slot": "evening", "actor": "agent_confirmed"}),
+            ],
+            "actions": [
+                ("address", 1, "DEMO_SIMULATED", {"line1": "Flat 304, 12th Main Indiranagar", "pincode": "560038"}, {"status": "NDR", "demo_mode": True}),
+                ("reattempt", 2, "DEMO_SIMULATED", {"date": (now.date() + timedelta(days=1)).isoformat(), "slot": "evening"}, {"status": "REATTEMPT_SCHEDULED", "demo_mode": True}),
+            ],
+        },
+        {
+            "awb": "FIXTURE-RITU-02",
+            "ndr_id": "NDR-FIXTURE-RITU-02",
+            "brand": "boAt",
+            "reason_code": "FUTURE_DELIVERY_REQUESTED",
+            "courier_remark": "Fixture B (Synthetic): Ritu wrong-reschedule drill near 23:55 IST",
+            "attempt_no": 2,
+            "cod_amount": 1799.0,
+            "city": "Pune",
+            "pincode": "411021",
+            "line1": "401 Baner Skyline",
+            "landmark": "Near Balewadi High Street",
+            "name": "Devansh Joshi",
+            "phone": "9000000202",
+            "language": "hinglish",
+            "status": "NEEDS_OPS",
+            "outcome": "NEEDS_RECONCILIATION",
+            "messages": [
+                ("inbound", "customer", "kal shaam bhej do (sent at 23:55 IST Sat 26 Dec 2026)", (ts2 := now - timedelta(minutes=18))),
+                ("outbound", "agent", "Maaf kijiye, Sunday (27 Dec) ko delivery available nahi hoti. Kya main aapki delivery Mon 28 Dec shaam (4-8 PM) ke liye schedule kar doon?", ts2 + timedelta(seconds=15)),
+                ("inbound", "customer", "haan ok", ts2 + timedelta(minutes=7)),
+                ("outbound", "agent", "Main aapke order FIXTURE-RITU-02 ke update ka status verify kar raha hoon. Double booking avoid karne ke liye ise ops team ko flag kar diya hai.", ts2 + timedelta(minutes=7, seconds=22)),
+            ],
+            "timeline": [
+                ("SUNDAY_REJECTED", "Requested 'kal' at 23:55 IST Sat 26 Dec -> Sun 27 Dec rejected; proposed Mon 28 Dec (evening)", {"requested_date": "2026-12-27", "confirmed_date": "2026-12-28", "midnight_blast_radius_est": "142 NDRs/night in 23:45-00:15 IST window (synthetic drill)", "actor": "ist_date_guard"}),
+                ("TMS_ACTION_CLAIMED", "Claimed action_seq=1 with locked payload {date:'2026-12-28', slot:'evening'} before HTTP POST", {"stage": "claimed", "requested_date": "2026-12-27", "confirmed_date": "2026-12-28", "actor": "outbox"}),
+                ("TMS_NEEDS_RECONCILIATION", "Trace: claimed -> sent -> response lost -> GET /shipments timeout -> NEEDS_RECONCILIATION (no blind retry)", {"stage": "reconciled/unresolved", "attempts": 2, "actor": "tms_client", "tms_booking": "UNVERIFIED"}),
+            ],
+            "actions": [
+                ("reattempt", 1, "NEEDS_RECONCILIATION", {"date": "2026-12-28", "slot": "evening", "note": "Synthetic Ritu drill: 23:55 IST midnight rollover"}, {"stage": "claimed->sent->response_lost->unresolved", "demo_mode": True}),
+            ],
+        },
+    ]
+
+    for fx in fixtures:
+        exists = session.query(Conversation).filter(Conversation.awb == fx["awb"], Conversation.is_eval.is_(False)).first()
+        if exists is not None:
+            continue
+        ts = now - timedelta(minutes=30)
+        ndr = NDREvent(
+            ndr_id=fx["ndr_id"],
+            awb=fx["awb"],
+            brand=fx["brand"],
+            reason_code=fx["reason_code"],
+            courier_remark=fx["courier_remark"],
+            attempt_no=fx["attempt_no"],
+            attempted_at=ts,
+            payment_mode="COD",
+            cod_amount=fx["cod_amount"],
+            customer_name=fx["name"],
+            customer_phone=fx["phone"],
+            preferred_language=fx["language"],
+            address_line1=fx["line1"],
+            address_landmark=fx["landmark"],
+            address_city=fx["city"],
+            address_pincode=fx["pincode"],
+            items_json=json_dumps([{"sku": f"SKU-{fx['awb']}", "name": "Walkthrough Demo Item", "qty": 1}]),
+            raw_json=json_dumps({"awb": fx["awb"], "demo": True, "walkthrough_fixture": True}),
+            source="demo_fixture",
+            is_eval=False,
+            tenant_key_hash="",
+            created_at=ts,
+            updated_at=ts,
+        )
+        session.add(ndr)
+        session.flush()
+        res = start_conversation(session, ndr, is_eval=False, source="demo_fixture", reference_utc=ts)
+        conv = session.get(Conversation, res["conversation_id"])
+        assert conv is not None
+        for direction, role, txt, msg_ts in fx["messages"]:
+            session.add(
+                Message(
+                    conversation_id=conv.id,
+                    direction=direction,
+                    role=role,
+                    channel="whatsapp",
+                    text=txt,
+                    masked_text=txt,
+                    language=fx["language"],
+                    created_at=msg_ts,
+                )
+            )
+        conv.status = fx["status"]
+        conv.outcome = fx["outcome"]
+        conv.state = "CLOSED"
+        if fx["status"] == "RESOLVED":
+            conv.resolved_at = ts + timedelta(minutes=12)
+        for idx, (ev_type, summary, payload) in enumerate(fx["timeline"]):
+            session.add(
+                TimelineEvent(
+                    conversation_id=conv.id,
+                    awb=conv.awb,
+                    source="fixture",
+                    event_type=ev_type,
+                    summary=summary,
+                    payload_json=json_dumps(payload),
+                    occurred_at=ts + timedelta(minutes=2 + idx * 3),
+                )
+            )
+        for act_type, seq, act_status, req_payload, resp_payload in fx["actions"]:
+            idem_key = compute_idempotency_key("demo", conv.awb, act_type, req_payload, conversation_id=conv.id, action_seq=seq)
+            conv.action_seq = max(conv.action_seq or 0, seq)
+            session.add(
+                TMSAction(
+                    conversation_id=conv.id,
+                    awb=conv.awb,
+                    action_type=act_type,
+                    action_seq=seq,
+                    idempotency_key=idem_key,
+                    status=act_status,
+                    request_json=json_dumps(req_payload),
+                    response_json=json_dumps(resp_payload),
+                    attempts=2 if act_status == "NEEDS_RECONCILIATION" else 1,
+                    error_message="Simulated lost response; reconciliation unresolved" if act_status == "NEEDS_RECONCILIATION" else None,
+                    tenant_key_hash="demo",
+                    created_at=ts + timedelta(minutes=4 + seq * 2),
+                    updated_at=ts + timedelta(minutes=5 + seq * 2),
+                )
+            )
+        created += 1
+
+    if created:
+        session.commit()
+        logger.info("Seeded %d walkthrough fixture conversations", created)
+    return created
+

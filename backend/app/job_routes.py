@@ -28,17 +28,36 @@ logger = logging.getLogger("dellivery.jobs")
 router = APIRouter(prefix="/api/ops/cron", tags=["jobs"])
 
 
-def _verify_cron_secret(authorization: str | None, x_cron_secret: str | None) -> None:
-    secret = load_settings().cron_secret
-    if not secret:
-        return
+import hmac
+import os
+
+
+def _verify_cron_secret(
+    authorization: str | None,
+    x_cron_secret: str | None,
+    x_ops_admin_token: str | None = None,
+) -> None:
+    cron_secret = load_settings().cron_secret.strip()
+    ops_secret = os.getenv("OPS_ADMIN_TOKEN", "").strip()
+    if not cron_secret and not ops_secret:
+        raise HTTPException(
+            status_code=403,
+            detail="CRON_SECRET or OPS_ADMIN_TOKEN must be configured to invoke jobs",
+        )
     token = ""
     if x_cron_secret:
         token = x_cron_secret.strip()
+    elif x_ops_admin_token:
+        token = x_ops_admin_token.strip()
     elif authorization and authorization.lower().startswith("bearer "):
         token = authorization[7:].strip()
-    if token != secret:
-        raise HTTPException(status_code=401, detail="Invalid cron secret")
+    if not token:
+        raise HTTPException(status_code=401, detail="Missing CRON_SECRET or OPS_ADMIN_TOKEN")
+    valid = (cron_secret and hmac.compare_digest(token, cron_secret)) or (
+        ops_secret and hmac.compare_digest(token, ops_secret)
+    )
+    if not valid:
+        raise HTTPException(status_code=401, detail="Invalid cron or ops admin token")
 
 
 def _retry_failed_opt_outs(db: Session, limit: int) -> tuple[int, int]:
@@ -101,10 +120,11 @@ def run_reminder_sweep(
     limit: int = Query(default=100, ge=1, le=500),
     authorization: str | None = Header(default=None),
     x_cron_secret: str | None = Header(default=None, alias="X-Cron-Secret"),
+    x_ops_admin_token: str | None = Header(default=None, alias="X-Ops-Admin-Token"),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     """Send at most 1 no-reply reminder; escalate non-responders; retry failed opt_out writes."""
-    _verify_cron_secret(authorization, x_cron_secret)
+    _verify_cron_secret(authorization, x_cron_secret, x_ops_admin_token)
 
     now = now_utc()
     opt_out_retried, opt_out_succeeded = _retry_failed_opt_outs(db, limit=limit)
@@ -197,20 +217,41 @@ def run_reminder_sweep(
 jobs_poll_router = APIRouter(prefix="/api/jobs", tags=["jobs"])
 
 
+@jobs_poll_router.api_route("/run-reminders", methods=["GET", "POST"])
+def run_reminders_job(
+    force: bool = Query(default=False),
+    limit: int = Query(default=100, ge=1, le=500),
+    authorization: str | None = Header(default=None),
+    x_cron_secret: str | None = Header(default=None, alias="X-Cron-Secret"),
+    x_ops_admin_token: str | None = Header(default=None, alias="X-Ops-Admin-Token"),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Vercel Cron-compatible reminder sweep endpoint (GET or POST)."""
+    _verify_cron_secret(authorization, x_cron_secret, x_ops_admin_token)
+    return run_reminder_sweep(
+        force=force,
+        limit=limit,
+        authorization=authorization,
+        x_cron_secret=x_cron_secret,
+        db=db,
+    )
+
+
 @jobs_poll_router.post("/poll-ndr")
 def poll_ndr_catchup(
     status: str = Query(default="open"),
     limit: int = Query(default=100, ge=1, le=500),
     authorization: str | None = Header(default=None),
     x_cron_secret: str | None = Header(default=None, alias="X-Cron-Secret"),
+    x_ops_admin_token: str | None = Header(default=None, alias="X-Ops-Admin-Token"),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     """Catch up dropped webhooks by polling paginated /v1/ndr idempotently."""
     from .agent import start_conversation
-    from .db import NDREvent, hash_api_key
+    from .db import hash_api_key
     from .ops_routes import upsert_ndr_event
 
-    _verify_cron_secret(authorization, x_cron_secret)
+    _verify_cron_secret(authorization, x_cron_secret, x_ops_admin_token)
     settings = load_settings()
     api_key = settings.tms_api_key.strip()
     if not api_key:

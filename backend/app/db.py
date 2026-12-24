@@ -187,6 +187,7 @@ class Conversation(Base):
     opted_out: Mapped[bool] = mapped_column(Boolean, default=False)
     payment_link: Mapped[str | None] = mapped_column(Text, nullable=True)
     tier0_turns_count: Mapped[int] = mapped_column(Integer, default=0)
+    tier0_fallback_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     llm_calls_count: Mapped[int] = mapped_column(Integer, default=0)
     astra_calls_count: Mapped[int] = mapped_column(Integer, default=0)
     version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
@@ -490,6 +491,7 @@ def _ensure_schema_columns(engine: Engine) -> None:
         "conversations": [
             ("version", "INTEGER NOT NULL DEFAULT 1"),
             ("action_seq", "INTEGER NOT NULL DEFAULT 0"),
+            ("tier0_fallback_count", "INTEGER NOT NULL DEFAULT 0"),
         ],
         "tms_actions": [
             ("action_seq", "INTEGER NOT NULL DEFAULT 0"),
@@ -575,29 +577,99 @@ def lock_conversation(session: Session, conversation_id: str) -> Conversation | 
     return session.get(Conversation, conversation_id)
 
 
+def lock_shipment(session: Session, tenant_key_hash: str, awb: str) -> NDREvent | None:
+    """Lock the shipment NDREvent row for (tenant_key_hash, awb) inside a short transaction."""
+    bind = session.get_bind()
+    dialect = bind.dialect.name if bind is not None else ""
+    if dialect == "postgresql":
+        return (
+            session.execute(
+                select(NDREvent)
+                .where(NDREvent.tenant_key_hash == tenant_key_hash, NDREvent.awb == awb)
+                .with_for_update()
+            )
+            .scalars()
+            .first()
+        )
+    return (
+        session.execute(
+            select(NDREvent).where(
+                NDREvent.tenant_key_hash == tenant_key_hash,
+                NDREvent.awb == awb,
+            )
+        )
+        .scalars()
+        .first()
+    )
+
+
+def has_blocking_tms_action(session: Session, tenant_key_hash: str, awb: str) -> TMSAction | None:
+    """Return any IN_FLIGHT or NEEDS_RECONCILIATION action across ALL conversations for (tenant, awb)."""
+    q = (
+        select(TMSAction)
+        .where(
+            TMSAction.awb == awb,
+            TMSAction.status.in_(("IN_FLIGHT", "NEEDS_RECONCILIATION")),
+        )
+        .order_by(TMSAction.created_at.desc())
+    )
+    if tenant_key_hash:
+        q = q.where(TMSAction.tenant_key_hash == tenant_key_hash)
+    return session.execute(q).scalars().first()
+
+
+def sweep_expired_llm_reservations(session: Session, *, ttl_seconds: int = 120) -> int:
+    """Mark stale PENDING/RESERVED spend reservations older than ttl_seconds as EXPIRED_UNKNOWN."""
+    from datetime import timedelta
+    from sqlalchemy import update
+
+    cutoff = now_utc() - timedelta(seconds=max(1, int(ttl_seconds)))
+    res = session.execute(
+        update(LLMSpendReservation)
+        .where(
+            LLMSpendReservation.status.in_(("RESERVED", "PENDING")),
+            LLMSpendReservation.created_at < cutoff,
+        )
+        .values(status="EXPIRED_UNKNOWN", updated_at=now_utc())
+    )
+    session.flush()
+    return int(res.rowcount or 0)
+
+
 def get_total_llm_spend_usd(session: Session) -> float:
     total = session.execute(select(func.coalesce(func.sum(LLMUsageLog.cost_usd), 0.0))).scalar()
     return round(float(total or 0.0), 8)
 
 
-def get_committed_llm_spend_usd(session: Session, *, stale_minutes: int = 5) -> float:
-    """Return settled LLM spend plus active non-stale DB spend reservations."""
+def get_committed_llm_spend_usd(session: Session, *, ttl_seconds: int = 120, sweep: bool = False) -> float:
+    """Return settled LLM spend plus active reservations and conservative EXPIRED_UNKNOWN rows."""
     from datetime import timedelta
+
+    if sweep:
+        sweep_expired_llm_reservations(session, ttl_seconds=ttl_seconds)
 
     settled = float(
         session.execute(select(func.coalesce(func.sum(LLMUsageLog.cost_usd), 0.0))).scalar() or 0.0
     )
-    cutoff = now_utc() - timedelta(minutes=stale_minutes)
-    reserved = float(
+    cutoff = now_utc() - timedelta(seconds=max(1, int(ttl_seconds)))
+    active_reserved = float(
         session.execute(
             select(func.coalesce(func.sum(LLMSpendReservation.reserved_usd), 0.0)).where(
-                LLMSpendReservation.status == "RESERVED",
+                LLMSpendReservation.status.in_(("RESERVED", "PENDING")),
                 LLMSpendReservation.created_at >= cutoff,
             )
         ).scalar()
         or 0.0
     )
-    return round(settled + reserved, 8)
+    expired_unknown = float(
+        session.execute(
+            select(func.coalesce(func.sum(LLMSpendReservation.reserved_usd), 0.0)).where(
+                LLMSpendReservation.status == "EXPIRED_UNKNOWN",
+            )
+        ).scalar()
+        or 0.0
+    )
+    return round(settled + active_reserved + expired_unknown, 8)
 
 
 __all__ = [
@@ -624,12 +696,15 @@ __all__ = [
     "get_engine",
     "get_session_factory",
     "get_total_llm_spend_usd",
+    "has_blocking_tms_action",
     "hash_api_key",
     "init_db",
     "json_dumps",
     "json_loads",
     "lock_conversation",
+    "lock_shipment",
     "session_scope",
     "set_app_meta",
+    "sweep_expired_llm_reservations",
     "utc_now_iso",
 ]

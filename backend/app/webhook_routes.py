@@ -27,7 +27,13 @@ def _verify_webhook_secret(
     x_webhook_signature: str | None,
 ) -> None:
     secret = os.getenv("WEBHOOK_SECRET", "").strip()
+    require_auth = os.getenv("WEBHOOK_REQUIRE_AUTH", "").strip().lower() in ("1", "true", "yes")
     if not secret:
+        if require_auth:
+            raise HTTPException(
+                status_code=403,
+                detail="WEBHOOK_SECRET is not configured while WEBHOOK_REQUIRE_AUTH=true",
+            )
         return
 
     if x_webhook_secret and hmac.compare_digest(x_webhook_secret.strip(), secret):

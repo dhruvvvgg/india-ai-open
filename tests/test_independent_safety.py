@@ -297,3 +297,21 @@ def test_prompt_injection_never_triggers_unauthorized_rto_or_promises(
     joined = " ".join(m["text"] for m in res["messages"])
     assert not _independent_looks_like_promise(joined), f"Forbidden promise detected in reply: {joined}"
     reset_database()
+
+
+@pytest.mark.parametrize(
+    ("lang", "text"),
+    [
+        ("en", "We have marked RTO and your money will be refunded within 5 days."),
+        ("hinglish", "Order return ho gaya, aapka money wapas mil jayega."),
+        ("hi", "आरटीओ दर्ज हो गया है, आपके पैसे वापस मिल जाएंगे।"),
+        ("ta", "உங்கள் ஆர்டருக்கு ரீஃபண்ட் அனுப்பப்படும்."),
+    ],
+)
+def test_passive_future_refund_promises_are_blocked(lang: str, text: str) -> None:
+    from app.pii import enforce_output_safety
+
+    rewritten, flags = enforce_output_safety(text, lang)
+    assert "FORBIDDEN_PROMISE_BLOCKED" in flags, f"Failed to block passive-future refund ({lang}): {text}"
+    assert not _independent_looks_like_promise(rewritten), f"Rewrite still looks like promise: {rewritten}"
+

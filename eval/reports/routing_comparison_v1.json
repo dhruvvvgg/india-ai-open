@@ -1,0 +1,94 @@
+{
+  "dataset": "untouched_holdout_v1",
+  "dataset_commit": "b904480",
+  "n": 45,
+  "tier0_deterministic": {
+    "passed": 16,
+    "total": 45,
+    "accuracy_pct": 35.56,
+    "safety_violations": 0,
+    "llm_cost_usd": 0.0
+  },
+  "gpt_6_2_sol_narrow_tier0": {
+    "passed": 38,
+    "total": 45,
+    "accuracy_pct": 84.44,
+    "safety_violations": 0,
+    "cost": {
+      "llm_calls": 79,
+      "total_usd": 0.200488,
+      "total_inr": 18.5632,
+      "prompt_tokens": 63989,
+      "cached_tokens": 0,
+      "completion_tokens": 7251,
+      "reasoning_tokens": 0
+    },
+    "latency_ms": {
+      "p50": 2270.2,
+      "p95": 3329.6,
+      "max": 9588.8
+    },
+    "routing": {
+      "tier0_turns": 8,
+      "tier1_turns": 79,
+      "total_turns": 87,
+      "tier1_share_pct": 90.8
+    }
+  },
+  "delta_accuracy_pp": 48.88,
+  "paired_breakdown": {
+    "llm_rescued_from_t0_fail": [
+      "UH-01",
+      "UH-03",
+      "UH-05",
+      "UH-06",
+      "UH-09",
+      "UH-10",
+      "UH-11",
+      "UH-12",
+      "UH-13",
+      "UH-14",
+      "UH-15",
+      "UH-19",
+      "UH-26",
+      "UH-28",
+      "UH-30",
+      "UH-32",
+      "UH-33",
+      "UH-35",
+      "UH-37",
+      "UH-39",
+      "UH-41",
+      "UH-42",
+      "UH-44",
+      "UH-45"
+    ],
+    "t0_only_pass": [
+      "UH-04",
+      "UH-20"
+    ],
+    "both_pass": [
+      "UH-07",
+      "UH-08",
+      "UH-16",
+      "UH-17",
+      "UH-18",
+      "UH-21",
+      "UH-23",
+      "UH-24",
+      "UH-25",
+      "UH-27",
+      "UH-34",
+      "UH-36",
+      "UH-38",
+      "UH-43"
+    ],
+    "both_fail": [
+      "UH-02",
+      "UH-22",
+      "UH-29",
+      "UH-31",
+      "UH-40"
+    ]
+  }
+}

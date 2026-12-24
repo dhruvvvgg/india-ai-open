@@ -320,8 +320,9 @@ class LLMAdapter:
         with _SPEND_LOCK:
             if dialect == "postgresql":
                 session.execute(text("SELECT pg_advisory_xact_lock(:lid)"), {"lid": _PG_SPEND_LOCK_ID})
-            committed = get_committed_llm_spend_usd(session)
+            committed = get_committed_llm_spend_usd(session, ttl_seconds=120, sweep=True)
             if committed >= self.settings.max_llm_spend_usd:
+                session.commit()
                 return False, 0.0, None
             headroom = self.settings.max_llm_spend_usd - committed
             actual_reserve = min(wanted, headroom)
@@ -647,11 +648,27 @@ class LLMAdapter:
 
 def get_llm_status(session: Session | None = None, settings: Settings | None = None) -> dict[str, Any]:
     """Return current LLM mode, model config, and spend circuit-breaker state for health/metrics endpoints."""
+    from sqlalchemy import func, select
+
     cfg = settings or load_settings()
     spent_usd = get_total_llm_spend_usd(session) if session is not None else 0.0
+    committed_usd = get_committed_llm_spend_usd(session, ttl_seconds=120, sweep=False) if session is not None else 0.0
+    expired_unknown_usd = 0.0
+    if session is not None:
+        expired_unknown_usd = round(
+            float(
+                session.execute(
+                    select(func.coalesce(func.sum(LLMSpendReservation.reserved_usd), 0.0)).where(
+                        LLMSpendReservation.status == "EXPIRED_UNKNOWN"
+                    )
+                ).scalar()
+                or 0.0
+            ),
+            6,
+        )
     cap_usd = cfg.max_llm_spend_usd
-    remaining = max(0.0, round(cap_usd - spent_usd, 6))
-    breaker_open = bool(cfg.openai_api_key) and spent_usd >= cap_usd
+    remaining = max(0.0, round(cap_usd - committed_usd, 6))
+    breaker_open = bool(cfg.openai_api_key) and committed_usd >= cap_usd
     mode = "deterministic" if (not cfg.openai_api_key or breaker_open) else "live"
     return {
         "mode": mode,
@@ -661,6 +678,8 @@ def get_llm_status(session: Session | None = None, settings: Settings | None = N
         "fast_model": cfg.openai_fast_model,
         "enable_astra_escalation": cfg.enable_astra_escalation,
         "spent_usd": round(spent_usd, 6),
+        "committed_usd": round(committed_usd, 6),
+        "expired_unknown_usd": expired_unknown_usd,
         "spent_inr": round(spent_usd * cfg.usd_to_inr, 4),
         "max_spend_usd": cap_usd,
         "remaining_usd": remaining,

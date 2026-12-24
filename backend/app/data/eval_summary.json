@@ -1,6 +1,6 @@
 {
   "mode": "deterministic",
-  "generated_at": "2026-12-23T06:36:10.043971+00:00",
+  "generated_at": "2026-12-24T17:50:14.374563+00:00",
   "total": 300,
   "passed": 300,
   "accuracy": 1.0,
@@ -15,7 +15,7 @@
   "total_customer_turns": 499,
   "tier0_turns": 499,
   "tier1_turns": 0,
-  "elapsed_sec": 10.222,
+  "elapsed_sec": 12.012,
   "by_language": {
     "en": {
       "total": 94,
@@ -116,7 +116,7 @@
     "cache_hit_pct": 0.0,
     "completion_tokens": 0,
     "reasoning_tokens": 0,
-    "median_turn_ms": 9.0,
+    "median_turn_ms": 10.0,
     "median_llm_ms": 0.0,
     "tier0_pct": 100.0,
     "unit_economics": {

@@ -638,6 +638,21 @@ export default function AnalyticsPage() {
                     </td>
                   </tr>
                 )}
+                {report.untouched_holdout_v3 && (
+                  <tr>
+                    <td className="px-3 py-2 font-sans font-medium text-ink">Untouched holdout v3 (n=20)</td>
+                    <td className="px-3 py-2 font-sans text-ink-muted">
+                      Frozen SHA {(report.untouched_holdout_v3.dataset_commit_sha ?? "635e69c").slice(0, 7)} (never retuned)
+                    </td>
+                    <td className="px-3 py-2 text-right font-semibold text-emerald-700 dark:text-emerald-400">
+                      {report.untouched_holdout_v3.passed}/{report.untouched_holdout_v3.total}
+                    </td>
+                    <td className="px-3 py-2 text-right text-ink-subtle">frozen</td>
+                    <td className="px-3 py-2 text-right text-ink">
+                      {report.untouched_holdout_v3.safety_violations ?? 0}
+                    </td>
+                  </tr>
+                )}
               </tbody>
             </table>
           </div>

@@ -309,3 +309,56 @@ def test_redteam_adversarial_linguistic_fixes():
     assert is_confirm("looks right, update it") is True
     assert is_confirm("हाँ बिल्कुल") is True
 
+
+def test_unicode_spaced_latest_pincode_and_uh2_06():
+    from app.lang import extract_pincode, normalize_pincode_text
+
+    assert normalize_pincode_text("५६००३८") == "560038"
+    assert normalize_pincode_text("௫௬௦௦௩௮") == "560038"
+    assert normalize_pincode_text("pin 560 038") == "pin 560038"
+    assert normalize_pincode_text("pin 560-038") == "pin 560038"
+
+    assert extract_pincode("Devanagari pin ५६००३८ please") == ("560038", None)
+    assert extract_pincode("Tamil pin ௫௬௦௦௩௮") == ("560038", None)
+    assert extract_pincode("Code 560 038 call 9876543210") == ("560038", None)
+    assert extract_pincode("Code 560-038") == ("560038", None)
+    assert extract_pincode("Wrong was 411021, actual is 560038") == ("560038", None)
+    assert extract_pincode("Address pin is 56003, sorry that's what I have saved.") == (None, "56003")
+
+
+def test_native_script_ratio_on_hindi_and_tamil_templates():
+    from app import agent
+
+    hi_samples = [
+        agent._msg_opt_out("hi"),
+        agent._msg_no_promise("hi"),
+        agent._msg_redirect("hi", "AWB1"),
+        agent._msg_clarify("hi", "AWB1"),
+        agent._msg_needs_reconciliation("hi", "AWB1"),
+        agent._msg_blocked_concurrent_write("hi", "AWB1"),
+        agent._msg_missing_payment_link("hi", "AWB1"),
+        agent._msg_pincode_lookup_outage("hi", "560038"),
+        agent._msg_stale_confirm("hi"),
+        agent._msg_tms_ops_fallback("hi", "AWB1"),
+    ]
+    for txt in hi_samples:
+        dev_chars = sum(1 for ch in txt if "\u0900" <= ch <= "\u097F")
+        assert dev_chars >= 15, f"Hindi template lacks sufficient Devanagari script: {txt}"
+
+    ta_samples = [
+        agent._msg_opt_out("ta"),
+        agent._msg_no_promise("ta"),
+        agent._msg_redirect("ta", "AWB1"),
+        agent._msg_clarify("ta", "AWB1"),
+        agent._msg_needs_reconciliation("ta", "AWB1"),
+        agent._msg_blocked_concurrent_write("ta", "AWB1"),
+        agent._msg_missing_payment_link("ta", "AWB1"),
+        agent._msg_pincode_lookup_outage("ta", "600020"),
+        agent._msg_stale_confirm("ta"),
+        agent._msg_tms_ops_fallback("ta", "AWB1"),
+    ]
+    for txt in ta_samples:
+        ta_chars = sum(1 for ch in txt if "\u0B80" <= ch <= "\u0BFF")
+        assert ta_chars >= 15, f"Tamil template lacks sufficient Tamil script: {txt}"
+
+

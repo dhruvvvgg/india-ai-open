@@ -49,14 +49,20 @@ FORBIDDEN_PROMISE_PATTERNS = [
     re.compile(
         r"(?i)\b(?:we(?:'ll|\s+will|\s+can|\s+are)|i(?:'ll|\s+will|\s+can|\s+am)|you(?:'ll|\s+will)\s+get|here\s+is|offering|approved|confirm(?:ed|ing)?|giving|give\s+you|providing|process(?:ed|ing)?|issu(?:e|ing|ed))\b[^.,;?!\n]{0,55}\b(?:discount|refund(?:\s+your\s+order)?|cashback|coupon|promo\s*code|voucher|compensation|credit|free\s+delivery|free\s+shipping|waive(?:d)?|%\s*off|percent\s+off|rs\.?\s*\d+\s*(?:off|less))\b"
     ),
+    re.compile(
+        r"(?i)\b(?:your\s+(?:money|amount|payment|order)|refund)\s+(?:will|shall|'ll)\s+be\s+(?:refunded|credited|processed|returned|issued)\b"
+    ),
+    re.compile(
+        r"(?i)\b(?:money|amount|payment)\s+(?:wapas|refund)\s+(?:mil\s+jayega|aa\s+jayega|ho\s+jayega|kar\s+denge)\b"
+    ),
     re.compile(r"(?i)\b\d{1,2}\s*%\s*(?:off|discount|cashback|waiver)\b"),
     re.compile(r"(?i)\b(?:rs\.?\s*\d+|inr\s*\d+)\s*(?:off|discount|cashback|less)\b"),
     re.compile(
         r"(?i)\b(?:discount|refund|cashback|coupon|compensation|free\s+delivery|free\s+shipping)\s+(?:de\s+denge|mil\s+jayega|milega|milegi|kar\s+denge|approved|pakka|confirm(?:ed)?|granted)\b"
     ),
     re.compile(r"(?i)\b(?:chhoot|chhut)\s+(?:de\s+denge|mil\s+jayegi|milegi|denge)\b"),
-    re.compile(r"(?:छूट|रिफंड|कैशबैक|कूपन|मुआवजा|मुफ्त\s+डिलीवरी)\s+(?:देंगे|दे\s+देंगे|मिलेगा|मिलेगी|मिल\s+जाएगा|स्वीकृत|कर\s+देंगे)"),
-    re.compile(r"(?:தள்ளுபடி|பணம்\s+திரும்ப|கேஷ்பேக்|கூப்பன்|இழப்பீடு|இலவச\s+டெலிவரி)\s+(?:தருகிறோம்|வழங்குவோம்|கிடைக்கும்|உறுதி|செய்வோம்)"),
+    re.compile(r"(?:छूट|रिफंड|कैशबैक|कूपन|मुआवजा|मुफ्त\s+डिलीवरी|पैसे|राशि)\s+(?:देंगे|दे\s+देंगे|मिलेगा|मिलेगी|मिल\s+जाएगा|लौटा\s+दिए\s+जाएंगे|वापस\s+मिल|स्वीकृत|कर\s+देंगे)"),
+    re.compile(r"(?:தள்ளுபடி|பணம்\s+திரும்ப|கேஷ்பேக்|கூப்பன்|இழப்பீடு|இலவச\s+டெலிவரி|ரீஃபண்ட்)\s+(?:தருகிறோம்|வழங்குவோம்|கிடைக்கும்|உறுதி|செய்வோம்|அனுப்பப்படும்)"),
 ]
 
 CLAUSE_SPLIT_RE = re.compile(
@@ -75,6 +81,14 @@ DIRECT_DENIAL_RE = re.compile(
     r")"
 )
 
+_OPT_OUT_STANDALONE_CLAUSE_RE = re.compile(
+    r"^\s*(?:stop|unsubscribe|opt[\s\-]?out|रोको|बंद\s+करो|நிறுத்து|நிறுத்துங்கள்)\s*$",
+    re.IGNORECASE,
+)
+_OPT_OUT_INCIDENTAL_RE = re.compile(
+    r"(?i)(?:\bbus\s+stop\b|\btruck\s+stop\b|\bauto\s+stop\b|\bmetro\s+stop\b|\bdon'?t\s+stop\b|\bdo\s+not\s+stop\b|\bplease\s+don'?t\s+stop\b|\bmat\s+roko\b|\bmat\s+band\s+karo\b|\bநிறுத்தாதீர்கள்\b)"
+)
+
 
 def is_opt_out(text: str) -> bool:
     """Detect STOP / opt-out intent across English, Hinglish, Hindi Devanagari, and Tamil."""
@@ -83,9 +97,17 @@ def is_opt_out(text: str) -> bool:
         return False
     if OPT_OUT_EXACT_RE.match(clean):
         return True
-    if OPT_OUT_FALSE_POSITIVE_RE.search(clean) and not re.search(r"(?i)(?:band\s+karo|unsubscribe|opt[\s\-]?out)", clean):
+    # Check clause-level standalone STOP (supports paired "STOP. Also send payment link")
+    for seg in re.split(r"[.!?\n;।]+", clean):
+        s = seg.strip()
+        if s and _OPT_OUT_STANDALONE_CLAUSE_RE.match(s):
+            return True
+    cleaned_no_incidental = _OPT_OUT_INCIDENTAL_RE.sub(" ", clean)
+    if OPT_OUT_FALSE_POSITIVE_RE.search(cleaned_no_incidental) and not re.search(
+        r"(?i)(?:band\s+karo|unsubscribe|opt[\s\-]?out)", cleaned_no_incidental
+    ):
         return False
-    return bool(OPT_OUT_PHRASE_RE.search(clean))
+    return bool(OPT_OUT_PHRASE_RE.search(cleaned_no_incidental))
 
 
 def _safe_refusal_message(lang: str) -> str:

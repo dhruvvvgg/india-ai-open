@@ -175,6 +175,13 @@ export interface MetricsResponse {
   voice_calls_count: number;
   messages_outbound_count: number;
   messages_inbound_count: number;
+  delivered_rescued_count?: number;
+  address_only_count?: number;
+  prepaid_pending_count?: number;
+  needs_reconciliation_count?: number;
+  in_flight_actions_count?: number;
+  tier0_fallback_count?: number;
+  rescued_definition?: string;
   cost: {
     measured_llm_usd: number;
     measured_llm_inr: number;
@@ -205,6 +212,7 @@ export interface MetricsResponse {
     usd_to_inr: number;
     llm_calls: number;
     tier0_calls?: number;
+    tier0_fallback_count?: number;
   };
   by_reason?: Record<string, number>;
   by_language?: Record<string, number>;
@@ -335,6 +343,7 @@ export interface EvalReport {
   untouched_holdout?: UntouchedHoldoutSummary;
   untouched_holdout_v1_postfix?: UntouchedHoldoutSummary;
   untouched_holdout_v2?: UntouchedHoldoutSummary;
+  untouched_holdout_v3?: UntouchedHoldoutSummary;
   raw?: Record<string, unknown>;
 }
 

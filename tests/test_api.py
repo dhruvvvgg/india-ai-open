@@ -102,10 +102,9 @@ def test_chat_spawn_demo_policy_takeover_and_manual_action(client: TestClient) -
     assert detail_masked.json()["masked"] is True
     assert detail_masked.json()["pincode_status"] == "pending"
 
-    detail_unmasked = client.get(f"/api/ops/conversations/{cid}?unmask=true")
-    assert detail_unmasked.status_code == 200
-    assert detail_unmasked.json()["masked"] is False
-    assert detail_unmasked.json()["customer_name"] == "Karan Mehta"
+    # Fail closed: unmask=true returns 403 when OPS_ADMIN_TOKEN is unset
+    detail_unmasked_denied = client.get(f"/api/ops/conversations/{cid}?unmask=true")
+    assert detail_unmasked_denied.status_code == 403
 
     # Takeover pauses AI
     tk = client.post(f"/api/ops/conversations/{cid}/takeover", json={"taken_over": True, "operator": "Ritu Ops"})
@@ -249,7 +248,8 @@ def test_brand_crud_allowed_actions_and_metrics_isolation(client: TestClient) ->
         db.commit()
 
     assert client.get("/api/ops/conversations").json()["total"] == 2
-    assert client.get("/api/ops/conversations?include_eval=true").json()["total"] == 3
+    assert client.get("/api/ops/conversations?include_eval=true").status_code == 403
+    assert client.get("/api/ops/metrics?include_eval=true").status_code == 403
 
     m = client.get("/api/ops/metrics").json()
     assert m["total_contacted"] == 2
@@ -257,6 +257,7 @@ def test_brand_crud_allowed_actions_and_metrics_isolation(client: TestClient) ->
     assert m["rescued_pct"] == 50.0
     assert m["rto_pct"] == 0.0
     assert m["budget"]["tier0_calls"] >= 1
+    assert "tier0_fallback_count" in m
     assert m["cost"]["rate_cards"]["whatsapp_utility_inr"] == 0.115
     assert m["cost"]["rate_cards"]["voice_per_min_inr"] == 0.80
 
@@ -327,9 +328,9 @@ def test_startup_demo_seeding_inserts_eight_ndrs(tmp_path: Path, monkeypatch: py
         res = c.get("/api/ops/conversations")
         assert res.status_code == 200
         body = res.json()
-        assert body["total"] == 8
+        assert body["total"] == 10
         awbs = {item["awb"] for item in body["conversations"]}
-        assert "DEMO-1001" in awbs and "DEMO-1008" in awbs
+        assert {"DEMO-1001", "DEMO-1008", "FIXTURE-ADDR-01", "FIXTURE-RITU-02"}.issubset(awbs)
         m = c.get("/api/ops/metrics").json()
         assert m["needs_reconciliation_count"] >= 1
     reset_database()

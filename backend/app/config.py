@@ -160,6 +160,7 @@ class Settings:
     whatsapp_gst_rate: float
     voice_cost_per_min_inr: float
     max_sync_retry_budget_sec: float = 20.0
+    max_turn_budget_sec: float = 25.0
     seed_demo_data: bool = True
     public_ip_rate_limit_per_min: int = 30
 
@@ -221,7 +222,7 @@ def load_settings() -> Settings:
         openai_escalation_model=os.getenv("OPENAI_ESCALATION_MODEL", "gpt-6.3-astra").strip(),
         openai_fast_model=os.getenv("OPENAI_FAST_MODEL", "gpt-6-luna").strip(),
         enable_astra_escalation=_parse_bool(raw_astra_flag, False),
-        max_llm_spend_usd=max(0.0, _parse_float(raw_max_spend, 2.00)),
+        max_llm_spend_usd=max(0.0, _parse_float(raw_max_spend, 5.00)),
         llm_max_calls_per_convo=max(0, _parse_int(os.getenv("LLM_MAX_CALLS_PER_CONVO"), 3)),
         llm_max_astra_calls_per_convo=max(
             0, _parse_int(os.getenv("LLM_MAX_ASTRA_CALLS_PER_CONVO"), 1)
@@ -240,6 +241,7 @@ def load_settings() -> Settings:
         whatsapp_gst_rate=_parse_float(os.getenv("WHATSAPP_GST_RATE"), 0.18),
         voice_cost_per_min_inr=_parse_float(os.getenv("VOICE_COST_PER_MIN_INR"), 0.80),
         max_sync_retry_budget_sec=max(1.0, _parse_float(os.getenv("MAX_SYNC_RETRY_BUDGET_SEC"), 20.0)),
+        max_turn_budget_sec=max(2.0, _parse_float(os.getenv("MAX_TURN_BUDGET_SEC"), 25.0)),
         seed_demo_data=_parse_bool(os.getenv("SEED_DEMO_DATA"), True),
         public_ip_rate_limit_per_min=max(1, _parse_int(os.getenv("PUBLIC_IP_RATE_LIMIT_PER_MIN"), 30)),
     )

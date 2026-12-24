@@ -79,17 +79,22 @@ def _iso(dt: datetime | None) -> str | None:
 def _verify_ops_admin_token(
     authorization: str | None,
     x_ops_admin_token: str | None,
+    *,
+    reason: str = "privileged ops access",
 ) -> None:
     secret = os.getenv("OPS_ADMIN_TOKEN", "").strip()
     if not secret:
-        return
+        raise HTTPException(
+            status_code=403,
+            detail=f"OPS_ADMIN_TOKEN is not configured; refusing {reason}",
+        )
     token = ""
     if x_ops_admin_token:
         token = x_ops_admin_token.strip()
     elif authorization and authorization.lower().startswith("bearer "):
         token = authorization[7:].strip()
     if not token or not hmac.compare_digest(token, secret):
-        raise HTTPException(status_code=401, detail="Valid OPS_ADMIN_TOKEN required for unmasking PII")
+        raise HTTPException(status_code=401, detail=f"Valid OPS_ADMIN_TOKEN required for {reason}")
 
 
 def _find_ndr_for_convo(session: Session, conv: Conversation) -> NDREvent | None:
@@ -563,8 +568,12 @@ def list_conversations(
     search: str | None = Query(default=None),
     include_eval: bool = Query(default=False),
     limit: int = Query(default=200, ge=1, le=1000),
+    authorization: str | None = Header(default=None),
+    x_ops_admin_token: str | None = Header(default=None, alias="X-Ops-Admin-Token"),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
+    if include_eval:
+        _verify_ops_admin_token(authorization, x_ops_admin_token, reason="eval record access")
     q = db.query(Conversation)
     if not include_eval:
         q = q.filter(Conversation.is_eval.is_(False))
@@ -626,10 +635,12 @@ def get_conversation_detail(
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     if unmask:
-        _verify_ops_admin_token(authorization, x_ops_admin_token)
+        _verify_ops_admin_token(authorization, x_ops_admin_token, reason="unmasking PII")
     conv = db.get(Conversation, conversation_id)
     if conv is None:
         raise HTTPException(status_code=404, detail="Conversation not found")
+    if conv.is_eval:
+        _verify_ops_admin_token(authorization, x_ops_admin_token, reason="eval record access")
     return serialize_conversation_detail(db, conv, unmask=unmask, fetch_tms=fetch_tms)
 
 
@@ -642,11 +653,15 @@ class TakeoverRequest(BaseModel):
 def set_takeover(
     conversation_id: str,
     body: TakeoverRequest,
+    authorization: str | None = Header(default=None),
+    x_ops_admin_token: str | None = Header(default=None, alias="X-Ops-Admin-Token"),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     conv = lock_conversation(db, conversation_id)
     if conv is None:
         raise HTTPException(status_code=404, detail="Conversation not found")
+    if conv.is_eval:
+        _verify_ops_admin_token(authorization, x_ops_admin_token, reason="eval record takeover")
 
     in_flight_rows = (
         db.query(TMSAction)
@@ -715,11 +730,15 @@ class OperatorReplyRequest(BaseModel):
 def send_operator_reply(
     conversation_id: str,
     body: OperatorReplyRequest,
+    authorization: str | None = Header(default=None),
+    x_ops_admin_token: str | None = Header(default=None, alias="X-Ops-Admin-Token"),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     conv = db.get(Conversation, conversation_id)
     if conv is None:
         raise HTTPException(status_code=404, detail="Conversation not found")
+    if conv.is_eval:
+        _verify_ops_admin_token(authorization, x_ops_admin_token, reason="eval record reply")
     if not conv.taken_over:
         raise HTTPException(
             status_code=409,
@@ -792,11 +811,15 @@ class ManualActionRequest(BaseModel):
 def execute_manual_action(
     conversation_id: str,
     body: ManualActionRequest,
+    authorization: str | None = Header(default=None),
+    x_ops_admin_token: str | None = Header(default=None, alias="X-Ops-Admin-Token"),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     conv = lock_conversation(db, conversation_id)
     if conv is None:
         raise HTTPException(status_code=404, detail="Conversation not found")
+    if conv.is_eval:
+        _verify_ops_admin_token(authorization, x_ops_admin_token, reason="eval record action")
 
     action_raw = body.action_type.strip().lower()
     action_map = {
@@ -1010,11 +1033,15 @@ def execute_manual_action(
 @router.post("/conversations/{conversation_id}/reminder")
 def trigger_ops_reminder(
     conversation_id: str,
+    authorization: str | None = Header(default=None),
+    x_ops_admin_token: str | None = Header(default=None, alias="X-Ops-Admin-Token"),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     conv = db.get(Conversation, conversation_id)
     if conv is None:
         raise HTTPException(status_code=404, detail="Conversation not found")
+    if conv.is_eval:
+        _verify_ops_admin_token(authorization, x_ops_admin_token, reason="eval record reminder")
     result = handle_reminder(db, conversation_id)
     db.commit()
     return result
@@ -1107,8 +1134,12 @@ def sync_ndrs_from_tms(
 @router.get("/metrics")
 def get_ops_metrics(
     include_eval: bool = Query(default=False),
+    authorization: str | None = Header(default=None),
+    x_ops_admin_token: str | None = Header(default=None, alias="X-Ops-Admin-Token"),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
+    if include_eval:
+        _verify_ops_admin_token(authorization, x_ops_admin_token, reason="eval metrics access")
     settings = load_settings()
     q = db.query(Conversation)
     if not include_eval:
@@ -1131,6 +1162,7 @@ def get_ops_metrics(
     voice_queued_count = 0
     total_resolved = 0
     tier0_turns_total = 0
+    tier0_fallback_total = 0
     resolve_minutes: list[float] = []
 
     by_reason: Counter[str] = Counter()
@@ -1157,6 +1189,7 @@ def get_ops_metrics(
         by_language[c.language or "en"] += 1
         by_status[c.status or "OPEN"] += 1
         tier0_turns_total += int(getattr(c, "tier0_turns_count", 0) or 0)
+        tier0_fallback_total += int(getattr(c, "tier0_fallback_count", 0) or 0)
         if c.taken_over:
             human_takeover_count += 1
         if c.voice_queued:
@@ -1273,6 +1306,7 @@ def get_ops_metrics(
         "voice_calls_count": voice_calls_count,
         "messages_outbound_count": outbound_msgs,
         "messages_inbound_count": inbound_msgs,
+        "tier0_fallback_count": tier0_fallback_total,
         "include_eval": include_eval,
         "rescued_definition": (
             "Verified reattempt outcomes only. Excludes unverified/in-flight/reconciliation-pending writes, "
@@ -1312,6 +1346,7 @@ def get_ops_metrics(
             "usd_to_inr": float(llm_status["usd_to_inr"]),
             "llm_calls": len(llm_rows),
             "tier0_calls": tier0_turns_total,
+            "tier0_fallback_count": tier0_fallback_total,
         },
         "by_reason": dict(by_reason),
         "by_language": dict(by_language),
@@ -1488,5 +1523,13 @@ def get_eval_report(mode: str | None = Query(default=None)) -> dict[str, Any]:
         uh_v2_data = json_loads(untouched_v2_path.read_text(encoding="utf-8"), None)
         if isinstance(uh_v2_data, dict):
             data["untouched_holdout_v2"] = uh_v2_data
+
+    untouched_v3_path = data_dir / "untouched_holdout_v3_results.json"
+    if not untouched_v3_path.exists():
+        untouched_v3_path = repo_reports / "untouched_holdout_v3_results.json"
+    if untouched_v3_path.exists():
+        uh_v3_data = json_loads(untouched_v3_path.read_text(encoding="utf-8"), None)
+        if isinstance(uh_v3_data, dict):
+            data["untouched_holdout_v3"] = uh_v3_data
 
     return data

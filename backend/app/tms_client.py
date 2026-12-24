@@ -204,13 +204,28 @@ class DBSlidingWindowRateLimiter:
         self.rate_per_minute = max(1, min(MAX_ALLOWED_RPM, int(rate_per_minute)))
         self._sleep = sleep_fn
 
+    def _pg_lock_id(self) -> int:
+        import hashlib
+
+        digest = hashlib.sha256(f"tms_rate:{self.key_hash}".encode("utf-8")).digest()
+        return int.from_bytes(digest[:8], "big", signed=True)
+
     def acquire(self, max_wait_sec: float | None = None) -> float:
+        from sqlalchemy import text as sa_text
+
         waited = 0.0
+        pg_lock_id = self._pg_lock_id()
         while True:
             now = now_utc()
             cutoff = now - timedelta(seconds=60)
             wait_for = 0.0
             with self._session_factory() as session:
+                bind = session.get_bind()
+                if bind is not None and bind.dialect.name == "postgresql":
+                    session.execute(
+                        sa_text("SELECT pg_advisory_xact_lock(:lid)"),
+                        {"lid": pg_lock_id},
+                    )
                 session.execute(
                     delete(TMSRateHit).where(
                         TMSRateHit.key_hash == self.key_hash,

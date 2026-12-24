@@ -402,3 +402,238 @@ def test_webhook_and_polling_convergence_no_duplicates(tmp_path: Path, monkeypat
                 )
                 assert ev_count <= 1
     reset_database()
+
+
+def test_chaos_two_conversations_same_tenant_awb_produce_one_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two separate conversations for the same (tenant_key_hash, awb) confirming writes -> 1 TMS effect."""
+    from app.db import TMSAction, hash_api_key
+    from app.tms_client import TMSClient
+
+    db_file = tmp_path / "chaos_two_conv.db"
+    monkeypatch.setenv("OPENAI_API_KEY", "")
+    configure_database(f"sqlite:///{db_file}", create_tables=True)
+    sat_utc = datetime(2026, 12, 26, 6, 0, tzinfo=timezone.utc)
+    api_key = "chaos-same-tenant-key"
+    writes: list[str] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and "/reattempt" in request.url.path:
+            writes.append(request.headers.get("Idempotency-Key", ""))
+            return httpx.Response(200, json={"awb": "AWB-CHAOS-1", "status": "REATTEMPT_SCHEDULED"})
+        return httpx.Response(200, json={"awb": "AWB-CHAOS-1", "status": "NDR"})
+
+    client = TMSClient(api_key=api_key, base_url="https://tms.test", transport=httpx.MockTransport(_handler), session_factory=get_session_factory())
+    ndr = {
+        "ndr_id": "NDR-CHAOS-1",
+        "awb": "AWB-CHAOS-1",
+        "brand": "boAt",
+        "reason_code": "CUSTOMER_NOT_REACHABLE",
+        "attempt_no": 1,
+        "payment_mode": "COD",
+        "cod_amount": 899,
+        "customer": {"name": "Asha", "phone": "9876500001", "preferred_language": "en"},
+        "address": {"line1": "12 MG Rd", "city": "Pune", "pincode": "411021"},
+    }
+    with get_session_factory()() as db:
+        c1 = start_conversation(db, ndr, tms_api_key=api_key, is_eval=True, source="eval", reference_utc=sat_utc)["conversation_id"]
+        c2 = start_conversation(db, ndr, tms_api_key=api_key, is_eval=True, source="eval", reference_utc=sat_utc)["conversation_id"]
+        assert c1 != c2
+        handle_customer_message(db, c1, "Monday morning", tms_client=client, reference_utc=sat_utc)
+        handle_customer_message(db, c2, "Monday morning", tms_client=client, reference_utc=sat_utc)
+        # Simulate c1 already having an open IN_FLIGHT write for (tenant, awb) when c2 confirms
+        db.add(
+            TMSAction(
+                conversation_id=c1,
+                awb="AWB-CHAOS-1",
+                action_type="reattempt",
+                action_seq=1,
+                idempotency_key="open-inflight-key-1",
+                status="IN_FLIGHT",
+                request_json='{"date":"2026-12-28","slot":"morning"}',
+                tenant_key_hash=hash_api_key(api_key),
+            )
+        )
+        db.commit()
+        r2 = handle_customer_message(db, c2, "yes", tms_client=client, reference_utc=sat_utc)
+        assert r2["action_executed"] is None
+        assert r2["status"] == "NEEDS_OPS"
+    assert writes == []
+    reset_database()
+
+
+def test_chaos_commit_drop_500_get_then_200_get_reconciles_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Commit-then-drop write + HTTP 500 on 1st reconcile GET + HTTP 200 on 2nd GET -> reconciled once with identical key."""
+    from app.tms_client import TMSClient
+
+    db_file = tmp_path / "chaos_reconcile.db"
+    monkeypatch.setenv("OPENAI_API_KEY", "")
+    configure_database(f"sqlite:///{db_file}", create_tables=True)
+    posts: list[tuple[str, str]] = []
+    gets = {"count": 0}
+    applied = {"done": False, "date": "", "slot": ""}
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path.endswith("/reattempt"):
+            idem = request.headers.get("Idempotency-Key", "")
+            body = request.content.decode("utf-8")
+            posts.append((idem, body))
+            if not applied["done"]:
+                applied["done"] = True
+                applied["date"] = "2026-12-28"
+                applied["slot"] = "morning"
+            raise httpx.ReadTimeout("Simulated lost response after commit", request=request)
+        if request.method == "GET" and request.url.path.endswith("/shipments/AWB-CHAOS-2"):
+            gets["count"] += 1
+            if gets["count"] == 1:
+                return httpx.Response(500, json={"error": "transient GET failure"})
+            return httpx.Response(
+                200,
+                json={
+                    "awb": "AWB-CHAOS-2",
+                    "status": "REATTEMPT_SCHEDULED",
+                    "next_attempt": {"date": applied["date"], "slot": applied["slot"]},
+                },
+            )
+        return httpx.Response(404)
+
+    client = TMSClient(
+        api_key="chaos-key-2",
+        base_url="https://tms.test",
+        transport=httpx.MockTransport(_handler),
+        session_factory=get_session_factory(),
+        max_retries=2,
+        backoff_base=0.01,
+    )
+    res = client.schedule_reattempt("AWB-CHAOS-2", date="2026-12-28", slot="morning", note="chaos", conversation_id=None, action_seq=1)
+    assert res["status"] == "REATTEMPT_SCHEDULED"
+    assert gets["count"] == 2
+    assert len({k for k, _ in posts}) == 1
+    assert len({b for _, b in posts}) == 1
+    reset_database()
+
+
+def test_chaos_never_landed_write_retries_and_lands_cleanly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When first write timed out without landing, retry executes cleanly and is never falsely assumed applied."""
+    from app.tms_client import TMSClient
+
+    db_file = tmp_path / "chaos_noland.db"
+    monkeypatch.setenv("OPENAI_API_KEY", "")
+    configure_database(f"sqlite:///{db_file}", create_tables=True)
+    calls = {"post": 0}
+    landed = {"ok": False}
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path.endswith("/reattempt"):
+            calls["post"] += 1
+            if calls["post"] == 1:
+                # Write did NOT land on first attempt
+                raise httpx.ConnectTimeout("dropped before server", request=request)
+            landed["ok"] = True
+            return httpx.Response(200, json={"awb": "AWB-CHAOS-3", "status": "REATTEMPT_SCHEDULED", "next_attempt": {"date": "2026-12-28", "slot": "evening"}})
+        if request.method == "GET" and request.url.path.endswith("/shipments/AWB-CHAOS-3"):
+            if landed["ok"]:
+                return httpx.Response(200, json={"awb": "AWB-CHAOS-3", "status": "REATTEMPT_SCHEDULED", "next_attempt": {"date": "2026-12-28", "slot": "evening"}})
+            return httpx.Response(200, json={"awb": "AWB-CHAOS-3", "status": "NDR"})
+        return httpx.Response(404)
+
+    client = TMSClient(
+        api_key="chaos-key-3",
+        base_url="https://tms.test",
+        transport=httpx.MockTransport(_handler),
+        session_factory=get_session_factory(),
+        max_retries=3,
+        backoff_base=0.01,
+    )
+    res = client.schedule_reattempt("AWB-CHAOS-3", date="2026-12-28", slot="evening", note="chaos", conversation_id=None, action_seq=1)
+    assert landed["ok"] is True
+    assert calls["post"] == 2
+    assert res["status"] == "REATTEMPT_SCHEDULED"
+    reset_database()
+
+
+def test_chaos_followup_blocked_while_needs_reconciliation_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Follow-up turn confirming a new slot while NEEDS_RECONCILIATION is open -> zero second write."""
+    from app.db import TMSAction, hash_api_key
+    from app.tms_client import TMSClient
+
+    db_file = tmp_path / "chaos_recon_block.db"
+    monkeypatch.setenv("OPENAI_API_KEY", "")
+    configure_database(f"sqlite:///{db_file}", create_tables=True)
+    sat_utc = datetime(2026, 12, 26, 6, 0, tzinfo=timezone.utc)
+    api_key = "chaos-recon-key"
+    writes: list[str] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            writes.append(request.url.path)
+        return httpx.Response(200, json={"awb": "AWB-CHAOS-4", "status": "NDR"})
+
+    client = TMSClient(api_key=api_key, base_url="https://tms.test", transport=httpx.MockTransport(_handler), session_factory=get_session_factory())
+    ndr = {
+        "ndr_id": "NDR-CHAOS-4",
+        "awb": "AWB-CHAOS-4",
+        "brand": "boAt",
+        "reason_code": "CUSTOMER_NOT_REACHABLE",
+        "attempt_no": 1,
+        "payment_mode": "COD",
+        "cod_amount": 550,
+        "customer": {"name": "Vik", "phone": "9876500004", "preferred_language": "en"},
+        "address": {"line1": "8 Park St", "city": "Pune", "pincode": "411021"},
+    }
+    with get_session_factory()() as db:
+        cid = start_conversation(db, ndr, tms_api_key=api_key, is_eval=True, source="eval", reference_utc=sat_utc)["conversation_id"]
+        db.add(
+            TMSAction(
+                conversation_id=cid,
+                awb="AWB-CHAOS-4",
+                action_type="reattempt",
+                action_seq=1,
+                idempotency_key="recon-open-1",
+                status="NEEDS_RECONCILIATION",
+                request_json='{"date":"2026-12-28","slot":"morning"}',
+                tenant_key_hash=hash_api_key(api_key),
+            )
+        )
+        db.commit()
+        handle_customer_message(db, cid, "Monday evening", tms_client=client, reference_utc=sat_utc)
+        res = handle_customer_message(db, cid, "yes", tms_client=client, reference_utc=sat_utc)
+        assert res["action_executed"] is None
+        assert res["status"] == "NEEDS_OPS"
+    assert writes == []
+    reset_database()
+
+
+def test_llm_reservation_120s_ttl_sweeps_to_expired_unknown(tmp_path: Path) -> None:
+    """Stale RESERVED LLM spend rows older than 120s sweep to EXPIRED_UNKNOWN and remain conservatively counted."""
+    from datetime import timedelta
+    from app.config import now_utc
+    from app.db import LLMSpendReservation, get_committed_llm_spend_usd, sweep_expired_llm_reservations
+
+    configure_database(f"sqlite:///{tmp_path / 'llm_ttl.db'}", create_tables=True)
+    with get_session_factory()() as db:
+        row = LLMSpendReservation(
+            conversation_id="conv-ttl",
+            model="gpt-6.2-sol",
+            reserved_usd=0.05,
+            status="RESERVED",
+            created_at=now_utc() - timedelta(seconds=180),
+        )
+        db.add(row)
+        db.commit()
+        swept = sweep_expired_llm_reservations(db, ttl_seconds=120)
+        db.commit()
+        assert swept == 1
+        db.refresh(row)
+        assert row.status == "EXPIRED_UNKNOWN"
+        committed = get_committed_llm_spend_usd(db, ttl_seconds=120)
+        assert abs(committed - 0.05) < 1e-6
+    reset_database()
+

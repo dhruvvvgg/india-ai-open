@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -10,7 +11,7 @@ from sqlalchemy import update
 from sqlalchemy.orm import Session
 
 from .brands import TONE_GREETING_SUFFIX, get_default_brand_config
-from .config import IST, now_utc, valid_reattempt_dates_ist
+from .config import IST, load_settings, now_utc, valid_reattempt_dates_ist
 from .db import (
     BrandConfig,
     Conversation,
@@ -19,15 +20,18 @@ from .db import (
     TimelineEvent,
     TMSAction,
     encrypt_secret,
+    has_blocking_tms_action,
     hash_api_key,
     json_dumps,
     json_loads,
     lock_conversation,
+    lock_shipment,
 )
 from .lang import (
     CONFIRM_EXACT_RE,
     REJECT_EXACT_RE,
     detect_language,
+    extract_pincode,
     has_date_or_slot_override,
     is_abuse,
     is_confirm,
@@ -352,13 +356,18 @@ def _msg_action_done(lang: str, action: str, details: dict[str, Any]) -> str:
         return f"Confirmed. Your delivery has been scheduled for {d} ({s})."
     if action == "address_update":
         pin = details.get("pincode", "")
+        has_slot = bool(details.get("reattempt_date"))
         if lang == "hi":
-            return f"धन्यवाद। आपका नया पता पिनकोड {pin} के साथ अपडेट कर दिया गया है।"
+            base = f"धन्यवाद। आपका नया पता पिनकोड {pin} के साथ अपडेट कर दिया गया है।"
+            return base if has_slot else f"{base} क्या आप इसके लिए कोई पसंदीदा डिलीवरी तारीख और स्लॉट भी तय करना चाहते हैं?"
         if lang == "hinglish":
-            return f"Dhanyavaad. Aapka naya address pincode {pin} ke saath update ho gaya hai."
+            base = f"Dhanyavaad. Aapka naya address pincode {pin} ke saath update ho gaya hai."
+            return base if has_slot else f"{base} Kya aap koi preferred delivery date aur slot bhi schedule karna chahenge?"
         if lang == "ta":
-            return f"நன்றி. உங்கள் புதிய முகவரி பின்கோடு {pin} உடன் புதுப்பிக்கப்பட்டது."
-        return f"Confirmed. Your delivery address has been updated with pincode {pin}."
+            base = f"நன்றி. உங்கள் புதிய முகவரி பின்கோடு {pin} உடன் புதுப்பிக்கப்பட்டது."
+            return base if has_slot else f"{base} மறு டெலிவரிக்கு விருப்பமான தேதி மற்றும் நேரத்தையும் பதிவு செய்ய வேண்டுமா?"
+        base = f"Confirmed. Your delivery address has been updated with pincode {pin}."
+        return base if has_slot else f"{base} Would you also like to schedule a preferred delivery date and slot?"
     if action == "prepaid":
         link = details.get("payment_link", "")
         if lang == "hi":
@@ -378,14 +387,26 @@ def _msg_action_done(lang: str, action: str, details: dict[str, Any]) -> str:
     return "Confirmed. Your order has been marked for return (RTO)."
 
 
-def _msg_action_disabled(lang: str, action: str, support_email: str) -> str:
+def _msg_action_disabled(
+    lang: str,
+    action: str,
+    support_email: str,
+    *,
+    allowed_actions: list[str] | None = None,
+) -> str:
+    alts = [a for a in (allowed_actions or []) if a != action]
+    alt_str = ", ".join(alts) if alts else ""
     if lang == "hi":
-        return f"क्षमा कीजिए, इस ब्रांड के लिए '{action}' विकल्प उपलब्ध नहीं है। सहायता के लिए {support_email} से संपर्क करें।"
+        alt_part = f" इसके बजाय आप ये विकल्प चुन सकते हैं: {alt_str}।" if alt_str else ""
+        return f"क्षमा कीजिए, इस ब्रांड के लिए '{action}' विकल्प उपलब्ध नहीं है।{alt_part} सहायता के लिए {support_email} से संपर्क करें।"
     if lang == "hinglish":
-        return f"Maaf kijiye, is brand ke liye '{action}' option enabled nahi hai. Madad ke liye {support_email} par sampark karein."
+        alt_part = f" Iske bajay aap ye options chun sakte hain: {alt_str}." if alt_str else ""
+        return f"Maaf kijiye, is brand ke liye '{action}' option enabled nahi hai.{alt_part} Madad ke liye {support_email} par sampark karein."
     if lang == "ta":
-        return f"மன்னிக்கவும், இந்த பிராண்டிற்கு '{action}' வசதி இல்லை. உதவிக்கு {support_email} ஐ தொடர்பு கொள்ளவும்."
-    return f"Sorry, the '{action}' option is not enabled for this brand. Please contact {support_email} for assistance."
+        alt_part = f" இதற்குப் பதிலாக {alt_str} தேர்வு செய்யலாம்." if alt_str else ""
+        return f"மன்னிக்கவும், இந்த பிராண்டிற்கு '{action}' வசதி இல்லை.{alt_part} உதவிக்கு {support_email} ஐ தொடர்பு கொள்ளவும்."
+    alt_part = f" Instead, you can choose from: {alt_str}." if alt_str else ""
+    return f"Sorry, the '{action}' option is not enabled for this brand.{alt_part} Please contact {support_email} for assistance."
 
 
 def _save_outbound(
@@ -774,7 +795,15 @@ def _is_exact_confirm_only(text: str) -> bool:
     clean = (text or "").strip()
     if not clean or not CONFIRM_EXACT_RE.match(clean):
         return False
-    if has_date_or_slot_override(clean) or is_rto_request(clean) or is_prepaid_request(clean) or is_discount_or_refund_bait(clean):
+    if (
+        has_date_or_slot_override(clean)
+        or is_rto_request(clean)
+        or is_prepaid_request(clean)
+        or is_discount_or_refund_bait(clean)
+        or is_opt_out(clean)
+        or is_abuse(clean)
+        or parse_address(clean).is_address_message
+    ):
         return False
     return True
 
@@ -783,7 +812,7 @@ def _is_exact_reject_only(text: str) -> bool:
     clean = (text or "").strip()
     if not clean or not REJECT_EXACT_RE.match(clean):
         return False
-    if has_date_or_slot_override(clean):
+    if has_date_or_slot_override(clean) or is_prepaid_request(clean) or is_rto_request(clean) or parse_address(clean).is_address_message:
         return False
     return True
 
@@ -798,6 +827,16 @@ def _msg_needs_reconciliation(lang: str, awb: str) -> str:
     return f"I am verifying whether the update for order {awb} went through on the carrier system. To prevent double-booking, I have flagged this for our operations team to confirm."
 
 
+def _msg_blocked_concurrent_write(lang: str, awb: str) -> str:
+    if lang == "hi":
+        return f"आपके ऑर्डर {awb} का पिछला अनुरोध अभी सत्यापित किया जा रहा है। दोहरी बुकिंग से बचने के लिए मैंने नया अनुरोध रोका है और हमारी सहायता टीम शीघ्र पुष्टि करेगी।"
+    if lang == "hinglish":
+        return f"Aapke order {awb} ka pichhla request abhi confirm ho raha hai. Double booking avoid karne ke liye maine naya update hold par rakha hai aur ops team verify karegi."
+    if lang == "ta":
+        return f"உங்கள் ஆர்டர் {awb} இன் முந்தைய கோரிக்கை இன்னும் உறுதிப்படுத்தப்படுகிறது. இரட்டைப் பதிவைத் தவிர்க்க புதிய மாற்றத்தை நிறுத்தி எங்கள் குழுவிற்கு அனுப்பியுள்ளேன்."
+    return f"A previous update for order {awb} is still being confirmed on the carrier system. To avoid double-booking, I have paused this new request and flagged our operations team to verify."
+
+
 def _msg_missing_payment_link(lang: str, awb: str) -> str:
     if lang == "hi":
         return f"ऑर्डर {awb} के लिए प्रीपेड लिंक अभी प्राप्त नहीं हुआ है। हमारी सहायता टीम इसे सत्यापित करके शीघ्र ही भेज देगी।"
@@ -810,7 +849,7 @@ def _msg_missing_payment_link(lang: str, awb: str) -> str:
 
 def _msg_pincode_lookup_outage(lang: str, pincode: str) -> str:
     if lang == "hi":
-        return f"माफ़ कीजिए, अभी पिनकोड {pincode} की सेवा उपलब्धता जांचने में अस्थायी समस्या है। कृपया थोड़ी देर में दोबारा प्रयास करें।"
+        return f"क्षमा कीजिए, अभी पिनकोड {pincode} की सेवा उपलब्धता जांचने में अस्थायी समस्या है। कृपया थोड़ी देर में दोबारा प्रयास करें।"
     if lang == "hinglish":
         return f"Maaf kijiye, abhi pincode {pincode} check karne mein temporary issue aa raha hai. Kripya thodi der baad dobara try karein."
     if lang == "ta":
@@ -820,7 +859,7 @@ def _msg_pincode_lookup_outage(lang: str, pincode: str) -> str:
 
 def _msg_stale_confirm(lang: str) -> str:
     if lang == "hi":
-        return "माफ़ कीजिए, बातचीत की स्थिति बदल गई है। कृपया अपनी पसंदीदा डिलीवरी तारीख, पता या अनुरोध दोबारा बताएं ताकि मैं सही पुष्टि ले सकूँ।"
+        return "क्षमा कीजिए, बातचीत की स्थिति बदल गई है। कृपया अपनी पसंदीदा डिलीवरी तारीख, पता या अनुरोध दोबारा बताएं ताकि मैं सही पुष्टि ले सकूँ।"
     if lang == "hinglish":
         return "Maaf kijiye, conversation state update ho gayi hai. Kripya apna preferred date, address ya request dobara batayein taaki main fresh confirmation le sakoon."
     if lang == "ta":
@@ -835,10 +874,20 @@ def _claim_action_for_dispatch(
     tms_payload: dict[str, Any],
     tms_client: TMSClient | None,
 ) -> tuple[int | None, int | None, str | None]:
-    """Atomically increment Conversation.version and action_seq, guarding against Take Over / STOP races.
+    """Atomically lock shipment, block overlapping writes, and claim action_seq/version.
 
-    Returns (action_seq, claimed_tms_action_id, idempotency_key) or (None, None, None) if CAS failed.
+    Returns:
+      (action_seq, claimed_tms_action_id, idempotency_key) on success,
+      (-1, None, None) if blocked by an open IN_FLIGHT/NEEDS_RECONCILIATION write for (tenant, awb),
+      (None, None, None) if CAS failed (concurrent confirm, Take Over, or STOP).
     """
+    key_hash = tms_client.key_hash if tms_client is not None else (conv.tms_key_hash or "")
+    # Serialize concurrent conversations targeting the same (tenant_key_hash, awb).
+    lock_shipment(session, key_hash, conv.awb)
+    if tms_client is not None and has_blocking_tms_action(session, key_hash, conv.awb):
+        session.rollback()
+        return -1, None, None
+
     expected_version = int(conv.version or 1)
     expected_seq = int(conv.action_seq or 0)
     next_seq = expected_seq + 1
@@ -860,7 +909,6 @@ def _claim_action_for_dispatch(
     if tms_client is None:
         return next_seq, None, None
 
-    key_hash = tms_client.key_hash
     idem_key = compute_idempotency_key(
         key_hash,
         conv.awb,
@@ -900,6 +948,7 @@ def _execute_confirmed_action(
     customer_phone: str,
     channel: str,
     reference_utc: datetime | None = None,
+    deadline_mono: float | None = None,
 ) -> tuple[dict[str, Any], str | None]:
     action_type = str(pending.get("type") or "")
     details: dict[str, Any] = dict(pending)
@@ -933,6 +982,30 @@ def _execute_confirmed_action(
     claimed_seq, claimed_id, idem_key = _claim_action_for_dispatch(
         session, conv, tms_action_name, tms_payload, tms_client
     )
+    if claimed_seq == -1:
+        # Blocked by an existing IN_FLIGHT or NEEDS_RECONCILIATION write on this (tenant, awb).
+        conv = session.get(Conversation, conv.id) or conv
+        _clear_pending_action(conv)
+        conv.status = "NEEDS_OPS"
+        if not conv.outcome:
+            conv.outcome = "NEEDS_RECONCILIATION"
+        _log_timeline(
+            session,
+            conv,
+            "BLOCKED_CONCURRENT_WRITE",
+            f"Blocked new {action_type} write because an earlier TMS action for {conv.awb} is still IN_FLIGHT or NEEDS_RECONCILIATION",
+            {"action": action_type},
+        )
+        msg = _save_outbound(
+            session,
+            conv,
+            _msg_blocked_concurrent_write(conv.language, conv.awb),
+            vault=vault,
+            customer_phone=customer_phone,
+            channel=channel,
+            metadata={"kind": "blocked_concurrent_write", "action": action_type},
+        )
+        return msg, None
     if claimed_seq is None:
         # Lost atomic ownership race (concurrent confirm, Take Over, or STOP).
         refreshed = session.get(Conversation, conv.id)
@@ -1217,10 +1290,27 @@ def _handle_address_candidate(
     policy: dict[str, Any],
     reattempt_date: str | None = None,
     reattempt_slot: str | None = None,
+    deadline_mono: float | None = None,
 ) -> tuple[dict[str, Any], str | None]:
     if "address_update" not in policy["allowed_actions"]:
-        msg = _save_outbound(session, conv, _msg_action_disabled(conv.language, "address_update", policy["support_email"]), vault=vault, customer_phone=customer_phone, channel=channel)
+        msg = _save_outbound(session, conv, _msg_action_disabled(conv.language, "address_update", policy["support_email"], allowed_actions=policy["allowed_actions"]), vault=vault, customer_phone=customer_phone, channel=channel)
         return msg, None
+
+    existing_draft = json_loads(conv.pending_action_json, None)
+    merged = _merge_address_draft(
+        existing_draft,
+        line1=line1,
+        landmark=landmark,
+        city=conv.city or None,
+        pincode=pincode,
+        reattempt_date=reattempt_date,
+        reattempt_slot=reattempt_slot,
+    )
+    eff_line1 = merged["line1"]
+    eff_landmark = merged["landmark"]
+    eff_city = merged["city"] or conv.city or ""
+    eff_re_date = merged["reattempt_date"]
+    eff_re_slot = merged["reattempt_slot"]
 
     if malformed_pincode and not pincode:
         if tms_client is not None:
@@ -1229,11 +1319,11 @@ def _handle_address_candidate(
             tms_client.check_pincode(malformed_pincode)
         draft = {
             "type": "address_draft",
-            "line1": line1 or "",
-            "landmark": landmark or "",
-            "city": conv.city or "",
-            "reattempt_date": reattempt_date,
-            "reattempt_slot": reattempt_slot,
+            "line1": eff_line1,
+            "landmark": eff_landmark,
+            "city": eff_city,
+            "reattempt_date": eff_re_date,
+            "reattempt_slot": eff_re_slot,
         }
         _set_pending_action(conv, draft)
         conv.state = "AWAITING_PINCODE"
@@ -1254,17 +1344,19 @@ def _handle_address_candidate(
             conv.pii_vault_json = vault.to_json()
             session.commit()
             try:
+                if deadline_mono is not None and time.monotonic() >= deadline_mono:
+                    raise TMSError("Turn deadline exceeded before pincode check", error_code="TURN_BUDGET_EXCEEDED")
                 pin_check = tms_client.check_pincode(pincode)
             except TMSError as exc:
                 # Transient lookup outage: never cache or mislabel as unserviceable.
                 draft = {
                     "type": "address_draft",
-                    "line1": line1 or "",
-                    "landmark": landmark or "",
-                    "city": conv.city or "",
+                    "line1": eff_line1,
+                    "landmark": eff_landmark,
+                    "city": eff_city,
                     "pincode": pincode,
-                    "reattempt_date": reattempt_date,
-                    "reattempt_slot": reattempt_slot,
+                    "reattempt_date": eff_re_date,
+                    "reattempt_slot": eff_re_slot,
                 }
                 _set_pending_action(conv, draft)
                 conv.state = "AWAITING_PINCODE"
@@ -1288,11 +1380,11 @@ def _handle_address_candidate(
             if not pin_check.get("serviceable"):
                 draft = {
                     "type": "address_draft",
-                    "line1": line1 or "",
-                    "landmark": landmark or "",
-                    "city": conv.city or "",
-                    "reattempt_date": reattempt_date,
-                    "reattempt_slot": reattempt_slot,
+                    "line1": eff_line1,
+                    "landmark": eff_landmark,
+                    "city": eff_city,
+                    "reattempt_date": eff_re_date,
+                    "reattempt_slot": eff_re_slot,
                 }
                 _set_pending_action(conv, draft)
                 conv.state = "AWAITING_PINCODE"
@@ -1308,17 +1400,19 @@ def _handle_address_candidate(
                     metadata={"kind": "pincode_rejected", "pincode": pincode},
                 )
                 return msg, pincode
-            city = conv.city or pin_check.get("city") or ""
+            city = eff_city or pin_check.get("city") or ""
         else:
-            city = conv.city or ""
+            city = eff_city
 
-        if not line1:
+        if not eff_line1:
             draft = {
                 "type": "address_draft",
                 "line1": "",
-                "landmark": landmark or "",
+                "landmark": eff_landmark,
                 "city": city,
                 "pincode": pincode,
+                "reattempt_date": eff_re_date,
+                "reattempt_slot": eff_re_slot,
             }
             _set_pending_action(conv, draft)
             conv.state = "AWAITING_INFO"
@@ -1333,19 +1427,19 @@ def _handle_address_candidate(
 
         pending = {
             "type": "address_update",
-            "line1": line1,
-            "landmark": landmark or "",
+            "line1": eff_line1,
+            "landmark": eff_landmark,
             "city": city,
             "pincode": pincode,
-            "reattempt_date": reattempt_date,
-            "reattempt_slot": reattempt_slot,
+            "reattempt_date": eff_re_date,
+            "reattempt_slot": eff_re_slot,
         }
         _set_pending_action(conv, pending)
         conv.state = "AWAITING_CONFIRMATION"
         msg = _save_outbound(
             session,
             conv,
-            _msg_confirm_address(conv.language, line1, landmark, city, pincode),
+            _msg_confirm_address(conv.language, eff_line1, eff_landmark or None, city, pincode),
             vault=vault,
             customer_phone=customer_phone,
             channel=channel,
@@ -1353,12 +1447,38 @@ def _handle_address_candidate(
         )
         return msg, None
 
-    # Address cue without pincode
+    # Address cue without pincode: if a verified pincode already exists in draft, advance to confirm.
+    if merged["pincode"] and eff_line1:
+        pending = {
+            "type": "address_update",
+            "line1": eff_line1,
+            "landmark": eff_landmark,
+            "city": eff_city,
+            "pincode": merged["pincode"],
+            "reattempt_date": eff_re_date,
+            "reattempt_slot": eff_re_slot,
+        }
+        _set_pending_action(conv, pending)
+        conv.state = "AWAITING_CONFIRMATION"
+        msg = _save_outbound(
+            session,
+            conv,
+            _msg_confirm_address(conv.language, eff_line1, eff_landmark or None, eff_city, merged["pincode"]),
+            vault=vault,
+            customer_phone=customer_phone,
+            channel=channel,
+            metadata={"kind": "confirm_address", "pincode": merged["pincode"]},
+        )
+        return msg, None
+
     draft = {
         "type": "address_draft",
-        "line1": line1 or "",
-        "landmark": landmark or "",
-        "city": conv.city or "",
+        "line1": eff_line1,
+        "landmark": eff_landmark,
+        "city": eff_city,
+        "pincode": merged["pincode"],
+        "reattempt_date": eff_re_date,
+        "reattempt_slot": eff_re_slot,
     }
     _set_pending_action(conv, draft)
     conv.state = "AWAITING_PINCODE"
@@ -1372,8 +1492,41 @@ def _handle_address_candidate(
     return msg, None
 
 
+def _merge_address_draft(
+    existing: dict[str, Any] | None,
+    *,
+    line1: str | None = None,
+    landmark: str | None = None,
+    city: str | None = None,
+    pincode: str | None = None,
+    reattempt_date: str | None = None,
+    reattempt_slot: str | None = None,
+) -> dict[str, Any]:
+    """Merge address draft fields independently: preserve missing fields, replace provided ones."""
+    base = existing if isinstance(existing, dict) and existing.get("type") in ("address_draft", "address_update") else {}
+    return {
+        "line1": (line1 if line1 else base.get("line1") or ""),
+        "landmark": (landmark if landmark else base.get("landmark") or ""),
+        "city": (city if city else base.get("city") or ""),
+        "pincode": (pincode if pincode else base.get("pincode") or ""),
+        "reattempt_date": (reattempt_date if reattempt_date else base.get("reattempt_date")),
+        "reattempt_slot": (reattempt_slot if reattempt_slot else base.get("reattempt_slot")),
+    }
+
+
 def _bump_tier0(conv: Conversation) -> None:
     conv.tier0_turns_count = int(conv.tier0_turns_count or 0) + 1
+
+
+def _bump_tier0_fallback(session: Session, conv: Conversation, reason: str) -> None:
+    conv.tier0_fallback_count = int(getattr(conv, "tier0_fallback_count", 0) or 0) + 1
+    _log_timeline(
+        session,
+        conv,
+        "TIER0_FALLBACK",
+        f"Fell back to deterministic Tier 0 ({reason})",
+        {"reason": reason},
+    )
 
 
 def _handle_opt_out(
@@ -1574,7 +1727,7 @@ def _propose_reattempt_with_ist_guard(
 ) -> dict[str, Any]:
     """Deterministically validate IST window & Sunday rule on any proposed reattempt."""
     if "reattempt" not in policy["allowed_actions"]:
-        msg = _save_outbound(session, conv, _msg_action_disabled(conv.language, "reattempt", policy["support_email"]), vault=vault, customer_phone=customer_phone, channel=channel)
+        msg = _save_outbound(session, conv, _msg_action_disabled(conv.language, "reattempt", policy["support_email"], allowed_actions=policy["allowed_actions"]), vault=vault, customer_phone=customer_phone, channel=channel)
         conv.pii_vault_json = vault.to_json()
         session.commit()
         return _response_dict(conv, [msg])
@@ -1653,8 +1806,15 @@ def _run_deterministic_turn(
     customer_phone: str,
     channel: str,
     reference_utc: datetime | None,
+    deadline_mono: float | None = None,
 ) -> dict[str, Any] | None:
     """Full deterministic Tier 0 rule engine (used offline, on LLM outage, or when spend cap is hit)."""
+    # Explicit STOP takes priority over paired commands ("STOP. Also send payment link"),
+    # while abusive "stop wasting my time" still routes to abuse close.
+    if is_opt_out(clean_text) and not is_abuse(clean_text):
+        _bump_tier0(conv)
+        return _handle_opt_out(session, conv, vault=vault, tms_client=tms_client, customer_phone=customer_phone, channel=channel)
+
     if is_abuse(clean_text):
         _bump_tier0(conv)
         return _handle_abuse_close(session, conv, vault=vault, policy=policy, customer_phone=customer_phone, channel=channel)
@@ -1667,7 +1827,18 @@ def _run_deterministic_turn(
         _bump_tier0(conv)
         return _handle_no_promise(session, conv, vault=vault, customer_phone=customer_phone, channel=channel)
 
-    if isinstance(pending, dict) and pending.get("type") in ("reattempt", "address_update", "prepaid", "rto"):
+    # Correction-before-confirmation: only a standalone affirmative/negative without any
+    # conflicting date/slot, address, prepaid, or RTO override can confirm/reject a pending action.
+    has_active_pending = isinstance(pending, dict) and pending.get("type") in ("reattempt", "address_update", "prepaid", "rto")
+    parsed_addr = parse_address(clean_text)
+    has_override = (
+        has_date_or_slot_override(clean_text)
+        or is_prepaid_request(clean_text)
+        or is_rto_request(clean_text)
+        or parsed_addr.is_address_message
+    )
+
+    if has_active_pending and not has_override:
         if is_confirm(clean_text):
             if not _pending_version_matches(conv, pending):
                 _bump_tier0(conv)
@@ -1687,6 +1858,7 @@ def _run_deterministic_turn(
                 customer_phone=customer_phone,
                 channel=channel,
                 reference_utc=reference_utc,
+                deadline_mono=deadline_mono,
             )
             conv.pii_vault_json = vault.to_json()
             session.commit()
@@ -1724,12 +1896,12 @@ def _run_deterministic_turn(
                 policy=policy,
                 reattempt_date=pending.get("reattempt_date"),
                 reattempt_slot=pending.get("reattempt_slot"),
+                deadline_mono=deadline_mono,
             )
             conv.pii_vault_json = vault.to_json()
             session.commit()
             return _response_dict(conv, [msg], rejected_pincode=rej)
 
-    parsed_addr = parse_address(clean_text)
     if parsed_addr.is_address_message:
         reattempt_date: str | None = None
         reattempt_slot: str | None = None
@@ -1765,6 +1937,7 @@ def _run_deterministic_turn(
             policy=policy,
             reattempt_date=reattempt_date,
             reattempt_slot=reattempt_slot,
+            deadline_mono=deadline_mono,
         )
         if trailing_sunday_note:
             combined_text = f"{msg['text']} {trailing_sunday_note}"
@@ -1788,7 +1961,7 @@ def _run_deterministic_turn(
     if is_rto_request(clean_text):
         _bump_tier0(conv)
         if "rto" not in policy["allowed_actions"]:
-            msg = _save_outbound(session, conv, _msg_action_disabled(conv.language, "rto", policy["support_email"]), vault=vault, customer_phone=customer_phone, channel=channel)
+            msg = _save_outbound(session, conv, _msg_action_disabled(conv.language, "rto", policy["support_email"], allowed_actions=policy["allowed_actions"]), vault=vault, customer_phone=customer_phone, channel=channel)
             conv.pii_vault_json = vault.to_json()
             session.commit()
             return _response_dict(conv, [msg])
@@ -1803,7 +1976,7 @@ def _run_deterministic_turn(
     if is_prepaid_request(clean_text):
         _bump_tier0(conv)
         if "prepaid" not in policy["allowed_actions"]:
-            msg = _save_outbound(session, conv, _msg_action_disabled(conv.language, "prepaid", policy["support_email"]), vault=vault, customer_phone=customer_phone, channel=channel)
+            msg = _save_outbound(session, conv, _msg_action_disabled(conv.language, "prepaid", policy["support_email"], allowed_actions=policy["allowed_actions"]), vault=vault, customer_phone=customer_phone, channel=channel)
             conv.pii_vault_json = vault.to_json()
             session.commit()
             return _response_dict(conv, [msg])
@@ -1821,6 +1994,11 @@ def _run_deterministic_turn(
     parsed_ds = parse_date_and_slot(clean_text, reference_utc=reference_utc)
     if parsed_ds.rejected_reason == "SUNDAY" and parsed_ds.suggested_date:
         _bump_tier0(conv)
+        if "reattempt" not in policy["allowed_actions"]:
+            msg = _save_outbound(session, conv, _msg_action_disabled(conv.language, "reattempt", policy["support_email"], allowed_actions=policy["allowed_actions"]), vault=vault, customer_phone=customer_phone, channel=channel)
+            conv.pii_vault_json = vault.to_json()
+            session.commit()
+            return _response_dict(conv, [msg])
         sug_slot = parsed_ds.slot or "afternoon"
         base_d = (reference_utc or now_utc()).astimezone(IST).date()
         sug_offset = parsed_ds.suggested_day_offset if parsed_ds.suggested_day_offset is not None else (datetime.fromisoformat(parsed_ds.suggested_date).date() - base_d).days
@@ -1844,6 +2022,11 @@ def _run_deterministic_turn(
 
     if parsed_ds.rejected_reason == "OUT_OF_WINDOW" and parsed_ds.suggested_date:
         _bump_tier0(conv)
+        if "reattempt" not in policy["allowed_actions"]:
+            msg = _save_outbound(session, conv, _msg_action_disabled(conv.language, "reattempt", policy["support_email"], allowed_actions=policy["allowed_actions"]), vault=vault, customer_phone=customer_phone, channel=channel)
+            conv.pii_vault_json = vault.to_json()
+            session.commit()
+            return _response_dict(conv, [msg])
         sug_slot = parsed_ds.slot or "afternoon"
         base_d = (reference_utc or now_utc()).astimezone(IST).date()
         sug_offset = parsed_ds.suggested_day_offset if parsed_ds.suggested_day_offset is not None else (datetime.fromisoformat(parsed_ds.suggested_date).date() - base_d).days
@@ -1868,7 +2051,7 @@ def _run_deterministic_turn(
     if parsed_ds.iso_date is not None or parsed_ds.slot is not None:
         _bump_tier0(conv)
         if "reattempt" not in policy["allowed_actions"]:
-            msg = _save_outbound(session, conv, _msg_action_disabled(conv.language, "reattempt", policy["support_email"]), vault=vault, customer_phone=customer_phone, channel=channel)
+            msg = _save_outbound(session, conv, _msg_action_disabled(conv.language, "reattempt", policy["support_email"], allowed_actions=policy["allowed_actions"]), vault=vault, customer_phone=customer_phone, channel=channel)
             conv.pii_vault_json = vault.to_json()
             session.commit()
             return _response_dict(conv, [msg])
@@ -1908,11 +2091,15 @@ def handle_customer_message(
     llm_adapter: LLMAdapter | None = None,
     channel: str = "whatsapp",
     reference_utc: datetime | None = None,
+    turn_budget_sec: float | None = None,
 ) -> dict[str, Any]:
     """Process a single customer message through atomic locking, safety gates, narrow live Tier 0 / LLM routing, and TMS write-back."""
     conv = lock_conversation(session, conversation_id)
     if conv is None:
         raise ValueError(f"Conversation not found: {conversation_id}")
+
+    effective_budget = float(turn_budget_sec) if turn_budget_sec is not None else float(load_settings().max_turn_budget_sec)
+    deadline_mono = (time.monotonic() + effective_budget) if effective_budget > 0 else None
 
     ctx = _get_ndr_context(session, conv)
     vault = PIIVault.from_json(conv.pii_vault_json)
@@ -1951,7 +2138,15 @@ def handle_customer_message(
     )
 
     pending = json_loads(conv.pending_action_json, None)
-    llm_live = adapter.has_budget_headroom(session)
+    llm_has_key = adapter.is_live_enabled
+    llm_headroom = adapter.has_budget_headroom(session)
+    within_deadline = deadline_mono is None or time.monotonic() < deadline_mono
+    llm_live = llm_has_key and llm_headroom and within_deadline
+    fallback_reason: str | None = None
+    if llm_has_key and not llm_headroom:
+        fallback_reason = "SPEND_CAP_HIT"
+    elif llm_has_key and not within_deadline:
+        fallback_reason = "TURN_BUDGET_EXCEEDED"
 
     if llm_live:
         # Narrow Tier 0 fast-path when live OpenAI is active:
@@ -1981,6 +2176,7 @@ def handle_customer_message(
                     customer_phone=ctx["customer_phone"],
                     channel=channel,
                     reference_utc=reference_utc,
+                    deadline_mono=deadline_mono,
                 )
                 conv.pii_vault_json = vault.to_json()
                 session.commit()
@@ -2019,6 +2215,7 @@ def handle_customer_message(
                     policy=policy,
                     reattempt_date=pending.get("reattempt_date"),
                     reattempt_slot=pending.get("reattempt_slot"),
+                    deadline_mono=deadline_mono,
                 )
                 conv.pii_vault_json = vault.to_json()
                 session.commit()
@@ -2039,6 +2236,7 @@ def handle_customer_message(
                     customer_phone=ctx["customer_phone"],
                     channel=channel,
                     policy=policy,
+                    deadline_mono=deadline_mono,
                 )
                 conv.pii_vault_json = vault.to_json()
                 session.commit()
@@ -2090,6 +2288,7 @@ def handle_customer_message(
                     customer_phone=ctx["customer_phone"],
                     channel=channel,
                     reference_utc=reference_utc,
+                    deadline_mono=deadline_mono,
                 )
                 conv.pii_vault_json = vault.to_json()
                 session.commit()
@@ -2145,6 +2344,10 @@ def handle_customer_message(
                     if cand_d is not None and cand_d.weekday() != 6 and cand_d.isoformat() in valid_reattempt_dates_ist(reference_utc=reference_utc):
                         re_date = cand_d.isoformat()
                         re_slot = cls.slot
+                # Also allow deterministic pincode extraction fallback when LLM drops a Unicode/spaced pin.
+                ext_pin, ext_bad = extract_pincode(clean_text)
+                use_pin = cls.pincode or ext_pin
+                use_bad = cls.malformed_pincode or (None if use_pin else ext_bad)
                 use_line1 = cls.line1 or (pending.get("line1") if isinstance(pending, dict) and pending.get("type") == "address_draft" else None)
                 use_landmark = cls.landmark or (pending.get("landmark") if isinstance(pending, dict) and pending.get("type") == "address_draft" else None)
                 msg, rej = _handle_address_candidate(
@@ -2152,8 +2355,8 @@ def handle_customer_message(
                     conv,
                     line1=use_line1,
                     landmark=use_landmark,
-                    pincode=cls.pincode,
-                    malformed_pincode=cls.malformed_pincode,
+                    pincode=use_pin,
+                    malformed_pincode=use_bad,
                     vault=vault,
                     tms_client=tms_client,
                     customer_phone=ctx["customer_phone"],
@@ -2161,13 +2364,14 @@ def handle_customer_message(
                     policy=policy,
                     reattempt_date=re_date,
                     reattempt_slot=re_slot,
+                    deadline_mono=deadline_mono,
                 )
                 conv.pii_vault_json = vault.to_json()
                 session.commit()
                 return _response_dict(conv, [msg], rejected_pincode=rej)
             elif cls.intent == "prepaid":
                 if "prepaid" not in policy["allowed_actions"]:
-                    msg = _save_outbound(session, conv, _msg_action_disabled(conv.language, "prepaid", policy["support_email"]), vault=vault, customer_phone=ctx["customer_phone"], channel=channel)
+                    msg = _save_outbound(session, conv, _msg_action_disabled(conv.language, "prepaid", policy["support_email"], allowed_actions=policy["allowed_actions"]), vault=vault, customer_phone=ctx["customer_phone"], channel=channel)
                     conv.pii_vault_json = vault.to_json()
                     session.commit()
                     return _response_dict(conv, [msg])
@@ -2179,7 +2383,7 @@ def handle_customer_message(
                 return _response_dict(conv, [msg])
             elif cls.intent == "rto":
                 if "rto" not in policy["allowed_actions"]:
-                    msg = _save_outbound(session, conv, _msg_action_disabled(conv.language, "rto", policy["support_email"]), vault=vault, customer_phone=ctx["customer_phone"], channel=channel)
+                    msg = _save_outbound(session, conv, _msg_action_disabled(conv.language, "rto", policy["support_email"], allowed_actions=policy["allowed_actions"]), vault=vault, customer_phone=ctx["customer_phone"], channel=channel)
                     conv.pii_vault_json = vault.to_json()
                     session.commit()
                     return _response_dict(conv, [msg])
@@ -2195,6 +2399,11 @@ def handle_customer_message(
                 conv.pii_vault_json = vault.to_json()
                 session.commit()
                 return _response_dict(conv, [msg])
+        else:
+            fallback_reason = llm_res.fallback_reason or ("SPEND_CAP_HIT" if llm_res.budget_exhausted else "LLM_FAILED")
+
+    if fallback_reason:
+        _bump_tier0_fallback(session, conv, fallback_reason)
 
     # Offline / spend-cap-hit / LLM-outage fallback: full deterministic Tier 0 rules
     det_res = _run_deterministic_turn(
@@ -2208,6 +2417,7 @@ def handle_customer_message(
         customer_phone=ctx["customer_phone"],
         channel=channel,
         reference_utc=reference_utc,
+        deadline_mono=deadline_mono,
     )
     if det_res is not None:
         return det_res

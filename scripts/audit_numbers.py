@@ -102,10 +102,10 @@ def check_doc_consistency(errors: list[str], eval_data: dict) -> None:
         return
     headline = f"{eval_data['passed']}/{eval_data['total']}"
     required_snippets = {
-        "README.md": [headline, "11/11", "118/118", "25/25", "117/117", "9/9", "15/15", "30/45", "35/45", "11/15", "1,852,500", "0.115", "0.4549", "0.7457", "1.0653"],
+        "README.md": [headline, "11/11", "118/118", "25/25", "129/129", "15/15", "30/45", "38/45", "11/15", "19/20", "16/45", "1,852,500", "0.115", "0.4549", "0.7457", "1.0653", "1.84 to 2.07"],
         "docs/CASE_STUDY.md": [headline, "11/11", "118/118", "25/25", "9/9", "15/15", "30/45", "1,852,500", "0.115", "0.4549", "0.7457", "1.0653"],
-        "docs/FREEZE.md": [headline, "11/11", "118/118", "25/25", "117/117", "9/9", "15/15", "30/45", "35/45", "11/15"],
-        "docs/WALKTHROUGH.md": ["/chat", "/brands", "/analytics", "25/25", "117/117", "30/45", "35/45", "11/15", "CODE_MAP.md"],
+        "docs/FREEZE.md": [headline, "11/11", "118/118", "25/25", "129/129", "15/15", "30/45", "38/45", "11/15", "19/20"],
+        "docs/WALKTHROUGH.md": ["/chat", "/brands", "/analytics", "25/25", "30/45", "11/15", "CODE_MAP.md"],
         "docs/CODE_MAP.md": ["lock_conversation", "PIIVault", "_claim_action_for_dispatch", "_reconcile_shipment"],
         "docs/generated/SCORECARD.md": [headline, "11/11", "118/118", "15/15", "gpt-6.2-sol", "gpt-6-luna"],
         "docs/generated/COST_ANALYSIS.md": ["0.4549", "0.7457", "1.0653", "0.5314", "0.4622"],
@@ -116,6 +116,7 @@ def check_doc_consistency(errors: list[str], eval_data: dict) -> None:
         "untouched_holdout_v1_results.json",
         "untouched_holdout_v1_postfix_regression.json",
         "untouched_holdout_v2_results.json",
+        "untouched_holdout_v3_results.json",
     ):
         src = ROOT / "eval" / "reports" / pair
         dst = ROOT / "backend" / "app" / "data" / pair
@@ -153,6 +154,11 @@ def check_tracked_hygiene(errors: list[str]) -> None:
         "eval/untouched_holdout_v2.jsonl",
         "eval/reports/untouched_holdout_v2_results.json",
         "backend/app/data/untouched_holdout_v2_results.json",
+        "eval/untouched_holdout_v3.jsonl",
+        "eval/reports/untouched_holdout_v3_results.json",
+        "backend/app/data/untouched_holdout_v3_results.json",
+        "eval/reports/routing_comparison_v1.json",
+        "eval/reports/routing_comparison_v1_tier0.json",
     }
 
     for rel in tracked:

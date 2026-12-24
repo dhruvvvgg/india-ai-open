@@ -217,7 +217,7 @@ DELIVERY_KEYWORDS_RE = re.compile(
 
 PINCODE_6_RE = re.compile(r"(?<!\d)([1-9]\d{5})(?!\d)")
 PINCODE_MALFORMED_LABELED_RE = re.compile(
-    r"(?i)(?:pincode|pin\s*code|pin|पिनकोड|पिन|பின்கோடு)\s*[:\-]?\s*(\d{4,5}|\d{7,9})(?!\d)"
+    r"(?i)(?:pincode|pin\s*code|pin|पिनकोड|पिन|பின்கோடு)(?:\s*(?:is|hai|है|[:\-=]))?\s*(\d{4,5}|\d{7,9})(?!\d)"
 )
 PINCODE_MALFORMED_TRAILING_RE = re.compile(
     r"(?:(?:,\s*|\b(?:is|hai|है)\s+|\b(?:மன்னிக்கவும்|sorry|maaf\s+kijiye|माफ़\s+कीजिए)[,\s]+)(\d{5}|\d{7,8}))\s*(?:hai|है)?[.!।]*\s*$",
@@ -510,18 +510,33 @@ class ParsedAddress:
     trailing_date_text: Optional[str] = None
 
 
-def extract_pincode(text: str) -> tuple[Optional[str], Optional[str]]:
-    """Return (valid_6digit_pincode, malformed_pincode)."""
-    clean = text or ""
-    m6 = PINCODE_6_RE.search(clean)
-    if m6:
-        return m6.group(1), None
+# Translate Devanagari (०-९) and Tamil (௦-௯) digits to ASCII for pincode parsing.
+_UNICODE_DIGITS_MAP = str.maketrans("०१२३४५६७८९௦௧௨௩௪௫௬௭௮௯", "01234567890123456789")
+_SPACED_PIN_RE = re.compile(r"(?<!\d)([1-9]\d{2})[\s\-](\d{3})(?!\d)")
 
-    ml = PINCODE_MALFORMED_LABELED_RE.search(clean)
+
+def normalize_pincode_text(text: str) -> str:
+    """Translate Devanagari/Tamil digits to ASCII and collapse spaced/hyphenated 3+3 pincodes."""
+    ascii_text = (text or "").translate(_UNICODE_DIGITS_MAP)
+    return _SPACED_PIN_RE.sub(r"\1\2", ascii_text)
+
+
+def extract_pincode(text: str) -> tuple[Optional[str], Optional[str]]:
+    """Return (valid_6digit_pincode, malformed_pincode). Picks latest valid 6-digit code if multiple appear."""
+    clean = normalize_pincode_text(text)
+    # Strip 10-digit phone numbers so they never interfere with pincode matching
+    clean_no_phone = re.sub(r"(?<!\d)(?:\+?91[\s\-]?)?[6-9]\d{9}(?!\d)", " ", clean)
+    clean_no_phone = re.sub(r"(?<!\d)\d{10,}(?!\d)", " ", clean_no_phone)
+
+    matches6 = PINCODE_6_RE.findall(clean_no_phone)
+    if matches6:
+        return matches6[-1], None
+
+    ml = PINCODE_MALFORMED_LABELED_RE.search(clean_no_phone)
     if ml:
         return None, ml.group(1)
 
-    mt = PINCODE_MALFORMED_TRAILING_RE.search(clean)
+    mt = PINCODE_MALFORMED_TRAILING_RE.search(clean_no_phone)
     if mt:
         return None, mt.group(1)
 

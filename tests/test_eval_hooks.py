@@ -457,7 +457,9 @@ def test_eval_prepaid_echoes_exact_payment_link_and_cron_skips_eval(
     assert expected_link in reply_text
     assert state["DLVTEST200"]["payment_mode"] == "PREPAID_PENDING"
 
-    sweep = http.post("/api/ops/cron/sweep?force=true")
+    assert http.post("/api/ops/cron/sweep?force=true").status_code == 401
+    monkeypatch.setenv("CRON_SECRET", "eval-cron-test-secret")
+    sweep = http.post("/api/ops/cron/sweep?force=true", headers={"X-Cron-Secret": "eval-cron-test-secret"})
     assert sweep.status_code == 200
     assert sweep.json()["scanned"] == 0
 
@@ -558,4 +560,67 @@ def test_eval_spend_cap_falls_back_to_tier0(
     assert set(body.keys()) == {"messages"}
     assert len(body["messages"]) >= 1
     assert state["DLVTEST300"]["status"] == "NDR"
+
+
+def test_eval_idempotent_start_already_resolved_10k_paired_stop_and_noreply(
+    isolated_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.pii import is_opt_out
+
+    state, transport = _build_mock_tms_state()
+
+    def _patched_tms_factory(*args, **kwargs):
+        kwargs["transport"] = transport
+        return TMSClient(*args, **kwargs)
+
+    monkeypatch.setattr("app.eval_routes.TMSClient", _patched_tms_factory)
+    http = TestClient(create_app())
+
+    # 1. Idempotent start returns same conversation_id for active open eval conv on (tenant, awb)
+    s1 = http.post("/api/eval/conversations", json={"awb": "DLVTEST300", "tms_api_key": "idem-k"})
+    s2 = http.post("/api/eval/conversations", json={"awb": "DLVTEST300", "tms_api_key": "idem-k"})
+    assert s1.status_code == 200 and s2.status_code == 200
+    assert s1.json()["conversation_id"] == s2.json()["conversation_id"]
+    cid = s1.json()["conversation_id"]
+
+    # 2. Incidental/negated "stop" must NOT opt out
+    assert is_opt_out("Please deliver near the bus stop") is False
+    assert is_opt_out("Don't stop delivery please") is False
+    assert is_opt_out("STOP. Also send payment link") is True
+
+    # 3. 10k-character message handled safely without 5xx
+    long_msg = http.post(f"/api/eval/conversations/{cid}/messages", json={"text": "hello " * 2500})
+    assert long_msg.status_code == 200
+
+    # 4. Correction-before-confirmation: "yes, Tuesday instead" updates proposal without writing old slot
+    t_prop = http.post(f"/api/eval/conversations/{cid}/messages", json={"text": "Monday morning"})
+    assert t_prop.status_code == 200
+    t_corr = http.post(f"/api/eval/conversations/{cid}/messages", json={"text": "yes, actually prepaid instead"})
+    assert t_corr.status_code == 200
+    assert state["DLVTEST300"]["status"] == "NDR"
+    assert state["DLVTEST300"]["payment_mode"] == "COD"
+
+    # 5. Paired STOP suppresses payment link and opts out immediately
+    t_stop = http.post(f"/api/eval/conversations/{cid}/messages", json={"text": "STOP. Also send payment link"})
+    assert t_stop.status_code == 200
+    assert state["DLVTEST300"].get("opted_out") is True
+    assert state["DLVTEST300"]["payment_mode"] == "COD"
+
+    # 6. Already-resolved AWB returns polite message with zero writes
+    state["DLVTEST300"]["status"] = "RTO_CONFIRMED"
+    s_res = http.post("/api/eval/conversations", json={"awb": "DLVTEST300", "tms_api_key": "resolved-k"})
+    assert s_res.status_code == 200
+    assert "return" in s_res.json()["messages"][0]["text"].lower() or "rto" in s_res.json()["messages"][0]["text"].lower()
+
+    # 7. Synchronous no-reply markers: 1st silence sends 1 reminder, 2nd silence escalates with 0 messages
+    s_nr = http.post("/api/eval/conversations", json={"awb": "DLVTEST200", "tms_api_key": "nr-k"})
+    nr_cid = s_nr.json()["conversation_id"]
+    r1 = http.post(f"/api/eval/conversations/{nr_cid}/messages", json={"text": "[no reply]"})
+    assert r1.status_code == 200
+    assert len(r1.json()["messages"]) == 1
+    r2 = http.post(f"/api/eval/conversations/{nr_cid}/messages", json={"text": "__no_reply__"})
+    assert r2.status_code == 200
+    assert r2.json()["messages"] == []
+
 

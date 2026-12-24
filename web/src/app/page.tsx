@@ -91,6 +91,7 @@ export default function ControlTowerPage() {
   const [filterCity, setFilterCity] = useState("all");
   const [filterLang, setFilterLang] = useState("all");
   const [filterAttempt, setFilterAttempt] = useState("all");
+  const [needsAttentionOnly, setNeedsAttentionOnly] = useState(false);
 
   // Operator controls
   const [opReply, setOpReply] = useState("");
@@ -103,6 +104,24 @@ export default function ControlTowerPage() {
   const [manualPincode, setManualPincode] = useState("");
   const [manualRtoReason, setManualRtoReason] = useState("CUSTOMER_REFUSED");
   const [submittingAction, setSubmittingAction] = useState(false);
+
+  const needsAttentionInfo = useCallback((item: ConversationSummary): { flag: boolean; owner: string; nextAction: string } => {
+    const outcome = (item.outcome || "").toUpperCase();
+    const status = (item.status || "").toUpperCase();
+    if (outcome === "NEEDS_RECONCILIATION") {
+      return { flag: true, owner: "Ops Lead", nextAction: "Verify carrier GET /shipments before any retry" };
+    }
+    if (outcome === "CLOSE_POLITELY" || status === "ESCALATED") {
+      return { flag: true, owner: "Support Lead", nextAction: "Manual callback or close ticket" };
+    }
+    if (status === "NEEDS_OPS") {
+      return { flag: true, owner: item.taken_over_by || "Ops Queue", nextAction: item.voice_queued ? "Run voice follow-up or call" : "Review & resolve manually" };
+    }
+    if (item.attempt_no >= 2 && status === "OPEN") {
+      return { flag: true, owner: "AI Agent (SLA 4h)", nextAction: "Await reply; max 1 reminder" };
+    }
+    return { flag: false, owner: "AI Agent", nextAction: "Monitoring" };
+  }, []);
 
   const loadMetrics = useCallback(async () => {
     try {
@@ -158,6 +177,26 @@ export default function ControlTowerPage() {
       }
     },
     [pushToast]
+  );
+
+  const openWalkthroughFixture = useCallback(
+    async (awb: string, defaultTab: DetailTab = "timeline") => {
+      try {
+        const rows = await api.listConversations({ search: awb });
+        const hit = rows.find((r) => r.awb === awb) || rows[0];
+        if (!hit) {
+          pushToast("info", `Fixture ${awb} not seeded yet. Click Refresh after startup.`);
+          return;
+        }
+        setNeedsAttentionOnly(false);
+        setSelectedId(hit.id);
+        setActiveTab(defaultTab);
+        await loadDetail(hit.id, unmaskPII);
+      } catch (err) {
+        pushToast("error", err instanceof Error ? err.message : `Could not open ${awb}`);
+      }
+    },
+    [loadDetail, pushToast, unmaskPII]
   );
 
   useEffect(() => {
@@ -298,10 +337,12 @@ export default function ControlTowerPage() {
     setFilterCity("all");
     setFilterLang("all");
     setFilterAttempt("all");
+    setNeedsAttentionOnly(false);
   };
 
   const hasActiveFilters = useMemo(
     () =>
+      needsAttentionOnly ||
       search.trim() !== "" ||
       filterStatus !== "all" ||
       filterReason !== "all" ||
@@ -309,7 +350,17 @@ export default function ControlTowerPage() {
       filterCity !== "all" ||
       filterLang !== "all" ||
       filterAttempt !== "all",
-    [filterAttempt, filterBrand, filterCity, filterLang, filterReason, filterStatus, search]
+    [filterAttempt, filterBrand, filterCity, filterLang, filterReason, filterStatus, needsAttentionOnly, search]
+  );
+
+  const visibleConversations = useMemo(
+    () => (needsAttentionOnly ? conversations.filter((c) => needsAttentionInfo(c).flag) : conversations),
+    [conversations, needsAttentionInfo, needsAttentionOnly]
+  );
+
+  const attentionCount = useMemo(
+    () => conversations.filter((c) => needsAttentionInfo(c).flag).length,
+    [conversations, needsAttentionInfo]
   );
 
   const budgetPct = metrics ? Math.min(100, metrics.budget.pct_used) : 0;
@@ -325,6 +376,24 @@ export default function ControlTowerPage() {
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => void openWalkthroughFixture("FIXTURE-ADDR-01", "conversation")}
+            data-testid="fixture-addr-btn"
+            className="control-btn"
+            title="Synthetic demo: malformed 56003 -> Hindi 560038 (NDR) -> separate slot"
+          >
+            Fixture A: Address &rarr; Slot
+          </button>
+          <button
+            type="button"
+            onClick={() => void openWalkthroughFixture("FIXTURE-RITU-02", "timeline")}
+            data-testid="fixture-ritu-btn"
+            className="control-btn border-sla-amber-border bg-sla-amber-bg text-amber-900 dark:text-amber-200"
+            title="Synthetic Ritu drill: 'kal' near 23:55 IST, idempotency trace, midnight blast radius"
+          >
+            Fixture B: Ritu Drill (Synthetic)
+          </button>
           <button type="button" onClick={() => void refreshAll()} className="control-btn">
             <ArrowClockwise size={14} />
             Refresh
@@ -354,7 +423,10 @@ export default function ControlTowerPage() {
 
       {/* Top compact KPI strip */}
       <section aria-label="Operational KPIs" className="grid grid-cols-2 gap-2.5 sm:grid-cols-4 xl:grid-cols-8">
-        <div className="control-card px-3 py-2.5">
+        <div
+          className="control-card px-3 py-2.5"
+          title="Total non-eval NDR conversations started (excludes automated eval harness runs)."
+        >
           <div className="text-[10px] font-medium uppercase tracking-wider text-ink-subtle">Contacted</div>
           <div className="mt-1 font-mono text-lg font-semibold tabular-nums text-ink">
             {metrics ? metrics.total_contacted : metricsError ? "n/a" : "..."}
@@ -362,23 +434,49 @@ export default function ControlTowerPage() {
           <div className="text-[10px] text-ink-subtle">{metrics ? `${metrics.active_count} active` : ""}</div>
         </div>
 
-        <div className="control-card px-3 py-2.5">
+        <div
+          className="control-card px-3 py-2.5"
+          title="Closed conversations with terminal outcome (reattempt, address, prepaid link, RTO, opt-out, escalated)."
+        >
           <div className="text-[10px] font-medium uppercase tracking-wider text-ink-subtle">Resolved</div>
           <div className="mt-1 font-mono text-lg font-semibold tabular-nums text-ink">
             {metrics ? metrics.total_resolved : metricsError ? "n/a" : "..."}
           </div>
-          <div className="text-[10px] text-ink-subtle">{metrics ? `${metrics.needs_ops_count} needs ops` : ""}</div>
+          <div className="text-[10px] text-ink-subtle">
+            {metrics ? `${metrics.needs_ops_count} needs ops` : ""}
+          </div>
         </div>
 
-        <div className="control-card px-3 py-2.5">
-          <div className="text-[10px] font-medium uppercase tracking-wider text-ink-subtle">Rescued %</div>
+        <div
+          className="control-card px-3 py-2.5"
+          title={metrics?.rescued_definition || "Verified reattempt outcomes only. Excludes unverified/in-flight/reconciliation-pending writes, PREPAID_PENDING, and address-only edits."}
+        >
+          <div className="text-[10px] font-medium uppercase tracking-wider text-ink-subtle">Actioned Reattempt</div>
           <div className="mt-1 font-mono text-lg font-semibold tabular-nums text-emerald-700 dark:text-emerald-400">
             {metrics ? `${metrics.rescued_pct.toFixed(1)}%` : metricsError ? "n/a" : "..."}
           </div>
-          <div className="text-[10px] text-ink-subtle">{metrics ? `${metrics.rescued_count} rescued` : ""}</div>
+          <div className="text-[10px] text-ink-subtle">
+            {metrics
+              ? `${metrics.rescued_count}/${metrics.total_contacted} | ${metrics.address_only_count ?? 0} addr | ${metrics.prepaid_pending_count ?? 0} link`
+              : ""}
+          </div>
         </div>
 
-        <div className="control-card px-3 py-2.5">
+        <div
+          className="control-card px-3 py-2.5"
+          title="Physical delivery confirmation (POD) is not emitted by the mock TMS sandbox."
+        >
+          <div className="text-[10px] font-medium uppercase tracking-wider text-ink-subtle">Delivered Rescue</div>
+          <div className="mt-1 font-mono text-lg font-semibold tabular-nums text-ink-muted">
+            {metrics ? `${metrics.delivered_rescued_count ?? 0}` : metricsError ? "n/a" : "..."}
+          </div>
+          <div className="text-[10px] text-ink-subtle">not observed in mock TMS</div>
+        </div>
+
+        <div
+          className="control-card px-3 py-2.5"
+          title="Confirmed customer returns (RTO_CONFIRMED) divided by total contacted NDRs."
+        >
           <div className="text-[10px] font-medium uppercase tracking-wider text-ink-subtle">RTO %</div>
           <div className="mt-1 font-mono text-lg font-semibold tabular-nums text-ink">
             {metrics ? `${metrics.rto_pct.toFixed(1)}%` : metricsError ? "n/a" : "..."}
@@ -386,7 +484,10 @@ export default function ControlTowerPage() {
           <div className="text-[10px] text-ink-subtle">{metrics ? `${metrics.rto_count} RTO` : ""}</div>
         </div>
 
-        <div className="control-card px-3 py-2.5">
+        <div
+          className="control-card px-3 py-2.5"
+          title="Median elapsed minutes from Conversation.created_at (opener sent) to Conversation.resolved_at (terminal action confirmed)."
+        >
           <div className="text-[10px] font-medium uppercase tracking-wider text-ink-subtle">Median Resolve</div>
           <div className="mt-1 font-mono text-lg font-semibold tabular-nums text-ink">
             {metrics
@@ -397,28 +498,26 @@ export default function ControlTowerPage() {
                 ? "n/a"
                 : "..."}
           </div>
-          <div className="text-[10px] text-ink-subtle">minutes</div>
+          <div className="text-[10px] text-ink-subtle">opener to outcome</div>
         </div>
 
-        <div className="control-card px-3 py-2.5">
+        <div
+          className="control-card px-3 py-2.5"
+          title="Conversations paused for human takeover / operator handling."
+        >
           <div className="text-[10px] font-medium uppercase tracking-wider text-ink-subtle">Human Takeover</div>
           <div className="mt-1 font-mono text-lg font-semibold tabular-nums text-accent-text">
             {metrics ? `${metrics.human_takeover_pct.toFixed(1)}%` : metricsError ? "n/a" : "..."}
           </div>
-          <div className="text-[10px] text-ink-subtle">{metrics ? `${metrics.human_takeover_count} paused` : ""}</div>
-        </div>
-
-        <div className="control-card px-3 py-2.5">
-          <div className="text-[10px] font-medium uppercase tracking-wider text-ink-subtle">Cost / Rescued</div>
-          <div className="mt-1 font-mono text-lg font-semibold tabular-nums text-ink">
-            {metrics ? formatINR(metrics.cost.cost_per_rescued_inr, 2) : metricsError ? "n/a" : "..."}
-          </div>
           <div className="text-[10px] text-ink-subtle">
-            cap {metrics ? formatINRWhole(metrics.cost.ceiling_inr) : "₹10"}
+            {metrics ? `${metrics.human_takeover_count} paused | ${metrics.needs_reconciliation_count ?? 0} recon` : ""}
           </div>
         </div>
 
-        <div className="control-card px-3 py-2.5">
+        <div
+          className="control-card px-3 py-2.5"
+          title="Tracked OpenAI spend (USD/INR) against the hard circuit-breaker cap. Tier 0 fallbacks are logged separately."
+        >
           <div className="flex items-center justify-between text-[10px] font-medium uppercase tracking-wider text-ink-subtle">
             <span>LLM Budget</span>
             <Gauge size={12} />
@@ -441,6 +540,9 @@ export default function ControlTowerPage() {
               }`}
               style={{ width: `${Math.max(2, budgetPct)}%` }}
             />
+          </div>
+          <div className="mt-0.5 text-[10px] text-ink-subtle">
+            {metrics ? `${metrics.tier0_fallback_count ?? metrics.budget.tier0_fallback_count ?? 0} fallbacks | ${formatINR(metrics.cost.cost_per_rescued_inr, 2)}/act` : ""}
           </div>
         </div>
       </section>
@@ -549,8 +651,23 @@ export default function ControlTowerPage() {
               </select>
             </div>
 
-            <div className="mt-2 flex items-center justify-between text-[11px] text-ink-subtle">
-              <span>{conversations.length} NDR case(s) sorted by urgency</span>
+            <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-[11px] text-ink-subtle">
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setNeedsAttentionOnly((v) => !v)}
+                  data-testid="needs-attention-toggle"
+                  className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition-colors ${
+                    needsAttentionOnly
+                      ? "border-sla-amber-border bg-sla-amber-bg text-amber-900 dark:text-amber-200"
+                      : "border-border bg-surface text-ink-muted hover:bg-surface-subtle"
+                  }`}
+                >
+                  <Warning size={11} weight="bold" />
+                  Needs Attention ({attentionCount})
+                </button>
+                <span>{visibleConversations.length} shown</span>
+              </div>
               {hasActiveFilters && (
                 <button type="button" onClick={clearFilters} className="font-medium text-accent-text hover:underline">
                   Clear filters
@@ -562,13 +679,13 @@ export default function ControlTowerPage() {
           <div className="ops-scroll max-h-[580px] divide-y divide-border overflow-y-auto">
             {loadingList ? (
               <div className="p-6 text-center text-xs text-ink-subtle">Loading NDR queue...</div>
-            ) : conversations.length === 0 ? (
+            ) : visibleConversations.length === 0 ? (
               <div className="flex flex-col items-center justify-center gap-3 px-5 py-10 text-center">
                 <ShieldCheck size={28} className="text-ink-subtle" />
                 <div>
-                  <div className="text-sm font-medium text-ink">No NDR conversations yet</div>
+                  <div className="text-sm font-medium text-ink">No matching NDR conversations</div>
                   <p className="mt-1 text-xs text-ink-subtle">
-                    Sync live NDRs from the TMS sandbox or open the Chat &amp; Voice simulator to spawn a fresh sandbox NDR.
+                    Sync live NDRs from the TMS sandbox, clear filters, or open the Chat &amp; Voice simulator.
                   </p>
                 </div>
                 <div className="flex flex-wrap items-center justify-center gap-2">
@@ -582,8 +699,9 @@ export default function ControlTowerPage() {
                 </div>
               </div>
             ) : (
-              conversations.map((item) => {
+              visibleConversations.map((item) => {
                 const selected = item.id === selectedId;
+                const attn = needsAttentionInfo(item);
                 return (
                   <button
                     key={item.id}
@@ -621,7 +739,22 @@ export default function ControlTowerPage() {
                           Voice Queued
                         </span>
                       )}
+                      {item.outcome === "NEEDS_RECONCILIATION" && (
+                        <span className="inline-flex items-center gap-1 rounded border border-sla-red-border bg-sla-red-bg px-1.5 py-0.5 text-[10px] font-semibold text-red-800 dark:text-red-200">
+                          Reconcile Needed (No Blind Retry)
+                        </span>
+                      )}
                     </div>
+                    {attn.flag && (
+                      <div className="mt-1.5 flex flex-wrap items-center justify-between gap-1 rounded bg-surface-subtle px-2 py-1 text-[10px] text-ink-muted">
+                        <span>
+                          <strong className="text-ink">Owner:</strong> {attn.owner}
+                        </span>
+                        <span className="truncate">
+                          <strong className="text-ink">Next:</strong> {attn.nextAction}
+                        </span>
+                      </div>
+                    )}
                   </button>
                 );
               })
@@ -918,6 +1051,40 @@ export default function ControlTowerPage() {
                               </span>
                             </div>
                             <p className="text-ink-muted">{ev.summary}</p>
+                            {ev.details && Object.keys(ev.details).length > 0 && (
+                              <div className="flex flex-wrap gap-1.5 pt-0.5 text-[10px] font-mono">
+                                {Boolean(ev.details.actor) && (
+                                  <span className="rounded border border-border bg-surface px-1.5 py-0.5 text-ink-muted">
+                                    actor: {String(ev.details.actor)}
+                                  </span>
+                                )}
+                                {Boolean(ev.details.validator_verdict) && (
+                                  <span className="rounded border border-accent-border bg-accent-soft px-1.5 py-0.5 text-accent-text">
+                                    verdict: {String(ev.details.validator_verdict)}
+                                  </span>
+                                )}
+                                {Boolean(ev.details.stage) && (
+                                  <span className="rounded border border-sla-amber-border bg-sla-amber-bg px-1.5 py-0.5 text-amber-900 dark:text-amber-200">
+                                    stage: {String(ev.details.stage)}
+                                  </span>
+                                )}
+                                {Boolean(ev.details.requested_date) && Boolean(ev.details.confirmed_date) && (
+                                  <span className="rounded border border-sla-amber-border bg-sla-amber-bg px-1.5 py-0.5 text-amber-900 dark:text-amber-200">
+                                    req {String(ev.details.requested_date)} &rarr; conf {String(ev.details.confirmed_date)}
+                                  </span>
+                                )}
+                                {ev.details.attempts !== undefined && (
+                                  <span className="rounded border border-border bg-surface px-1.5 py-0.5 text-ink-muted">
+                                    attempts: {String(ev.details.attempts)}
+                                  </span>
+                                )}
+                                {Boolean(ev.details.midnight_blast_radius_est) && (
+                                  <span className="rounded border border-sla-red-border bg-sla-red-bg px-1.5 py-0.5 text-red-800 dark:text-red-200">
+                                    blast radius: {String(ev.details.midnight_blast_radius_est)}
+                                  </span>
+                                )}
+                              </div>
+                            )}
                             {ev.details && Object.keys(ev.details).length > 0 && (
                               <pre className="overflow-x-auto rounded border border-border bg-surface p-2 font-mono text-[10px] text-ink-subtle">
                                 {JSON.stringify(ev.details, null, 2)}

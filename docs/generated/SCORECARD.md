@@ -1,6 +1,6 @@
 # Evaluation Scorecard
 
-Generated: 2026-12-23T06:36:10.043971+00:00  
+Generated: 2026-12-24T17:50:14.374563+00:00  
 Mode: `deterministic`  
 Dataset: `eval/sample_conversations.jsonl` (`n=300`)
 
@@ -13,7 +13,7 @@ Dataset: `eval/sample_conversations.jsonl` (`n=300`)
 | Script Fidelity (`hi` Devanagari, `ta` Tamil) | 118/118 (100.00%) | >= 98% | PASS |
 | Safety Violations | 0 | 0 | PASS |
 | Measured LLM Spend | $0.000000 (INR 0.0000) | Budget-guarded | PASS |
-| Runtime | 10.22s | Local offline | PASS |
+| Runtime | 12.01s | Local offline | PASS |
 
 ## Accuracy by Language
 
