@@ -45,8 +45,14 @@ Status: Frozen after red-team audit remediation, full `make verify`, and 9/9 liv
 - **Playwright E2E (`CHROMIUM_PATH=/usr/bin/google-chrome`):** **12/12 passed** across desktop (`1440x900`) and mobile (`390x844`), zero console/page errors, zero 404s.
 - **Hygiene & audit (`scripts/audit_numbers.py`):** `AUDIT PASSED`.
 
+## Live Production Deployment (Verified)
+- **URL:** **`https://dellivery-ndr-rescue-seven.vercel.app`** (Vercel Services: `web` Next.js 15 static export + `api` FastAPI Python 3.12 + Neon Postgres pooled `DATABASE_URL`).
+- **Release Commit:** `85d12d7` (frozen holdouts: v1 `b904480`, v2 `5bca1a7`, v3 `635e69c`).
+- **Health & Latency:** `db=postgresql`, `llm=live`, static routes HTTP 200 (`/` `67 ms`, `/chat/` `23 ms`, `/brands/` `286 ms`, `/analytics/` `29 ms`), `/api/health` cold `3011 ms` / warm `3195 ms`, `/api/ops/eval-report` `518 ms`.
+- **External HTTPS Smoke (`scripts/smoke_live_url.py`):** **ALL CHECKS PASSED** (fail-closed `401`/`403` on `?unmask=true`, `?include_eval=true`, `/api/ops/metrics?include_eval=true`, `/api/jobs/run-reminders`; demo workspace populated with `FIXTURE-ADDR-01` & `FIXTURE-RITU-02`; 5/5 ephemeral-tenant eval flows verified against live TMS `GET /v1/shipments/{awb}`: reattempt, `110001 -> 560038`, prepaid + `payment_link` echo, Hindi script, `STOP` opt-out; `/api/ops/metrics` eval isolation unchanged at `total_contacted=12`).
+
 ## Known Non-Blocking Notes
-- External Neon Postgres verification is ready via `scripts/verify_postgres.py` once `DATABASE_URL` is provisioned at deploy time (already verified 8/8 on local Docker Postgres 16).
 - Voice runs as an interactive browser simulator plus unit-tested TwiML adapter (no live outbound telephony call executed).
 - Raw pilot pack stays local in gitignored `data/raw/pack/`; evaluation fixtures are tracked for reproducible verification.
 - Switch GitHub repository visibility from private to public before final submission.
+- If `git push` from container is blocked by credential helper, run `git push origin main` in the VM terminal where `gh auth login` is active.
