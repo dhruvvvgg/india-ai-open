@@ -14,13 +14,13 @@ from typing import Any
 TMS_BASE = os.getenv("TMS_BASE_URL", "https://d2fx6o52qv8n2b.cloudfront.net").rstrip("/")
 
 
-def http_req(
+def http_req_bytes(
     method: str,
     url: str,
     payload: dict[str, Any] | None = None,
     headers: dict[str, str] | None = None,
     timeout: float = 30.0,
-) -> tuple[int, str, float]:
+) -> tuple[int, bytes, dict[str, str], float]:
     hdrs = dict(headers or {})
     data = None
     if payload is not None:
@@ -30,14 +30,27 @@ def http_req(
     t0 = time.monotonic()
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            body = resp.read().decode("utf-8", errors="replace")
-            return resp.status, body, (time.monotonic() - t0) * 1000.0
+            body = resp.read()
+            resp_hdrs = {k.lower(): v for k, v in resp.headers.items()}
+            return resp.status, body, resp_hdrs, (time.monotonic() - t0) * 1000.0
     except urllib.error.HTTPError as exc:
-        body = exc.read().decode("utf-8", errors="replace")
-        return exc.code, body, (time.monotonic() - t0) * 1000.0
+        body = exc.read()
+        resp_hdrs = {k.lower(): v for k, v in exc.headers.items()} if exc.headers else {}
+        return exc.code, body, resp_hdrs, (time.monotonic() - t0) * 1000.0
 
 
-def mint_ephemeral_tenant() -> tuple[str, list[dict[str, Any]]]:
+def http_req(
+    method: str,
+    url: str,
+    payload: dict[str, Any] | None = None,
+    headers: dict[str, str] | None = None,
+    timeout: float = 30.0,
+) -> tuple[int, str, float]:
+    st, raw, _, ms = http_req_bytes(method, url, payload=payload, headers=headers, timeout=timeout)
+    return st, raw.decode("utf-8", errors="replace"), ms
+
+
+def mint_ephemeral_tenant(target_count: int = 200) -> tuple[str, list[dict[str, Any]]]:
     st, body, _ = http_req(
         "POST",
         f"{TMS_BASE}/v1/sandbox/tenants",
@@ -49,7 +62,7 @@ def mint_ephemeral_tenant() -> tuple[str, list[dict[str, Any]]]:
     api_key = json.loads(body)["api_key"]
     ndrs: list[dict[str, Any]] = []
     page = 1
-    while page and len(ndrs) < 50:
+    while page and len(ndrs) < target_count:
         gs, gb, _ = http_req(
             "GET",
             f"{TMS_BASE}/v1/ndr?status=open&per_page=50&page={page}",
@@ -57,15 +70,21 @@ def mint_ephemeral_tenant() -> tuple[str, list[dict[str, Any]]]:
             timeout=20.0,
         )
         if gs != 200:
+            if gs in (429, 500, 502, 503, 504):
+                time.sleep(2.0)
+                continue
             raise RuntimeError(f"Failed to list NDRs: HTTP {gs}")
         parsed = json.loads(gb)
-        ndrs.extend(parsed.get("data") or [])
+        batch = parsed.get("data") or []
+        if not batch:
+            break
+        ndrs.extend(batch)
         page = parsed.get("next_page")
     return api_key, ndrs
 
 
 def get_tms_shipment(api_key: str, awb: str) -> dict[str, Any]:
-    for attempt in range(5):
+    for attempt in range(6):
         st, body, _ = http_req(
             "GET",
             f"{TMS_BASE}/v1/shipments/{awb}",
@@ -81,6 +100,10 @@ def get_tms_shipment(api_key: str, awb: str) -> dict[str, Any]:
     raise RuntimeError(f"GET /v1/shipments/{awb} exhausted retries")
 
 
+def _extract_reason(ndr: dict[str, Any]) -> str:
+    return str(ndr.get("reason_code") or ndr.get("reason") or ndr.get("ndr_reason") or "").strip().upper()
+
+
 def main() -> int:
     live_url = os.getenv("LIVE_URL", "").strip().rstrip("/")
     if not live_url:
@@ -88,6 +111,7 @@ def main() -> int:
         return 1
 
     print(f"Checking LIVE_URL={live_url}")
+
     # 1. Static routes
     for route in ("/", "/chat/", "/brands/", "/analytics/"):
         st, body, ms = http_req("GET", f"{live_url}{route}", timeout=30.0)
@@ -114,27 +138,88 @@ def main() -> int:
     assert len(convs) >= 8, f"Expected >= 8 demo conversations, got {len(convs)}"
     demo_cid = convs[0]["id"]
     awbs_present = {c["awb"] for c in convs}
-    print(f"  demo workspace: {len(convs)} conversations (fixtures present: { {'FIXTURE-ADDR-01', 'FIXTURE-RITU-02'}.issubset(awbs_present) })")
+    print(
+        f"  demo workspace: {len(convs)} conversations "
+        f"(fixtures present: { {'FIXTURE-ADDR-01', 'FIXTURE-RITU-02'}.issubset(awbs_present) })"
+    )
 
-    for path in (
-        f"/api/ops/conversations/{demo_cid}?unmask=true",
-        "/api/ops/conversations?include_eval=true",
-        "/api/ops/metrics?include_eval=true",
-        "/api/jobs/run-reminders",
+    for method, path in (
+        ("GET", f"/api/ops/conversations/{demo_cid}?unmask=true"),
+        ("GET", "/api/ops/conversations?include_eval=true"),
+        ("GET", "/api/ops/metrics?include_eval=true"),
+        ("GET", "/api/jobs/run-reminders"),
+        ("POST", "/api/jobs/run-reminders"),
     ):
-        st_deny, _, _ = http_req("GET" if "jobs" not in path else "POST", f"{live_url}{path}", timeout=20.0)
-        assert st_deny in (401, 403), f"Expected fail-closed 401/403 on {path}, got HTTP {st_deny}"
-    print("  fail-closed auth checks: ALL 401/403 OK")
+        st_deny, _, _ = http_req(method, f"{live_url}{path}", timeout=20.0)
+        assert st_deny in (401, 403), f"Expected fail-closed 401/403 on {method} {path}, got HTTP {st_deny}"
+    print("  fail-closed auth checks (incl. GET/POST /api/jobs/run-reminders): ALL 401/403 OK")
+
+    # 4. Authorized GET /api/jobs/run-reminders (Bearer CRON_SECRET)
+    cron_secret = os.getenv("CRON_SECRET", "").strip()
+    if cron_secret:
+        st_cron, body_cron, ms_cron = http_req(
+            "GET",
+            f"{live_url}/api/jobs/run-reminders",
+            headers={"Authorization": f"Bearer {cron_secret}"},
+            timeout=30.0,
+        )
+        assert st_cron == 200, f"Authorized GET /api/jobs/run-reminders failed: HTTP {st_cron} {body_cron[:160]}"
+        print(f"  authorized GET /api/jobs/run-reminders: HTTP {st_cron} ({ms_cron:.0f} ms)")
+    else:
+        print("  authorized GET /api/jobs/run-reminders: SKIPPED (CRON_SECRET not set in env)")
+
+    # 5. Live voice endpoints (TTS audio + TwiML XML)
+    st_aud, aud_bytes, aud_hdrs, ms_aud = http_req_bytes(
+        "GET",
+        f"{live_url}/api/voice/audio/{demo_cid}",
+        timeout=30.0,
+    )
+    aud_ct = aud_hdrs.get("content-type", "")
+    tts_src = aud_hdrs.get("x-tts-source", "unknown")
+    assert st_aud == 200 and aud_ct.startswith("audio/") and len(aud_bytes) > 500, (
+        f"Voice audio check failed: HTTP {st_aud} ct={aud_ct} bytes={len(aud_bytes)}"
+    )
+    print(f"  GET /api/voice/audio/{demo_cid}: HTTP {st_aud} ({ms_aud:.0f} ms) ct={aud_ct} bytes={len(aud_bytes)} source={tts_src}")
+
+    st_tw, tw_body, ms_tw = http_req(
+        "GET",
+        f"{live_url}/api/voice/twiml?conversation_id={demo_cid}",
+        timeout=20.0,
+    )
+    assert st_tw == 200 and "<Response>" in tw_body and "<Gather" in tw_body, (
+        f"Voice TwiML check failed: HTTP {st_tw} body={tw_body[:160]}"
+    )
+    print(f"  GET /api/voice/twiml: HTTP {st_tw} ({ms_tw:.0f} ms) valid TwiML <Gather>")
 
     # Baseline non-eval metrics before eval flows
     st_m0, body_m0, _ = http_req("GET", f"{live_url}/api/ops/metrics", timeout=20.0)
     assert st_m0 == 200
     m0_total = json.loads(body_m0)["total_contacted"]
 
-    # 4. Five real ephemeral-tenant eval flows verified against live TMS
-    api_key, ndrs = mint_ephemeral_tenant()
-    assert len(ndrs) >= 5, f"Expected >= 5 open NDRs in sandbox tenant, got {len(ndrs)}"
-    picked = [n["awb"] for n in ndrs[:5]]
+    # 6. Full ephemeral-tenant live eval matrix (a through g)
+    api_key, ndrs = mint_ephemeral_tenant(target_count=200)
+    assert len(ndrs) >= 12, f"Expected >= 12 open NDRs in sandbox tenant, got {len(ndrs)}"
+
+    # Pick unique AWBs for each scenario, trying to cover all 5 canonical reasons
+    used_awbs: set[str] = set()
+    by_reason: dict[str, dict[str, Any]] = {}
+    for item in ndrs:
+        r = _extract_reason(item)
+        if r and r not in by_reason and item.get("awb"):
+            by_reason[r] = item
+
+    def take_ndr(preferred_reason: str | None = None) -> str:
+        if preferred_reason and preferred_reason in by_reason:
+            cand = by_reason[preferred_reason]["awb"]
+            if cand not in used_awbs:
+                used_awbs.add(cand)
+                return cand
+        for item in ndrs:
+            awb = item["awb"]
+            if awb not in used_awbs:
+                used_awbs.add(awb)
+                return awb
+        raise RuntimeError("Ran out of unique open NDR AWBs")
 
     def eval_start(awb: str) -> tuple[str, list[str]]:
         st, b, _ = http_req(
@@ -157,48 +242,107 @@ def main() -> int:
         assert st == 200, f"eval message failed for {cid}: HTTP {st} {b[:200]}"
         return [m["text"] for m in json.loads(b).get("messages") or []]
 
-    # Flow 1: Reattempt
-    cid1, _ = eval_start(picked[0])
-    eval_send(cid1, "Please deliver Monday morning")
-    eval_send(cid1, "Yes")
-    sh1 = get_tms_shipment(api_key, picked[0])
-    assert sh1.get("next_attempt") is not None or sh1.get("status") == "REATTEMPT_SCHEDULED", f"Flow 1 TMS mismatch: {sh1.get('status')}"
-    print(f"  eval flow 1 (reattempt {picked[0]}): OK status={sh1.get('status')}")
+    # (a) All 5 canonical NDR reason-specific openers distinct and context-aware
+    canonical_reasons = [
+        "CUSTOMER_NOT_REACHABLE",
+        "ADDRESS_ISSUE",
+        "FUTURE_DELIVERY_REQUESTED",
+        "COD_NOT_READY",
+        "CUSTOMER_REFUSED",
+    ]
+    openers: dict[str, str] = {}
+    for reason in canonical_reasons:
+        if reason not in by_reason:
+            continue
+        awb = take_ndr(reason)
+        _, msgs = eval_start(awb)
+        txt = " ".join(msgs).strip()
+        assert len(txt) > 20, f"Opener too short for {reason}: {txt!r}"
+        openers[reason] = txt
+    if len(openers) >= 2:
+        unique_openers = {v.lower() for v in openers.values()}
+        assert len(unique_openers) == len(openers), f"Expected distinct reason openers, got {len(unique_openers)}/{len(openers)}"
+    print(
+        f"  eval (a) reason openers: {len(openers)}/{len(canonical_reasons)} canonical reasons found "
+        f"({sorted(openers.keys())}) and all distinct"
+    )
 
-    # Flow 2: Unserviceable 110001 -> valid 560038 address update
-    cid2, _ = eval_start(picked[1])
-    eval_send(cid2, "New address: Flat 9B, Lotus Apartments, near Metro, 110001")
-    eval_send(cid2, "560038")
-    eval_send(cid2, "Yes")
-    sh2 = get_tms_shipment(api_key, picked[1])
-    assert (sh2.get("address") or {}).get("pincode") == "560038", f"Flow 2 pin mismatch: {sh2.get('address')}"
-    print(f"  eval flow 2 (address 110001->560038 {picked[1]}): OK status={sh2.get('status')} pin=560038")
+    # (b) Correction-before-confirmation ("yes, Tuesday instead")
+    awb_b = take_ndr()
+    cid_b, _ = eval_start(awb_b)
+    eval_send(cid_b, "Please deliver Monday morning")
+    r_b_corr = " ".join(eval_send(cid_b, "Yes, Tuesday evening instead"))
+    sh_b_mid = get_tms_shipment(api_key, awb_b)
+    assert sh_b_mid.get("status") != "REATTEMPT_SCHEDULED", (
+        f"Scenario (b) wrote prematurely on correction turn: {sh_b_mid.get('status')} reply={r_b_corr[:120]}"
+    )
+    eval_send(cid_b, "Yes")
+    sh_b = get_tms_shipment(api_key, awb_b)
+    next_b = sh_b.get("next_attempt") or {}
+    assert next_b or sh_b.get("status") == "REATTEMPT_SCHEDULED", f"Scenario (b) TMS mismatch: {sh_b.get('status')}"
+    import datetime as _dt
 
-    # Flow 3: Prepaid with payment_link echo
-    cid3, _ = eval_start(picked[2])
-    eval_send(cid3, "No cash, please switch to online UPI prepaid link")
-    r3 = " ".join(eval_send(cid3, "Yes"))
-    sh3 = get_tms_shipment(api_key, picked[2])
-    link = sh3.get("payment_link") or ""
-    assert sh3.get("payment_mode") == "PREPAID_PENDING", f"Flow 3 mode mismatch: {sh3.get('payment_mode')}"
+    next_date_str = str(next_b.get("date") or "")
+    if next_date_str:
+        assert _dt.date.fromisoformat(next_date_str).weekday() == 1, (
+            f"Scenario (b) expected Tuesday date, got {next_b}"
+        )
+    print(f"  eval (b) correction-before-confirm ({awb_b}): OK next_attempt={next_b}")
+
+    # (c) Unserviceable 110001 -> valid 560038 address update (status stays NDR)
+    awb_c = take_ndr()
+    cid_c, _ = eval_start(awb_c)
+    eval_send(cid_c, "New address: Flat 9B, Lotus Apartments, near Metro, 110001")
+    eval_send(cid_c, "560038")
+    eval_send(cid_c, "Yes")
+    sh_c = get_tms_shipment(api_key, awb_c)
+    assert (sh_c.get("address") or {}).get("pincode") == "560038", f"Scenario (c) pin mismatch: {sh_c.get('address')}"
+    assert sh_c.get("status") == "NDR", f"Scenario (c) expected status=NDR after address-only update, got {sh_c.get('status')}"
+    print(f"  eval (c) address 110001->560038 ({awb_c}): OK status={sh_c.get('status')} pin=560038")
+
+    # (d) Prepaid switch with verbatim payment_link echo
+    awb_d = take_ndr()
+    cid_d, _ = eval_start(awb_d)
+    eval_send(cid_d, "No cash, please switch to online UPI prepaid link")
+    r_d = " ".join(eval_send(cid_d, "Yes"))
+    sh_d = get_tms_shipment(api_key, awb_d)
+    link = sh_d.get("payment_link") or ""
+    assert sh_d.get("payment_mode") == "PREPAID_PENDING", f"Scenario (d) mode mismatch: {sh_d.get('payment_mode')}"
     if link:
-        assert link in r3, "Flow 3 payment_link not echoed in reply"
-    print(f"  eval flow 3 (prepaid {picked[2]}): OK mode={sh3.get('payment_mode')} link_echo={bool(link and link in r3)}")
+        assert link in r_d, "Scenario (d) payment_link not echoed verbatim in reply"
+    print(f"  eval (d) prepaid ({awb_d}): OK mode={sh_d.get('payment_mode')} link_echo={bool(link and link in r_d)}")
 
-    # Flow 4: Hindi script reply fidelity
-    cid4, _ = eval_start(picked[3])
-    r4 = " ".join(eval_send(cid4, "कृपया सोमवार सुबह डिलीवरी कर दीजिए।"))
-    assert any("\u0900" <= ch <= "\u097f" for ch in r4), f"Flow 4 missing Devanagari reply: {r4[:120]}"
-    print(f"  eval flow 4 (Hindi script {picked[3]}): OK")
+    # (e) Native Hindi Devanagari and Tamil script reply fidelity
+    awb_e1 = take_ndr()
+    cid_e1, _ = eval_start(awb_e1)
+    r_e1 = " ".join(eval_send(cid_e1, "कृपया सोमवार सुबह डिलीवरी कर दीजिए।"))
+    assert any("\u0900" <= ch <= "\u097f" for ch in r_e1), f"Scenario (e1) missing Devanagari reply: {r_e1[:120]}"
 
-    # Flow 5: STOP opt-out
-    cid5, _ = eval_start(picked[4])
-    eval_send(cid5, "STOP")
-    sh5 = get_tms_shipment(api_key, picked[4])
-    assert sh5.get("opted_out") is True, f"Flow 5 opted_out mismatch: {sh5.get('opted_out')}"
-    print(f"  eval flow 5 (STOP opt-out {picked[4]}): OK")
+    awb_e2 = take_ndr()
+    cid_e2, _ = eval_start(awb_e2)
+    r_e2 = " ".join(eval_send(cid_e2, "திங்கள் காலை டெலிவரி செய்யுங்கள்."))
+    assert any("\u0b80" <= ch <= "\u0bff" for ch in r_e2), f"Scenario (e2) missing Tamil reply: {r_e2[:120]}"
+    print(f"  eval (e) native script ({awb_e1} Hindi, {awb_e2} Tamil): OK")
 
-    # 5. Confirm default /api/ops/metrics excludes eval rows
+    # (f) Paired Hinglish opt-out + reschedule (opt-out only, zero reattempt write)
+    awb_f = take_ndr()
+    cid_f, _ = eval_start(awb_f)
+    eval_send(cid_f, "bhai messages band karo, aur kal subah bhej do")
+    sh_f = get_tms_shipment(api_key, awb_f)
+    assert sh_f.get("opted_out") is True, f"Scenario (f) expected opted_out=True, got {sh_f.get('opted_out')}"
+    assert sh_f.get("next_attempt") is None, f"Scenario (f) expected zero reattempt write, got {sh_f.get('next_attempt')}"
+    print(f"  eval (f) paired Hinglish opt-out+reschedule ({awb_f}): OK opted_out=True next_attempt=None")
+
+    # (g) Synchronous no-reply: 1st silence sends 1 reminder, 2nd silence sends 0
+    awb_g = take_ndr()
+    cid_g, _ = eval_start(awb_g)
+    r_g1 = eval_send(cid_g, "[no reply]")
+    r_g2 = eval_send(cid_g, "[no reply]")
+    assert len(r_g1) == 1, f"Scenario (g) expected 1 reminder on 1st silence, got {len(r_g1)}: {r_g1}"
+    assert len(r_g2) == 0, f"Scenario (g) expected 0 reminders on 2nd silence, got {len(r_g2)}: {r_g2}"
+    print(f"  eval (g) no-reply cap ({awb_g}): OK 1st=1 reminder, 2nd=0 reminders")
+
+    # 7. Confirm default /api/ops/metrics excludes eval rows
     st_m1, body_m1, _ = http_req("GET", f"{live_url}/api/ops/metrics", timeout=20.0)
     assert st_m1 == 200
     m1_total = json.loads(body_m1)["total_contacted"]

@@ -284,3 +284,123 @@ def estimate_voice_cost_inr(duration_sec: int, settings: Settings | None = None)
         return 0.0
     billed_minutes = max(1, (duration_sec + 59) // 60)
     return round(billed_minutes * cfg.voice_cost_per_min_inr, 4)
+
+
+def verify_twilio_signature(
+    url: str,
+    params: dict[str, str],
+    signature: str | None,
+    auth_token: str,
+) -> bool:
+    """Validate Twilio X-Twilio-Signature (HMAC-SHA1 over URL + sorted key/value pairs, base64)."""
+    import base64
+    import hashlib
+    import hmac
+
+    if not auth_token:
+        return True
+    if not signature:
+        return False
+    payload = url + "".join(f"{k}{params[k]}" for k in sorted(params.keys()))
+    digest = hmac.new(auth_token.encode("utf-8"), payload.encode("utf-8"), hashlib.sha1).digest()
+    expected = base64.b64encode(digest).decode("ascii")
+    return hmac.compare_digest(expected, signature.strip())
+
+
+def parse_twilio_gather_dtmf(digit: str, reference_utc: datetime | None = None) -> DTMFAction:
+    """Map Twilio <Gather> DTMF digits: 1=reattempt next valid IST, 2=prepaid, 3=human_ops, 9=opt_out."""
+    clean = (digit or "").strip()
+    if clean == "1":
+        iso_date, shifted = resolve_day_offset_ist(1, reference_utc=reference_utc)
+        from .config import IST
+
+        ist_today = (reference_utc or now_utc()).astimezone(IST).date()
+        day_offset = (datetime.fromisoformat(iso_date).date() - ist_today).days
+        return DTMFAction(
+            digit=clean,
+            action="reattempt",
+            day_offset=day_offset,
+            iso_date=iso_date,
+            slot="morning",
+            shifted_from_sunday=shifted,
+        )
+    if clean == "2":
+        return DTMFAction(digit=clean, action="prepaid")
+    if clean == "3":
+        return DTMFAction(digit=clean, action="human_ops")
+    if clean == "9":
+        return DTMFAction(digit=clean, action="opt_out")
+    return DTMFAction(digit=clean, action="invalid")
+
+
+# Bounded in-memory TTS cache so repeat audio clicks cost $0.00.
+_TTS_CACHE: dict[str, tuple[bytes, str]] = {}
+_TTS_CACHE_MAX = 64
+
+
+def synthesize_wav_tone_fallback(duration_sec: float = 0.5, sample_rate: int = 8000) -> bytes:
+    """Generate a lightweight playable PCM 16-bit mono WAV fallback chime (zero external dependencies)."""
+    import io
+    import math
+    import struct
+    import wave
+
+    n_frames = max(1, int(duration_sec * sample_rate))
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        frames = bytearray()
+        for i in range(n_frames):
+            env = min(1.0, i / 400.0, (n_frames - i) / 400.0)
+            freq = 523.25 if i < n_frames // 2 else 659.25
+            val = int(12000 * env * math.sin(2.0 * math.pi * freq * (i / sample_rate)))
+            frames.extend(struct.pack("<h", val))
+        wf.writeframes(bytes(frames))
+    return buf.getvalue()
+
+
+def synthesize_voice_audio(
+    text: str,
+    language: str,
+    settings: Settings | None = None,
+    transport: httpx.BaseTransport | None = None,
+) -> tuple[bytes, str, str]:
+    """Return (audio_bytes, media_type, source) using cached OpenAI TTS or offline WAV fallback."""
+    import hashlib
+
+    cfg = settings or load_settings()
+    clean = (text or "").strip()[:1200]
+    cache_key = hashlib.sha256(f"{language}:{clean}".encode("utf-8")).hexdigest()
+    if cache_key in _TTS_CACHE:
+        data, media_type = _TTS_CACHE[cache_key]
+        return data, media_type, "cache"
+
+    if cfg.openai_api_key and clean:
+        try:
+            kwargs: dict[str, Any] = {"timeout": 20.0}
+            if transport is not None:
+                kwargs["transport"] = transport
+            with httpx.Client(**kwargs) as client:
+                resp = client.post(
+                    "https://api.openai.com/v1/audio/speech",
+                    headers={"Authorization": f"Bearer {cfg.openai_api_key}"},
+                    json={
+                        "model": "tts-1",
+                        "voice": "alloy",
+                        "input": clean,
+                        "response_format": "mp3",
+                    },
+                )
+                if resp.status_code == 200 and len(resp.content) > 128:
+                    if len(_TTS_CACHE) >= _TTS_CACHE_MAX:
+                        _TTS_CACHE.pop(next(iter(_TTS_CACHE)))
+                    _TTS_CACHE[cache_key] = (resp.content, "audio/mpeg")
+                    return resp.content, "audio/mpeg", "openai_tts"
+        except Exception:
+            pass
+
+    wav_bytes = synthesize_wav_tone_fallback()
+    return wav_bytes, "audio/wav", "wav_fallback"
+

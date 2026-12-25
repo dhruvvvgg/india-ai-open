@@ -331,8 +331,17 @@ async def twilio_gather_callback(
     call_id: str = Query(default=""),
     db: Session = Depends(get_db),
 ) -> Response:
-    """Form-encoded Twilio TwiML Gather webhook handler."""
+    """Form-encoded Twilio TwiML Gather webhook handler (legacy simulator mapping)."""
     form = await request.form()
+    params = {str(k): str(v) for k, v in form.items()}
+    settings = load_settings()
+    if settings.twilio_auth_token:
+        from .voice import verify_twilio_signature
+
+        sig = request.headers.get("X-Twilio-Signature")
+        if not verify_twilio_signature(str(request.url), params, sig, settings.twilio_auth_token):
+            raise HTTPException(status_code=403, detail="Invalid X-Twilio-Signature")
+
     digits = str(form.get("Digits") or "").strip() or None
     speech = str(form.get("SpeechResult") or "").strip() or None
     ext_sid = str(form.get("CallSid") or "").strip() or None
@@ -350,7 +359,6 @@ async def twilio_gather_callback(
         twiml = '<?xml version="1.0" encoding="UTF-8"?><Response><Say>Sorry, order details are unavailable.</Say><Hangup/></Response>'
         return Response(content=twiml, media_type="application/xml")
 
-    settings = load_settings()
     action_url = (
         f"{settings.webhook_base_url.rstrip('/')}/api/voice/twilio/gather?call_id={call.id}"
         if settings.webhook_base_url
@@ -382,6 +390,163 @@ async def twilio_gather_callback(
     else:
         xml = build_twiml_gather(reply_text, action_url, language=call.language or "en")
     return Response(content=xml, media_type="application/xml")
+
+
+def _build_conversation_voice_script(db: Session, conv: Conversation, lang: str) -> tuple[str, str]:
+    key_hash = conv.tms_key_hash or ""
+    ndr = (
+        db.query(NDREvent)
+        .filter(NDREvent.tenant_key_hash == key_hash, NDREvent.awb == conv.awb)
+        .one_or_none()
+    )
+    if ndr is None:
+        ndr = db.query(NDREvent).filter(NDREvent.awb == conv.awb).first()
+    cod_amount = float(ndr.cod_amount) if ndr else 0.0
+    next_iso, next_label = _next_valid_ist_date_and_label(lang)
+    script = get_voice_greeting_script(
+        language=lang,
+        brand=conv.brand,
+        awb=conv.awb,
+        cod_amount=cod_amount,
+        next_date_label=next_label,
+    )
+    return script, next_iso
+
+
+@router.api_route("/twiml", methods=["GET", "POST"])
+async def voice_twiml_webhook(
+    request: Request,
+    conversation_id: str = Query(default=""),
+    db: Session = Depends(get_db),
+) -> Response:
+    """Return signed Twilio TwiML <Gather> prompt for an outbound NDR call."""
+    settings = load_settings()
+    params: dict[str, str] = {}
+    if request.method == "POST":
+        form = await request.form()
+        params = {str(k): str(v) for k, v in form.items()}
+    if settings.twilio_auth_token:
+        from .voice import verify_twilio_signature
+
+        sig = request.headers.get("X-Twilio-Signature")
+        if not verify_twilio_signature(str(request.url), params, sig, settings.twilio_auth_token):
+            raise HTTPException(status_code=403, detail="Invalid X-Twilio-Signature")
+
+    conv = db.get(Conversation, conversation_id) if conversation_id else None
+    if conv is None:
+        conv = db.query(Conversation).filter(Conversation.is_eval.is_(False)).order_by(Conversation.created_at.desc()).first()
+    if conv is None:
+        xml = '<?xml version="1.0" encoding="UTF-8"?><Response><Say>No pending shipment found.</Say><Hangup/></Response>'
+        return Response(content=xml, media_type="application/xml")
+
+    lang = conv.language or "en"
+    script, _next_iso = _build_conversation_voice_script(db, conv, lang)
+    base = settings.webhook_base_url.rstrip("/") if settings.webhook_base_url else ""
+    action_url = f"{base}/api/voice/gather?conversation_id={conv.id}"
+    xml = build_twiml_gather(script, action_url, language=lang)
+    return Response(content=xml, media_type="application/xml")
+
+
+@router.post("/gather")
+async def voice_gather_webhook(
+    request: Request,
+    conversation_id: str = Query(default=""),
+    db: Session = Depends(get_db),
+) -> Response:
+    """Signed Twilio <Gather> handler mapping 1=reattempt, 2=prepaid, 3=human_ops, 9=opt_out."""
+    from .agent import _execute_confirmed_action, _handle_opt_out
+    from .pii import PIIVault
+    from .voice import get_voice_ack_script, parse_twilio_gather_dtmf, verify_twilio_signature
+
+    form = await request.form()
+    params = {str(k): str(v) for k, v in form.items()}
+    settings = load_settings()
+    if settings.twilio_auth_token:
+        sig = request.headers.get("X-Twilio-Signature")
+        if not verify_twilio_signature(str(request.url), params, sig, settings.twilio_auth_token):
+            raise HTTPException(status_code=403, detail="Invalid X-Twilio-Signature")
+
+    digits = str(form.get("Digits") or "").strip()
+    conv = db.get(Conversation, conversation_id) if conversation_id else None
+    if conv is None:
+        xml = '<?xml version="1.0" encoding="UTF-8"?><Response><Say>Shipment not found.</Say><Hangup/></Response>'
+        return Response(content=xml, media_type="application/xml")
+
+    lang = conv.language or "en"
+    action = parse_twilio_gather_dtmf(digits)
+    vault = PIIVault.from_json(conv.pii_vault_json)
+    ndr = db.query(NDREvent).filter(NDREvent.awb == conv.awb).first()
+    phone = (ndr.customer_phone if ndr else "") or ""
+    client = _resolve_tms_client(conv)
+    now = now_utc()
+
+    if action.action == "reattempt" and action.iso_date:
+        msg, executed = _execute_confirmed_action(
+            db,
+            conv,
+            {"type": "reattempt", "date": action.iso_date, "day_offset": action.day_offset, "slot": action.slot or "morning"},
+            vault=vault,
+            tms_client=client,
+            customer_phone=phone,
+            channel="voice",
+        )
+        say_text = get_voice_ack_script(lang, "reattempt", iso_date=action.iso_date, slot=action.slot or "morning") if executed else msg["text"]
+        db.add(TimelineEvent(conversation_id=conv.id, awb=conv.awb, source="voice", event_type="TWILIO_DTMF_REATTEMPT", summary=f"Twilio DTMF 1 scheduled {action.iso_date} {action.slot}", payload_json=json_dumps({"digit": "1", "executed": executed}), occurred_at=now))
+    elif action.action == "prepaid":
+        msg, executed = _execute_confirmed_action(
+            db,
+            conv,
+            {"type": "prepaid"},
+            vault=vault,
+            tms_client=client,
+            customer_phone=phone,
+            channel="voice",
+        )
+        say_text = msg["text"] if executed else msg["text"]
+        db.add(TimelineEvent(conversation_id=conv.id, awb=conv.awb, source="voice", event_type="TWILIO_DTMF_PREPAID", summary="Twilio DTMF 2 requested prepaid payment link", payload_json=json_dumps({"digit": "2", "executed": executed}), occurred_at=now))
+    elif action.action == "human_ops":
+        conv.status = "NEEDS_OPS"
+        conv.outcome = "HUMAN_HANDOFF"
+        conv.state = "CLOSED"
+        say_text = get_voice_ack_script(lang, "human_ops")
+        db.add(TimelineEvent(conversation_id=conv.id, awb=conv.awb, source="voice", event_type="TWILIO_DTMF_OPS", summary="Twilio DTMF 3 escalated call to human ops", payload_json=json_dumps({"digit": "3"}), occurred_at=now))
+    elif action.action == "opt_out":
+        res = _handle_opt_out(db, conv, vault=vault, tms_client=client, customer_phone=phone, channel="voice", source_note="Twilio DTMF 9")
+        say_text = res["messages"][0]["text"] if res.get("messages") else "You have been opted out."
+    else:
+        say_text = "Sorry, invalid selection. Please press 1 to reschedule, 2 for prepaid link, 3 for human support, or 9 to opt out."
+
+    conv.pii_vault_json = vault.to_json()
+    db.commit()
+    xml = f'<?xml version="1.0" encoding="UTF-8"?><Response><Say>{html.escape(say_text)}</Say><Hangup/></Response>'
+    return Response(content=xml, media_type="application/xml")
+
+
+@router.get("/audio/{conversation_id}")
+def get_voice_audio(
+    conversation_id: str,
+    language: str | None = Query(default=None),
+    db: Session = Depends(get_db),
+) -> Response:
+    """Return playable TTS audio (cached OpenAI TTS when live, lightweight WAV fallback offline)."""
+    from .voice import synthesize_voice_audio
+
+    conv = db.get(Conversation, conversation_id)
+    if conv is None:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    lang = (language or conv.language or "en").strip().lower()
+    if lang not in ("en", "hinglish", "hi", "ta"):
+        lang = "en"
+    script, _next_iso = _build_conversation_voice_script(db, conv, lang)
+    audio_bytes, media_type, source = synthesize_voice_audio(script, lang, load_settings())
+    return Response(
+        content=audio_bytes,
+        media_type=media_type,
+        headers={
+            "X-TTS-Source": source,
+            "Cache-Control": "public, max-age=3600",
+        },
+    )
 
 
 @router.get("/calls/{call_id}")

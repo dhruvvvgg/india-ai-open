@@ -1,6 +1,6 @@
 # Unit Economics & Cost Analysis
 
-Generated: 2026-12-24T17:50:14.374563+00:00
+Generated: 2026-12-25T07:38:47.174636+00:00
 
 This report strictly separates **measured** LLM token spend from **external Dec 2026 channel rate cards**.
 

@@ -163,6 +163,7 @@ class Settings:
     max_turn_budget_sec: float = 25.0
     seed_demo_data: bool = True
     public_ip_rate_limit_per_min: int = 30
+    twilio_test_to_number: str = ""
 
     @property
     def llm_budget_cap_usd(self) -> float:
@@ -236,6 +237,7 @@ def load_settings() -> Settings:
         twilio_account_sid=os.getenv("TWILIO_ACCOUNT_SID", "").strip(),
         twilio_auth_token=os.getenv("TWILIO_AUTH_TOKEN", "").strip(),
         twilio_from_number=os.getenv("TWILIO_FROM_NUMBER", "").strip(),
+        twilio_test_to_number=os.getenv("TWILIO_TEST_TO_NUMBER", "").strip(),
         # External Dec 2026 India channel rate cards (separate from measured LLM cost)
         whatsapp_cost_per_msg_inr=_parse_float(os.getenv("WHATSAPP_COST_PER_MSG_INR"), 0.115),
         whatsapp_gst_rate=_parse_float(os.getenv("WHATSAPP_GST_RATE"), 0.18),

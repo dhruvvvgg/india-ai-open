@@ -68,13 +68,13 @@ test.describe("Dellivery NDR Rescue Console E2E", () => {
     await page.selectOption("select[aria-label='Spawn reason code']", "COD_NOT_READY");
     await page.selectOption("select[aria-label='Spawn language']", "hinglish");
     await page.click("[data-testid='spawn-ndr-button']");
-
-    await expect(page.locator("[data-testid='chat-input']")).toBeVisible({ timeout: 15000 });
+    await expect(page.locator("[data-testid='spawn-ndr-button']")).toBeEnabled({ timeout: 15000 });
+    await expect(page.locator("[data-testid='chat-input']")).toBeEnabled({ timeout: 15000 });
 
     // Send a Hinglish customer turn and verify real bot confirmation reply
     await page.fill("[data-testid='chat-input']", "Kal subah delivery kar do");
     await page.click("[data-testid='chat-send-button']");
-    await expect(page.getByText("Kal subah delivery kar do")).toBeVisible({ timeout: 15000 });
+    await expect(page.getByText("Kal subah delivery kar do").last()).toBeVisible({ timeout: 15000 });
     await expect(
       page.getByText(/confirm|reattempt|subah|morning/i).last()
     ).toBeVisible({ timeout: 15000 });

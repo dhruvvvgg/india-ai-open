@@ -413,10 +413,21 @@ export function VoiceCallModal({
               </span>
               {!ttsAvailable && (
                 <span className="text-[11px] font-medium text-amber-800 dark:text-amber-300">
-                  Audio unavailable in browser - text transcript active
+                  Browser voice unavailable; server audio active below
                 </span>
               )}
             </div>
+            {conversationId && (
+              <audio
+                controls
+                preload="none"
+                data-testid="voice-server-audio"
+                src={`/api/voice/audio/${encodeURIComponent(conversationId)}?language=${encodeURIComponent(callLang)}`}
+                className="h-7 max-w-[230px]"
+              >
+                Your browser does not support audio playback.
+              </audio>
+            )}
             <div className="flex items-center gap-2">
               <button
                 type="button"

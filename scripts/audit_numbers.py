@@ -3,9 +3,13 @@
 
 from __future__ import annotations
 
+import html
 import json
+import re
+import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -95,6 +99,143 @@ def check_discovery_word_count(errors: list[str]) -> None:
     wc = len(p.read_text(encoding="utf-8").split())
     if not (750 <= wc <= 950):
         fail(errors, f"docs/discovery.md word count {wc} outside 750..950 range")
+
+
+def _md_to_simple_html(md_text: str) -> str:
+    """Minimal clean markdown-to-HTML renderer matching the standalone A4 PDF verification."""
+    lines = md_text.splitlines()
+    out: list[str] = []
+    in_table = False
+    in_ul = False
+    in_ol = False
+
+    def close_lists() -> None:
+        nonlocal in_ul, in_ol
+        if in_ul:
+            out.append("</ul>")
+            in_ul = False
+        if in_ol:
+            out.append("</ol>")
+            in_ol = False
+
+    def close_table() -> None:
+        nonlocal in_table
+        if in_table:
+            out.append("</tbody></table>")
+            in_table = False
+
+    def fmt_inline(s: str) -> str:
+        s = html.escape(s)
+        s = re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", s)
+        s = re.sub(r"`([^`]+)`", r"<code>\1</code>", s)
+        return s
+
+    for raw in lines:
+        line = raw.strip()
+        if not line:
+            close_lists()
+            close_table()
+            continue
+        if line.startswith("|") and line.endswith("|"):
+            close_lists()
+            cells = [c.strip() for c in line.strip("|").split("|")]
+            if all(re.match(r"^:?-{2,}:?$", c) for c in cells):
+                continue
+            if not in_table:
+                out.append("<table><thead><tr>" + "".join(f"<th>{fmt_inline(c)}</th>" for c in cells) + "</tr></thead><tbody>")
+                in_table = True
+            else:
+                out.append("<tr>" + "".join(f"<td>{fmt_inline(c)}</td>" for c in cells) + "</tr>")
+            continue
+        close_table()
+        if line.startswith("# "):
+            close_lists()
+            out.append(f"<h1>{fmt_inline(line[2:])}</h1>")
+        elif line.startswith("## "):
+            close_lists()
+            out.append(f"<h2>{fmt_inline(line[3:])}</h2>")
+        elif line.startswith("### "):
+            close_lists()
+            out.append(f"<h3>{fmt_inline(line[4:])}</h3>")
+        elif re.match(r"^[-*]\s+", line):
+            if in_ol:
+                out.append("</ol>")
+                in_ol = False
+            if not in_ul:
+                out.append("<ul>")
+                in_ul = True
+            out.append(f"<li>{fmt_inline(re.sub(r'^[-*]\s+', '', line))}</li>")
+        elif re.match(r"^\d+\.\s+", line):
+            if in_ul:
+                out.append("</ul>")
+                in_ul = False
+            if not in_ol:
+                out.append("<ol>")
+                in_ol = True
+            out.append(f"<li>{fmt_inline(re.sub(r'^\d+\.\s+', '', line))}</li>")
+        else:
+            close_lists()
+            out.append(f"<p>{fmt_inline(line)}</p>")
+
+    close_lists()
+    close_table()
+    return (
+        "<!doctype html><html><head><meta charset='utf-8'><style>"
+        "@page { size: A4; margin: 14mm; }"
+        "body { font-family: Arial, Helvetica, sans-serif; font-size: 9.2pt; line-height: 1.38; color: #111827; }"
+        "h1 { font-size: 15pt; margin: 0 0 6pt 0; border-bottom: 1px solid #cbd5e1; padding-bottom: 4pt; }"
+        "h2 { font-size: 10.8pt; margin: 10pt 0 4pt 0; color: #0f172a; }"
+        "h3 { font-size: 9.8pt; margin: 7pt 0 3pt 0; }"
+        "p { margin: 0 0 5pt 0; }"
+        "ul, ol { margin: 2pt 0 6pt 16pt; padding: 0; }"
+        "li { margin-bottom: 2.5pt; }"
+        "table { width: 100%; border-collapse: collapse; margin: 4pt 0 7pt 0; font-size: 8.6pt; }"
+        "th, td { border: 1px solid #cbd5e1; padding: 3.5pt 5pt; text-align: left; vertical-align: top; }"
+        "th { background: #f1f5f9; }"
+        "code { font-family: monospace; font-size: 8.4pt; background: #f1f5f9; padding: 0 2pt; border-radius: 2pt; }"
+        "</style></head><body>"
+        + "\n".join(out)
+        + "</body></html>"
+    )
+
+
+def check_discovery_pdf_pages(errors: list[str]) -> int | None:
+    p = ROOT / "docs" / "discovery.md"
+    chrome = shutil.which("google-chrome") or shutil.which("chromium") or shutil.which("chromium-browser")
+    if not p.exists() or not chrome:
+        print("[skip] discovery PDF page check skipped (chrome not available)")
+        return None
+    with tempfile.TemporaryDirectory() as tmp:
+        html_path = Path(tmp) / "discovery.html"
+        pdf_path = Path(tmp) / "discovery.pdf"
+        html_path.write_text(_md_to_simple_html(p.read_text(encoding="utf-8")), encoding="utf-8")
+        res = subprocess.run(
+            [
+                chrome,
+                "--headless",
+                "--disable-gpu",
+                "--no-sandbox",
+                "--no-pdf-header-footer",
+                f"--print-to-pdf={pdf_path}",
+                html_path.as_uri(),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=45,
+        )
+        if res.returncode != 0 or not pdf_path.exists():
+            fail(errors, f"Failed to render docs/discovery.md to PDF: {res.stderr.strip()[:200]}")
+            return None
+        try:
+            from pypdf import PdfReader
+
+            pages = len(PdfReader(str(pdf_path)).pages)
+        except Exception:
+            raw_pdf = pdf_path.read_bytes()
+            pages = len(re.findall(rb"/Type\s*/Page(?!s)\b", raw_pdf))
+        if pages > 2:
+            fail(errors, f"docs/discovery.md rendered to {pages} A4 pages (max 2)")
+        return pages
 
 
 def check_doc_consistency(errors: list[str], eval_data: dict) -> None:
@@ -188,6 +329,7 @@ def main() -> int:
     adv_count = check_adversarial_cases(errors)
     check_raw_pack_if_present(errors)
     check_discovery_word_count(errors)
+    discovery_pages = check_discovery_pdf_pages(errors)
     check_doc_consistency(errors, eval_data)
     check_tracked_hygiene(errors)
 
@@ -204,6 +346,8 @@ def main() -> int:
     print(f"  - Pincode rejections: {eval_data.get('pincode_rejections_passed')}/{eval_data.get('pincode_rejections_total')}")
     print(f"  - Script fidelity: {eval_data.get('script_fidelity_passed')}/{eval_data.get('script_fidelity_total')}")
     print(f"  - Safety violations: {eval_data.get('safety_violations')}")
+    if discovery_pages is not None:
+        print(f"  - Discovery PDF pages: {discovery_pages}/2 A4")
     print("  - Zero em/en dashes, zero tracked raw/secret/DB/tsbuildinfo files, docs consistent.")
     return 0
 

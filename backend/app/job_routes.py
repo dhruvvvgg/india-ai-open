@@ -14,8 +14,10 @@ from .config import load_settings, now_utc
 from .db import (
     BrandConfig,
     Conversation,
+    NDREvent,
     TMSAction,
     TimelineEvent,
+    VoiceCall,
     decrypt_secret,
     get_db,
     get_session_factory,
@@ -175,6 +177,7 @@ def run_reminder_sweep(
             escalated += 1
             if conv.voice_queued:
                 voice_queued += 1
+                _enqueue_voice_call_idempotent(db, conv, now)
         elif res.get("messages"):
             reminded += 1
         else:
@@ -214,6 +217,85 @@ def run_reminder_sweep(
     }
 
 
+def _enqueue_voice_call_idempotent(db: Session, conv: Conversation, now: Any) -> bool:
+    """Create at most one automatic VoiceCall record for a non-responder conversation."""
+    from .voice import get_next_valid_delivery_info, get_voice_greeting_script, get_voice_provider
+
+    if conv.opted_out or conv.taken_over or conv.status == "OPTED_OUT":
+        return False
+    existing = db.query(VoiceCall).filter(VoiceCall.conversation_id == conv.id).first()
+    if existing is not None:
+        return False
+
+    key_hash = conv.tms_key_hash or ""
+    ndr = (
+        db.query(NDREvent)
+        .filter(NDREvent.tenant_key_hash == key_hash, NDREvent.awb == conv.awb)
+        .one_or_none()
+    )
+    if ndr is None:
+        ndr = db.query(NDREvent).filter(NDREvent.awb == conv.awb).first()
+    lang = conv.language or "en"
+    cod_amount = float(ndr.cod_amount) if ndr else 0.0
+    phone = (ndr.customer_phone if ndr else "") or ""
+    next_iso, next_label, _off, _shifted = get_next_valid_delivery_info(language=lang)
+    script = get_voice_greeting_script(
+        language=lang,
+        brand=conv.brand,
+        awb=conv.awb,
+        cod_amount=cod_amount,
+        next_date_label=next_label,
+    )
+    settings = load_settings()
+    to_number = settings.twilio_test_to_number or phone
+    provider = get_voice_provider(settings)
+    base_url = settings.webhook_base_url or "https://dellivery-ndr-rescue-seven.vercel.app"
+    twiml_url = f"{base_url.rstrip('/')}/api/voice/twiml?conversation_id={conv.id}"
+    try:
+        placed = provider.place_call(to_number, script, lang, callback_url=twiml_url)
+    except Exception as exc:
+        logger.warning("Twilio placement failed for conv=%s; logging queued simulator record: %s", conv.id, exc)
+        placed = {"provider": "simulator", "external_call_sid": None, "status": "QUEUED", "simulated": True}
+
+    db.add(
+        VoiceCall(
+            conversation_id=conv.id,
+            awb=conv.awb,
+            provider=str(placed.get("provider") or "simulator"),
+            external_call_sid=placed.get("external_call_sid"),
+            language=lang,
+            status=str(placed.get("status") or "QUEUED"),
+            transcript_json=json_dumps([{"speaker": "agent", "text": script}]),
+            dtmf_digits="",
+            outcome=None,
+            duration_sec=0,
+            estimated_cost_inr=0.0,
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    db.add(
+        TimelineEvent(
+            conversation_id=conv.id,
+            awb=conv.awb,
+            source="voice",
+            event_type="VOICE_CALL_AUTO_QUEUED",
+            summary=f"Auto-queued {placed.get('provider', 'simulator')} voice call after unanswered reminder",
+            payload_json=json_dumps(
+                {
+                    "provider": placed.get("provider", "simulator"),
+                    "call_sid": placed.get("external_call_sid"),
+                    "simulated": bool(placed.get("simulated", True)),
+                    "next_iso_date": next_iso,
+                }
+            ),
+            occurred_at=now,
+        )
+    )
+    db.flush()
+    return True
+
+
 jobs_poll_router = APIRouter(prefix="/api/jobs", tags=["jobs"])
 
 
@@ -233,6 +315,7 @@ def run_reminders_job(
         limit=limit,
         authorization=authorization,
         x_cron_secret=x_cron_secret,
+        x_ops_admin_token=x_ops_admin_token,
         db=db,
     )
 

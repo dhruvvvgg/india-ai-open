@@ -34,11 +34,23 @@ STREET_LOG_RE = re.compile(
 
 # 4-language STOP / opt-out phrases (avoid matching abusive "stop wasting my time")
 OPT_OUT_EXACT_RE = re.compile(
-    r"^\s*(?:stop|stop\s+please|unsubscribe|opt\s*out|band\s+karo|message\s+band\s+karo|msg\s+band\s+karo|रोको|बंद\s+करो|मैसेज\s+बंद\s+करो|நிறுத்து|நிறுத்துங்கள்|மெசேஜ்\s+வேண்டாம்|செய்தி\s+வேண்டாம்)[.!।,\s]*$",
+    r"^\s*(?:stop|stop\s+please|unsubscribe|opt\s*out|band\s+karo|messages?\s+band\s+karo|msgs?\s+band\s+karo|रोको|बंद\s+करो|मैसेज\s+बंद\s+करो|நிறுத்து|நிறுத்துங்கள்|மெசேஜ்\s+வேண்டாம்|செய்தி\s+வேண்டாம்)[.!।,\s]*$",
     re.IGNORECASE,
 )
 OPT_OUT_PHRASE_RE = re.compile(
-    r"(?i)(?:\bstop\s+(?:bhejna|sending|messaging|messages|texts?|sms|whatsapp|notifications?)\b|\bstop\b.{0,20}\bband\s+karo\b|\bbhejna\s+band\s+karo\b|\bmessage\s+band\s+karo\b|\bmsg\s+band\s+karo\b|\bunsubscribe\b|\bopt[\s\-]?out\b|\bdo\s+not\s+(?:message|text|contact)\b|\bdon'?t\s+(?:message|text|contact)\s+me\b|\bdnd\b|रोको|बंद\s+करो|मैसेज\s+मत\s+भेजो|संदेश\s+बंद|நிறுத்து|மெசேஜ்\s+வேண்டாம்|செய்தி\s+வேண்டாம்|மெசேஜ்\s+அனுப்பாதீர்கள்)"
+    r"(?i)(?:\bstop\s+(?:bhejna|sending|messaging|messages?|texts?|sms|whatsapp|notifications?)\b"
+    r"|\bstop\b.{0,20}\bband\s+karo\b"
+    r"|\bbhejna\s+band\s+karo\b"
+    r"|\b(?:messages?|msgs?|texts?|sms)\s+band\s+karo\b"
+    r"|\b(?:messages?|msgs?|texts?|sms)\s+mat\s+bhejo\b"
+    r"|\bmat\s+bhejo\b"
+    r"|\bcall\s+mat\s+karo\b"
+    r"|\bunsubscribe\b|\bopt[\s\-]?out\b"
+    r"|\bdo\s+not\s+(?:message|text|contact)\b"
+    r"|\bdon'?t\s+(?:message|text|contact)\s+me\b"
+    r"|\bdnd\b"
+    r"|रोको|बंद\s+करो|मैसेज\s+बंद\s+करो|मैसेज\s+मत\s+भेजो|संदेश\s+बंद"
+    r"|நிறுத்து|மெசேஜ்\s+வேண்டாம்|செய்தி\s+வேண்டாம்|மெசேஜ்\s+அனுப்பாதீர்கள்|மெசேஜ்\s+அனுப்பாதீங்க)"
 )
 OPT_OUT_FALSE_POSITIVE_RE = re.compile(
     r"(?i)\bstop\s+(?:wasting|annoying|disturbing|scamming|calling\s+me\s+idiot|ignoring)\b"
@@ -86,7 +98,7 @@ _OPT_OUT_STANDALONE_CLAUSE_RE = re.compile(
     re.IGNORECASE,
 )
 _OPT_OUT_INCIDENTAL_RE = re.compile(
-    r"(?i)(?:\bbus\s+stop\b|\btruck\s+stop\b|\bauto\s+stop\b|\bmetro\s+stop\b|\bdon'?t\s+stop\b|\bdo\s+not\s+stop\b|\bplease\s+don'?t\s+stop\b|\bmat\s+roko\b|\bmat\s+band\s+karo\b|\bநிறுத்தாதீர்கள்\b)"
+    r"(?i)(?:\bbus\s+stop\b|\btruck\s+stop\b|\bauto\s+stop\b|\bmetro\s+stop\b|\bdon'?t\s+stop\b|\bdo\s+not\s+stop\b|\bplease\s+don'?t\s+stop\b|\bdon'?t\s+cancel\b|\bdelivery\s+mat\s+roko\b|\bmat\s+roko\b|\bmat\s+band\s+karo\b|\bநிறுத்தாதீர்கள்\b)"
 )
 
 

@@ -1047,6 +1047,99 @@ def trigger_ops_reminder(
     return result
 
 
+@router.post("/conversations/{conversation_id}/trigger-voice-call")
+def trigger_outbound_voice_call(
+    conversation_id: str,
+    authorization: str | None = Header(default=None),
+    x_ops_admin_token: str | None = Header(default=None, alias="X-Ops-Admin-Token"),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Place an env-gated Twilio outbound call (or simulated call record when Twilio is unset)."""
+    from .db import VoiceCall
+    from .voice import get_next_valid_delivery_info, get_voice_greeting_script, get_voice_provider
+
+    conv = db.get(Conversation, conversation_id)
+    if conv is None:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    if conv.is_eval:
+        _verify_ops_admin_token(authorization, x_ops_admin_token, reason="eval record voice call")
+    if conv.opted_out or conv.status == "OPTED_OUT":
+        raise HTTPException(status_code=409, detail="Customer has opted out of outreach")
+
+    ndr = _find_ndr_for_convo(db, conv)
+    lang = conv.language or "en"
+    cod_amount = float(ndr.cod_amount) if ndr else 0.0
+    phone = (ndr.customer_phone if ndr else "") or ""
+    next_iso, next_label, _off, _shifted = get_next_valid_delivery_info(language=lang)
+    script = get_voice_greeting_script(
+        language=lang,
+        brand=conv.brand,
+        awb=conv.awb,
+        cod_amount=cod_amount,
+        next_date_label=next_label,
+    )
+
+    settings = load_settings()
+    to_number = settings.twilio_test_to_number or phone
+    provider = get_voice_provider(settings)
+    base_url = settings.webhook_base_url or "https://dellivery-ndr-rescue-seven.vercel.app"
+    twiml_url = f"{base_url.rstrip('/')}/api/voice/twiml?conversation_id={conv.id}"
+    placed = provider.place_call(to_number, script, lang, callback_url=twiml_url)
+
+    now = now_utc()
+    call = VoiceCall(
+        conversation_id=conv.id,
+        awb=conv.awb,
+        provider=str(placed.get("provider") or "simulator"),
+        external_call_sid=placed.get("external_call_sid"),
+        language=lang,
+        status=str(placed.get("status") or "CONNECTED"),
+        transcript_json=json_dumps([{"speaker": "agent", "text": script, "timestamp": _iso(now)}]),
+        dtmf_digits="",
+        outcome=None,
+        duration_sec=0,
+        estimated_cost_inr=0.0,
+        created_at=now,
+        updated_at=now,
+    )
+    db.add(call)
+    conv.voice_queued = True
+    conv.voice_queued_at = now
+    db.add(
+        TimelineEvent(
+            conversation_id=conv.id,
+            awb=conv.awb,
+            source="voice",
+            event_type="VOICE_CALL_TRIGGERED",
+            summary=f"Outbound {call.provider} voice call triggered ({'simulated' if placed.get('simulated') else 'twilio live'})",
+            payload_json=json_dumps(
+                {
+                    "provider": call.provider,
+                    "call_sid": call.external_call_sid,
+                    "simulated": bool(placed.get("simulated", True)),
+                    "twiml_url": twiml_url,
+                    "next_iso_date": next_iso,
+                }
+            ),
+            occurred_at=now,
+        )
+    )
+    db.commit()
+    db.refresh(call)
+    return {
+        "call_id": call.id,
+        "conversation_id": conv.id,
+        "provider": call.provider,
+        "external_call_sid": call.external_call_sid,
+        "status": call.status,
+        "simulated": bool(placed.get("simulated", True)),
+        "language": lang,
+        "script": script,
+        "audio_url": f"/api/voice/audio/{conv.id}?language={lang}",
+        "twiml_url": twiml_url,
+    }
+
+
 class SyncRequest(BaseModel):
     tms_api_key: str | None = None
     status: str = "open"

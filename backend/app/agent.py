@@ -2314,13 +2314,52 @@ def handle_customer_message(
                 return _handle_no_promise(session, conv, vault=vault, customer_phone=ctx["customer_phone"], channel=channel)
             if cls.intent == "redirect":
                 return _handle_redirect(session, conv, vault=vault, customer_phone=ctx["customer_phone"], channel=channel)
-            if cls.intent == "reattempt" and (cls.date_iso or cls.day_offset is not None):
+            if cls.intent == "reattempt" and (cls.date_iso or cls.day_offset is not None or cls.slot):
+                valid_dates_ist = valid_reattempt_dates_ist(reference_utc=reference_utc)
+                base_d = (reference_utc or now_utc()).astimezone(IST).date()
+                resolved_iso: str | None = None
+                if cls.date_iso:
+                    try:
+                        resolved_iso = datetime.fromisoformat(str(cls.date_iso).strip()[:10]).date().isoformat()
+                    except ValueError:
+                        resolved_iso = None
+                if resolved_iso is None and cls.day_offset is not None:
+                    resolved_iso = (base_d + timedelta(days=int(cls.day_offset))).isoformat()
+                if resolved_iso is None:
+                    resolved_iso = valid_dates_ist[1] if len(valid_dates_ist) > 1 else valid_dates_ist[0]
+                resolved_slot = cls.slot if cls.slot in ("morning", "afternoon", "evening") else "afternoon"
+
+                # Avoid redundant re-confirmation loop (UH-02, UH-29):
+                # if customer affirms the exact same date and slot already pending, execute it.
+                if (
+                    isinstance(pending, dict)
+                    and pending.get("type") == "reattempt"
+                    and _pending_version_matches(conv, pending)
+                    and pending.get("date") == resolved_iso
+                    and pending.get("slot") == resolved_slot
+                    and is_confirm(clean_text)
+                ):
+                    msg, executed = _execute_confirmed_action(
+                        session,
+                        conv,
+                        pending,
+                        vault=vault,
+                        tms_client=tms_client,
+                        customer_phone=ctx["customer_phone"],
+                        channel=channel,
+                        reference_utc=reference_utc,
+                        deadline_mono=deadline_mono,
+                    )
+                    conv.pii_vault_json = vault.to_json()
+                    session.commit()
+                    return _response_dict(conv, [] if msg.get("suppressed") else [msg], action_executed=executed)
+
                 return _propose_reattempt_with_ist_guard(
                     session,
                     conv,
-                    date_iso=cls.date_iso,
-                    day_offset=cls.day_offset,
-                    slot=cls.slot or "afternoon",
+                    date_iso=resolved_iso,
+                    day_offset=None,
+                    slot=resolved_slot,
                     vault=vault,
                     policy=policy,
                     customer_phone=ctx["customer_phone"],
