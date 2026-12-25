@@ -28,6 +28,7 @@ export default function BrandsPage() {
   const [draft, setDraft] = useState<BrandConfig | null>(null);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
+  const [adminToken, setAdminToken] = useState("");
 
   const loadBrands = useCallback(async () => {
     setLoading(true);
@@ -103,15 +104,19 @@ export default function BrandsPage() {
     if (!draft || saving) return;
     setSaving(true);
     try {
-      const updated = await api.updateBrand(draft.brand, {
-        tone: draft.tone,
-        allowed_actions: draft.allowed_actions,
-        languages: draft.languages,
-        voice_fallback_enabled: draft.voice_fallback_enabled,
-        voice_min_cod_inr: Number(draft.voice_min_cod_inr),
-        max_reminders: 1,
-        allow_discounts: false,
-      });
+      const updated = await api.updateBrand(
+        draft.brand,
+        {
+          tone: draft.tone,
+          allowed_actions: draft.allowed_actions,
+          languages: draft.languages,
+          voice_fallback_enabled: draft.voice_fallback_enabled,
+          voice_min_cod_inr: Number(draft.voice_min_cod_inr),
+          max_reminders: 1,
+          allow_discounts: false,
+        },
+        adminToken
+      );
       setBrands((prev) => prev.map((b) => (b.brand === draft.brand ? { ...b, ...updated } : b)));
       setDraft({ ...draft, ...updated });
       pushToast("success", `Saved policy for ${draft.brand}.`);
@@ -197,16 +202,29 @@ export default function BrandsPage() {
                     Changes persist in the backend database and apply immediately to subsequent turns.
                   </p>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => void handleSave()}
-                  disabled={saving}
-                  data-testid="save-brand-button"
-                  className="control-btn-primary px-4 py-2"
-                >
-                  <FloppyDisk size={14} weight="bold" />
-                  {saving ? "Saving..." : "Save Policy"}
-                </button>
+                <div className="flex flex-wrap items-center gap-2">
+                  <input
+                    id="brand-admin-token"
+                    type="password"
+                    autoComplete="off"
+                    value={adminToken}
+                    onChange={(e) => setAdminToken(e.target.value)}
+                    placeholder="Ops Admin Token (to save)"
+                    aria-label="Ops Admin Token"
+                    data-testid="brand-admin-token-input"
+                    className="control-input w-48 py-1.5 text-xs font-mono"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => void handleSave()}
+                    disabled={saving}
+                    data-testid="save-brand-button"
+                    className="control-btn-primary px-4 py-2"
+                  >
+                    <FloppyDisk size={14} weight="bold" />
+                    {saving ? "Saving..." : "Save Policy"}
+                  </button>
+                </div>
               </div>
 
               <div className="grid grid-cols-1 gap-5 p-4 md:grid-cols-2">

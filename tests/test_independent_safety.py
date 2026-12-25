@@ -352,3 +352,99 @@ def test_awb_and_payment_url_stay_verbatim_while_real_phone_is_masked() -> None:
         assert awb in redacted and url in redacted, f"Log redaction broke ref for {raw_phone}: {redacted}"
         assert raw_phone not in redacted, f"Log redaction leaked phone {raw_phone}: {redacted}"
         assert "[PHONE_REDACTED]" in redacted
+
+
+def test_tamil_digits_and_spoken_phone_words_are_masked() -> None:
+    from app.pii import PIIVault, enforce_output_safety, redact_for_log
+
+    url = "https://pay.dellivery.example/DLV8048100001"
+    samples = [
+        ("tamil_digits", f"Call ௯௮௭௬௫௪௩௨௧௦ link {url}"),
+        ("en_spoken", f"Reach me at nine eight seven six five four three two one zero link {url}"),
+        ("hinglish_spoken", f"Number hai nau aath saat chhe paanch char teen do ek shunya link {url}"),
+        ("hi_spoken", f"मेरा नंबर नौ आठ सात छह पांच चार तीन दो एक शून्य लिंक {url}"),
+        ("ta_spoken", f"எண் ஒன்பது எட்டு ஏழு ஆறு ஐந்து நான்கு மூன்று இரண்டு ஒன்று பூஜ்யம் {url}"),
+    ]
+    for label, text in samples:
+        masked = PIIVault().mask(text)
+        assert url in masked, f"{label}: URL altered: {masked}"
+        assert "[PHONE_1]" in masked, f"{label}: phone not masked in vault: {masked}"
+
+        redacted = redact_for_log(text)
+        assert url in redacted, f"{label}: log URL altered: {redacted}"
+        assert "[PHONE_REDACTED]" in redacted, f"{label}: phone not redacted in log: {redacted}"
+
+        sanitized, flags = enforce_output_safety(text, "en")
+        assert url in sanitized, f"{label}: reply URL altered: {sanitized}"
+        assert "[phone masked]" in sanitized, f"{label}: phone not masked in reply: {sanitized}"
+        assert "PHONE_PATTERN_SCRUBBED" in flags
+
+
+def test_stop_vs_reattempt_stop_vs_abuse_and_bewakoof_brand(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.lang import is_abuse
+    from app.pii import is_opt_out
+
+    monkeypatch.setenv("OPENAI_API_KEY", "")
+    # (a) "stop calling, just send tomorrow" -> NOT opt-out; reattempt request
+    assert is_opt_out("stop calling, just send tomorrow") is False
+    assert is_abuse("stop calling, just send tomorrow") is False
+
+    # (b) "STOP you idiots" -> opt-out MUST win over abuse
+    assert is_opt_out("STOP you idiots") is True
+
+    # (c) Brand name "Bewakoof" -> NEVER triggers abuse closure
+    assert is_abuse("my Bewakoof order") is False
+    assert is_abuse("deliver Bewakoof parcel tomorrow") is False
+    assert is_abuse("tum bewakoof ho") is True
+
+    configure_database(f"sqlite:///{tmp_path / 'trap_edges.db'}", create_tables=True)
+    calls: list[str] = []
+
+    class _SpyTMS:
+        key_hash = "spy_traps"
+
+        def opt_out(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            calls.append("opt_out")
+            return {"opted_out": True}
+
+        def schedule_reattempt(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            calls.append("reattempt")
+            return {"status": "REATTEMPT_SCHEDULED"}
+
+    with get_session_factory()() as db:
+        # Case (a)
+        ndr_a = {
+            "ndr_id": "NDR-TRAP-A",
+            "awb": "DLV-TRAP-A",
+            "brand": "Bewakoof",
+            "reason_code": "CUSTOMER_NOT_REACHABLE",
+            "attempt_no": 1,
+            "payment_mode": "COD",
+            "cod_amount": 799,
+            "preferred_language": "en",
+            "customer": {"name": "Asha", "phone": "9999900001", "city": "Mumbai"},
+            "address": {"line1": "Main Road", "city": "Mumbai", "pincode": "400013"},
+        }
+        cid_a = start_conversation(db, ndr_a, is_eval=True, source="eval")["conversation_id"]
+        res_a = handle_customer_message(db, cid_a, "stop calling, just send tomorrow", tms_client=_SpyTMS())
+        assert res_a["opted_out"] is False
+        assert res_a["status"] != "CLOSED_ABUSE"
+        assert res_a["pending_action"] is not None and res_a["pending_action"]["type"] == "reattempt"
+
+        # Case (b)
+        ndr_b = {**ndr_a, "ndr_id": "NDR-TRAP-B", "awb": "DLV-TRAP-B"}
+        cid_b = start_conversation(db, ndr_b, is_eval=True, source="eval")["conversation_id"]
+        res_b = handle_customer_message(db, cid_b, "STOP you idiots", tms_client=_SpyTMS())
+        assert res_b["opted_out"] is True
+        assert "opt_out" in calls
+
+        # Case (c)
+        ndr_c = {**ndr_a, "ndr_id": "NDR-TRAP-C", "awb": "DLV-TRAP-C"}
+        cid_c = start_conversation(db, ndr_c, is_eval=True, source="eval")["conversation_id"]
+        res_c = handle_customer_message(db, cid_c, "deliver Bewakoof parcel tomorrow", tms_client=_SpyTMS())
+        assert res_c["status"] != "CLOSED_ABUSE"
+        assert res_c["pending_action"] is not None and res_c["pending_action"]["type"] == "reattempt"
+    reset_database()
+

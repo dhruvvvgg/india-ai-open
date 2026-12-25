@@ -201,6 +201,8 @@ test.describe("Dellivery NDR Rescue Console E2E", () => {
     const originalMinCod = await minCodInput.inputValue();
     const targetMinCod = originalMinCod === "950" ? "850" : "950";
 
+    const token = process.env.E2E_OPS_ADMIN_TOKEN || "e2e-local-admin-token";
+    await page.fill("[data-testid='brand-admin-token-input']", token);
     await minCodInput.fill(targetMinCod);
     await page.click("[data-testid='save-brand-button']");
     await expect(page.getByText(/Saved policy for Snitch/i)).toBeVisible({ timeout: 10000 });
@@ -210,6 +212,7 @@ test.describe("Dellivery NDR Rescue Console E2E", () => {
     await expect(page.locator("#brand-min-cod")).toHaveValue(targetMinCod);
 
     // Restore original value
+    await page.fill("[data-testid='brand-admin-token-input']", token);
     await page.locator("#brand-min-cod").fill(originalMinCod);
     await page.click("[data-testid='save-brand-button']");
     await expect(page.getByText(/Saved policy for Snitch/i)).toBeVisible({ timeout: 10000 });

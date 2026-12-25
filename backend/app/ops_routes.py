@@ -630,8 +630,10 @@ def get_conversation_detail(
     conversation_id: str,
     unmask: bool = Query(default=False),
     fetch_tms: bool = Query(default=False),
+    reason: str | None = Query(default=None),
     authorization: str | None = Header(default=None),
     x_ops_admin_token: str | None = Header(default=None, alias="X-Ops-Admin-Token"),
+    x_ops_reason: str | None = Header(default=None, alias="X-Ops-Reason"),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     if unmask:
@@ -641,6 +643,20 @@ def get_conversation_detail(
         raise HTTPException(status_code=404, detail="Conversation not found")
     if conv.is_eval:
         _verify_ops_admin_token(authorization, x_ops_admin_token, reason="eval record access")
+    if unmask:
+        audit_reason = (x_ops_reason or reason or "ops_review").strip()[:160]
+        db.add(
+            TimelineEvent(
+                conversation_id=conv.id,
+                awb=conv.awb,
+                source="ops",
+                event_type="PII_UNMASKED",
+                summary=f"Authorized PII reveal ({audit_reason})",
+                payload_json=json_dumps({"actor": "ops_admin", "reason": audit_reason}),
+                occurred_at=now_utc(),
+            )
+        )
+        db.commit()
     return serialize_conversation_detail(db, conv, unmask=unmask, fetch_tms=fetch_tms)
 
 
@@ -739,12 +755,26 @@ def send_operator_reply(
         raise HTTPException(status_code=404, detail="Conversation not found")
     if conv.is_eval:
         _verify_ops_admin_token(authorization, x_ops_admin_token, reason="eval record reply")
+    if conv.opted_out:
+        raise HTTPException(
+            status_code=409,
+            detail="Cannot send manual reply: customer has opted out (STOP overrides human takeover)",
+        )
     if not conv.taken_over:
         raise HTTPException(
             status_code=409,
             detail="Conversation must be taken over by an operator before replying",
         )
-    text = body.text.strip()
+    from .pii import enforce_output_safety
+
+    raw_text = body.text.strip()
+    ndr = (
+        db.query(NDREvent)
+        .filter(NDREvent.tenant_key_hash == (conv.tms_key_hash or ""), NDREvent.awb == conv.awb)
+        .one_or_none()
+    )
+    customer_phone = ndr.customer_phone if ndr is not None else None
+    text, safety_flags = enforce_output_safety(raw_text, conv.language, customer_phone=customer_phone)
     now = now_utc()
     msg = Message(
         conversation_id=conv.id,
@@ -754,7 +784,7 @@ def send_operator_reply(
         text=text,
         masked_text=text,
         language=conv.language,
-        metadata_json=json_dumps({"operator": body.operator}),
+        metadata_json=json_dumps({"operator": body.operator, "safety_flags": safety_flags}),
         created_at=now,
     )
     db.add(msg)
@@ -766,9 +796,13 @@ def send_operator_reply(
             conversation_id=conv.id,
             awb=conv.awb,
             source="ops",
-            event_type="OPERATOR_REPLY",
-            summary=f"Operator {body.operator} sent WhatsApp reply",
-            payload_json=json_dumps({"operator": body.operator}),
+            event_type="OPERATOR_REPLY_SANITIZED" if safety_flags else "OPERATOR_REPLY",
+            summary=(
+                f"Operator {body.operator} reply sanitized ({','.join(safety_flags)})"
+                if safety_flags
+                else f"Operator {body.operator} sent WhatsApp reply"
+            ),
+            payload_json=json_dumps({"operator": body.operator, "safety_flags": safety_flags}),
             occurred_at=now,
         )
     )
@@ -778,6 +812,7 @@ def send_operator_reply(
         "conversation_id": conv.id,
         "role": "operator",
         "text": msg.text,
+        "safety_flags": safety_flags,
         "created_at": _iso(msg.created_at),
     }
 
@@ -1500,8 +1535,11 @@ class BrandUpdateRequest(BaseModel):
 def update_brand(
     brand: str,
     body: BrandUpdateRequest,
+    authorization: str | None = Header(default=None),
+    x_ops_admin_token: str | None = Header(default=None, alias="X-Ops-Admin-Token"),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
+    _verify_ops_admin_token(authorization, x_ops_admin_token, reason="updating brand policy")
     defaults = get_default_brand_config(brand)
     row = db.get(BrandConfig, brand)
     if row is None:

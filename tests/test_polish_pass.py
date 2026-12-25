@@ -333,3 +333,132 @@ def test_dlv_awbs_never_masked_in_replies_or_payment_links(awb: str) -> None:
     assert awb in redacted and link in redacted
     assert "[PHONE_REDACTED]" not in redacted
 
+
+def test_operator_reply_blocks_post_stop_409_and_sanitizes_promises(
+    app_client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    spawn = app_client.post("/api/chat/spawn", json={"reason_code": "CUSTOMER_NOT_REACHABLE", "language": "en"})
+    cid = spawn.json()["conversation_id"]
+    assert app_client.post(f"/api/ops/conversations/{cid}/takeover", json={"taken_over": True, "operator": "Lead"}).status_code == 200
+
+    # Promise in manual operator reply is blocked by enforce_output_safety
+    rep = app_client.post(
+        f"/api/ops/conversations/{cid}/reply",
+        json={"text": "We will give you a 20% discount and refund your order.", "operator": "Lead"},
+    )
+    assert rep.status_code == 200
+    body = rep.json()
+    assert "FORBIDDEN_PROMISE_BLOCKED" in body["safety_flags"]
+    assert "20% discount" not in body["text"].lower()
+
+    # After STOP/opt-out, operator reply MUST return 409 Conflict (STOP > human takeover)
+    with get_session_factory()() as db:
+        conv = db.get(Conversation, cid)
+        assert conv is not None
+        conv.opted_out = True
+        conv.status = "OPTED_OUT"
+        db.commit()
+
+    blocked = app_client.post(
+        f"/api/ops/conversations/{cid}/reply",
+        json={"text": "Checking in about delivery.", "operator": "Lead"},
+    )
+    assert blocked.status_code == 409
+
+
+def test_authorized_unmask_persists_audit_timeline_event(
+    app_client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OPS_ADMIN_TOKEN", "audit-tok-123")
+    spawn = app_client.post("/api/chat/spawn", json={"reason_code": "CUSTOMER_NOT_REACHABLE", "language": "en"})
+    cid = spawn.json()["conversation_id"]
+
+    # Unauthorized unmask rejected
+    assert app_client.get(f"/api/ops/conversations/{cid}?unmask=true").status_code == 401
+
+    # Authorized unmask succeeds and appends PII_UNMASKED timeline event
+    ok = app_client.get(
+        f"/api/ops/conversations/{cid}?unmask=true",
+        headers={"X-Ops-Admin-Token": "audit-tok-123", "X-Ops-Reason": "escalation_ticket_42"},
+    )
+    assert ok.status_code == 200
+    with get_session_factory()() as db:
+        from app.db import TimelineEvent
+
+        ev = (
+            db.query(TimelineEvent)
+            .filter(TimelineEvent.conversation_id == cid, TimelineEvent.event_type == "PII_UNMASKED")
+            .one_or_none()
+        )
+        assert ev is not None
+        assert "escalation_ticket_42" in ev.summary
+
+
+def test_priority_lane_rate_limiter_reserves_live_capacity(tmp_path: Path) -> None:
+    from app.db import configure_database, get_session_factory, reset_database
+    from app.tms_client import DBSlidingWindowRateLimiter, TMSRetryExhaustedError
+
+    configure_database(f"sqlite:///{tmp_path / 'prio_rl.db'}", create_tables=True)
+    limiter = DBSlidingWindowRateLimiter(get_session_factory(), "tenant_prio_hash", rate_per_minute=24)
+
+    # Background can consume 16 slots, then is throttled
+    for _ in range(16):
+        limiter.acquire(max_wait_sec=0.0, priority="background")
+    with pytest.raises(TMSRetryExhaustedError):
+        limiter.acquire(max_wait_sec=0.0, priority="background")
+
+    # Live lane still has 8 reserved slots (17..24)
+    for _ in range(8):
+        limiter.acquire(max_wait_sec=0.0, priority="live")
+    with pytest.raises(TMSRetryExhaustedError):
+        limiter.acquire(max_wait_sec=0.0, priority="live")
+    reset_database()
+
+
+def test_aba_idempotency_keys_distinct_while_retry_identical() -> None:
+    from app.tms_client import compute_idempotency_key
+
+    day_a = {"date": "2026-12-26", "slot": "morning"}
+    day_b = {"date": "2026-12-28", "slot": "evening"}
+
+    k1 = compute_idempotency_key("t1", "AWB1", "reattempt", day_a, conversation_id="c1", action_seq=1)
+    k1_retry = compute_idempotency_key("t1", "AWB1", "reattempt", day_a, conversation_id="c1", action_seq=1)
+    k2 = compute_idempotency_key("t1", "AWB1", "reattempt", day_b, conversation_id="c1", action_seq=2)
+    k3_back_to_a = compute_idempotency_key("t1", "AWB1", "reattempt", day_a, conversation_id="c1", action_seq=3)
+
+    assert k1 == k1_retry
+    assert k1 != k2
+    assert k1 != k3_back_to_a
+    assert k2 != k3_back_to_a
+
+
+def test_trai_ist_quiet_hours_defers_proactive_cron_unless_forced(
+    app_client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import app.job_routes as jr
+
+    monkeypatch.setenv("CRON_SECRET", "quiet-cron-sec")
+    spawn = app_client.post("/api/chat/spawn", json={"reason_code": "CUSTOMER_NOT_REACHABLE", "language": "en"})
+    assert spawn.status_code == 200
+
+    # 22:30 IST = 17:00 UTC (inside quiet hours 21:00-09:00 IST)
+    quiet_utc = datetime(2026, 12, 25, 17, 0, tzinfo=timezone.utc)
+    monkeypatch.setattr(jr, "now_utc", lambda: quiet_utc)
+    deferred = app_client.get("/api/jobs/run-reminders", headers={"Authorization": "Bearer quiet-cron-sec"})
+    assert deferred.status_code == 200
+    assert deferred.json()["quiet_hours_deferred"] >= 1
+    assert deferred.json()["reminded"] == 0
+
+    # force=true overrides quiet hours for explicit admin runs
+    forced = app_client.get("/api/jobs/run-reminders?force=true", headers={"Authorization": "Bearer quiet-cron-sec"})
+    assert forced.status_code == 200
+    assert forced.json()["quiet_hours_deferred"] == 0
+
+    # 11:00 IST = 05:30 UTC (active hours)
+    active_utc = datetime(2026, 12, 26, 5, 30, tzinfo=timezone.utc)
+    monkeypatch.setattr(jr, "now_utc", lambda: active_utc)
+    active = app_client.get("/api/jobs/run-reminders", headers={"Authorization": "Bearer quiet-cron-sec"})
+    assert active.status_code == 200
+    assert active.json()["quiet_hours_deferred"] == 0
+
+

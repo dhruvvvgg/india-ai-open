@@ -145,16 +145,17 @@ def main() -> int:
         f"(fixtures present: { {'FIXTURE-ADDR-01', 'FIXTURE-RITU-02'}.issubset(awbs_present) })"
     )
 
-    for method, path in (
-        ("GET", f"/api/ops/conversations/{demo_cid}?unmask=true"),
-        ("GET", "/api/ops/conversations?include_eval=true"),
-        ("GET", "/api/ops/metrics?include_eval=true"),
-        ("GET", "/api/jobs/run-reminders"),
-        ("POST", "/api/jobs/run-reminders"),
+    for method, path, body in (
+        ("GET", f"/api/ops/conversations/{demo_cid}?unmask=true", None),
+        ("GET", "/api/ops/conversations?include_eval=true", None),
+        ("GET", "/api/ops/metrics?include_eval=true", None),
+        ("GET", "/api/jobs/run-reminders", None),
+        ("POST", "/api/jobs/run-reminders", None),
+        ("PUT", "/api/ops/brands/boAt", {"tone": "concise_professional"}),
     ):
-        st_deny, _, _ = http_req(method, f"{live_url}{path}", timeout=20.0)
+        st_deny, _, _ = http_req(method, f"{live_url}{path}", payload=body, timeout=20.0)
         assert st_deny in (401, 403), f"Expected fail-closed 401/403 on {method} {path}, got HTTP {st_deny}"
-    print("  fail-closed auth checks (incl. GET/POST /api/jobs/run-reminders): ALL 401/403 OK")
+    print("  fail-closed auth checks (incl. GET/POST cron + PUT /api/ops/brands/boAt): ALL 401/403 OK")
 
     # 4. Authorized GET /api/jobs/run-reminders (Bearer CRON_SECRET)
     cron_secret = os.getenv("CRON_SECRET", "").strip()

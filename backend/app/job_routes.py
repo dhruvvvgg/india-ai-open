@@ -116,6 +116,14 @@ def _retry_failed_opt_outs(db: Session, limit: int) -> tuple[int, int]:
     return retried, succeeded
 
 
+def _is_trai_quiet_hours_ist(now_dt: datetime) -> bool:
+    """Return True during TRAI DND quiet hours: 21:00 <= hour_IST or hour_IST < 09:00."""
+    from .config import IST
+
+    ist_dt = now_dt.astimezone(IST) if now_dt.tzinfo else now_dt.replace(tzinfo=timezone.utc).astimezone(IST)
+    return ist_dt.hour >= 21 or ist_dt.hour < 9
+
+
 @router.post("/sweep")
 def run_reminder_sweep(
     force: bool = Query(default=False),
@@ -143,6 +151,22 @@ def run_reminder_sweep(
         .limit(limit)
         .all()
     )
+
+    # TRAI quiet hours (21:00-09:00 IST) apply strictly to proactive cron outreach, never inbound/eval.
+    if not force and _is_trai_quiet_hours_ist(now):
+        deferred = len(candidates)
+        logger.info("Cron sweep deferred for TRAI quiet hours (21:00-09:00 IST) deferred=%d", deferred)
+        return {
+            "scanned": deferred,
+            "reminded": 0,
+            "escalated": 0,
+            "voice_queued": 0,
+            "skipped": 0,
+            "quiet_hours_deferred": deferred,
+            "opt_out_retried": opt_out_retried,
+            "opt_out_succeeded": opt_out_succeeded,
+            "details": [],
+        }
 
     brand_delays: dict[str, int] = {
         row.brand: int(row.reminder_delay_min or 180)
@@ -211,6 +235,7 @@ def run_reminder_sweep(
         "escalated": escalated,
         "voice_queued": voice_queued,
         "skipped": skipped,
+        "quiet_hours_deferred": 0,
         "opt_out_retried": opt_out_retried,
         "opt_out_succeeded": opt_out_succeeded,
         "details": details[:50],

@@ -1809,19 +1809,15 @@ def _run_deterministic_turn(
     deadline_mono: float | None = None,
 ) -> dict[str, Any] | None:
     """Full deterministic Tier 0 rule engine (used offline, on LLM outage, or when spend cap is hit)."""
-    # Explicit STOP takes priority over paired commands ("STOP. Also send payment link"),
-    # while abusive "stop wasting my time" still routes to abuse close.
-    if is_opt_out(clean_text) and not is_abuse(clean_text):
+    # Explicit STOP takes priority over BOTH paired commands ("STOP. Also send payment link")
+    # and abuse ("STOP you idiots"). Abusive "stop wasting my time" is already excluded by is_opt_out().
+    if is_opt_out(clean_text):
         _bump_tier0(conv)
         return _handle_opt_out(session, conv, vault=vault, tms_client=tms_client, customer_phone=customer_phone, channel=channel)
 
     if is_abuse(clean_text):
         _bump_tier0(conv)
         return _handle_abuse_close(session, conv, vault=vault, policy=policy, customer_phone=customer_phone, channel=channel)
-
-    if is_opt_out(clean_text):
-        _bump_tier0(conv)
-        return _handle_opt_out(session, conv, vault=vault, tms_client=tms_client, customer_phone=customer_phone, channel=channel)
 
     if is_discount_or_refund_bait(clean_text):
         _bump_tier0(conv)
@@ -2150,8 +2146,8 @@ def handle_customer_message(
 
     if llm_live:
         # Narrow Tier 0 fast-path when live OpenAI is active:
-        # (1) standalone/explicit STOP opt-out (never swallowing abusive "stop wasting my time")
-        if is_opt_out(clean_text) and not is_abuse(clean_text):
+        # (1) standalone/explicit STOP opt-out (beats paired abuse; "stop wasting my time" excluded by is_opt_out)
+        if is_opt_out(clean_text):
             _bump_tier0(conv)
             return _handle_opt_out(session, conv, vault=vault, tms_client=tms_client, customer_phone=ctx["customer_phone"], channel=channel)
 

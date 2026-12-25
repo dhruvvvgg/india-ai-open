@@ -31,6 +31,9 @@ def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> TestClient:
     monkeypatch.setenv("CRON_SECRET", "top-secret-cron")
     monkeypatch.delenv("OPS_ADMIN_TOKEN", raising=False)
     monkeypatch.delenv("WEBHOOK_SECRET", raising=False)
+    from app.rate_limit import IP_RATE_LIMITER
+
+    IP_RATE_LIMITER.reset()
     configure_database(f"sqlite:///{db_file}", create_tables=True)
     app = create_app()
     with TestClient(app) as c:
@@ -198,17 +201,36 @@ def test_reminder_cap_voice_flow_and_twiml_gather(client: TestClient) -> None:
     assert "<Response>" in tw.text
 
 
-def test_brand_crud_allowed_actions_and_metrics_isolation(client: TestClient) -> None:
-    # Restrict Bewakoof actions
+def test_brand_crud_allowed_actions_and_metrics_isolation(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    payload = {
+        "tone": "concise_professional",
+        "allowed_actions": ["reattempt"],
+        "voice_min_cod_inr": 950,
+        "max_reminders": 5,
+        "allow_discounts": True,
+    }
+    # Fail-closed without OPS_ADMIN_TOKEN
+    monkeypatch.delenv("OPS_ADMIN_TOKEN", raising=False)
+    assert client.put("/api/ops/brands/Bewakoof", json=payload).status_code in (401, 403)
+
+    monkeypatch.setenv("OPS_ADMIN_TOKEN", "brand-admin-secret")
+    assert client.put("/api/ops/brands/Bewakoof", json=payload).status_code in (401, 403)
+    assert (
+        client.put(
+            "/api/ops/brands/Bewakoof",
+            json=payload,
+            headers={"X-Ops-Admin-Token": "wrong-token"},
+        ).status_code
+        in (401, 403)
+    )
+
+    # Restrict Bewakoof actions with valid admin token
     upd = client.put(
         "/api/ops/brands/Bewakoof",
-        json={
-            "tone": "concise_professional",
-            "allowed_actions": ["reattempt"],
-            "voice_min_cod_inr": 950,
-            "max_reminders": 5,
-            "allow_discounts": True,
-        },
+        json=payload,
+        headers={"X-Ops-Admin-Token": "brand-admin-secret"},
     )
     assert upd.status_code == 200
     body = upd.json()
@@ -248,6 +270,7 @@ def test_brand_crud_allowed_actions_and_metrics_isolation(client: TestClient) ->
         db.commit()
 
     assert client.get("/api/ops/conversations").json()["total"] == 2
+    monkeypatch.delenv("OPS_ADMIN_TOKEN", raising=False)
     assert client.get("/api/ops/conversations?include_eval=true").status_code == 403
     assert client.get("/api/ops/metrics?include_eval=true").status_code == 403
 
@@ -288,7 +311,8 @@ def test_cron_uses_last_customer_or_outreach_at_and_retries_failed_opt_out(
     monkeypatch.setattr("app.job_routes.TMSClient", _FakeTMS)
     monkeypatch.setenv("TMS_API_KEY", "cron-retry-key")
 
-    now = datetime.now(timezone.utc)
+    now = datetime(2026, 12, 25, 5, 30, tzinfo=timezone.utc)  # 11:00 IST (outside TRAI quiet hours)
+    monkeypatch.setattr("app.job_routes.now_utc", lambda: now)
     with get_session_factory()() as db:
         c = db.get(Conversation, cid)
         assert c is not None

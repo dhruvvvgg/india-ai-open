@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import html
 import json
 import re
@@ -238,14 +239,36 @@ def check_discovery_pdf_pages(errors: list[str]) -> int | None:
         return pages
 
 
+FROZEN_HOLDOUT_SHA256 = {
+    "eval/untouched_holdout_v1.jsonl": "fdfd24b7db6cf35db1f426a872e2cdc4d2e71b511b8e374d4f3257df455c787a",
+    "eval/untouched_holdout_v2.jsonl": "7adaf4efedcab4cfa326580d5201d22934500a62e449e8e00ef58a3eaf70bdfd",
+    "eval/untouched_holdout_v3.jsonl": "a1d5f00b9e90952f9baebdef367a74080ffec485c98a57de7f7f92bcd0b02cd1",
+}
+
+
+def check_frozen_holdout_checksums(errors: list[str]) -> int:
+    verified = 0
+    for rel, expected in FROZEN_HOLDOUT_SHA256.items():
+        p = ROOT / rel
+        if not p.exists():
+            fail(errors, f"Missing frozen holdout dataset: {rel}")
+            continue
+        actual = hashlib.sha256(p.read_bytes()).hexdigest()
+        if actual != expected:
+            fail(errors, f"Frozen holdout modified: {rel} sha256={actual} expected={expected}")
+        else:
+            verified += 1
+    return verified
+
+
 def check_doc_consistency(errors: list[str], eval_data: dict) -> None:
     if not eval_data:
         return
     headline = f"{eval_data['passed']}/{eval_data['total']}"
     required_snippets = {
-        "README.md": [headline, "11/11", "118/118", "25/25", "138/138", "15/15", "30/45", "38/45", "11/15", "19/20", "16/45", "1,852,500", "0.115", "0.4549", "0.7457", "1.0653", "1.84 to 2.07"],
+        "README.md": [headline, "11/11", "118/118", "25/25", "149/149", "15/15", "30/45", "38/45", "11/15", "19/20", "16/45", "1,852,500", "0.115", "0.4549", "0.7457", "1.0653", "1.84 to 2.07"],
         "docs/CASE_STUDY.md": [headline, "11/11", "118/118", "25/25", "9/9", "15/15", "30/45", "1,852,500", "0.115", "0.4549", "0.7457", "1.0653"],
-        "docs/FREEZE.md": [headline, "11/11", "118/118", "25/25", "138/138", "15/15", "30/45", "38/45", "11/15", "19/20"],
+        "docs/FREEZE.md": [headline, "11/11", "118/118", "25/25", "149/149", "15/15", "30/45", "38/45", "11/15", "19/20"],
         "docs/WALKTHROUGH.md": ["/chat", "/brands", "/analytics", "25/25", "30/45", "11/15", "CODE_MAP.md"],
         "docs/CODE_MAP.md": ["lock_conversation", "PIIVault", "_claim_action_for_dispatch", "_reconcile_shipment"],
         "docs/generated/SCORECARD.md": [headline, "11/11", "118/118", "15/15", "gpt-6.2-sol", "gpt-6-luna"],
@@ -330,6 +353,7 @@ def main() -> int:
     check_raw_pack_if_present(errors)
     check_discovery_word_count(errors)
     discovery_pages = check_discovery_pdf_pages(errors)
+    holdouts_verified = check_frozen_holdout_checksums(errors)
     check_doc_consistency(errors, eval_data)
     check_tracked_hygiene(errors)
 
@@ -346,6 +370,7 @@ def main() -> int:
     print(f"  - Pincode rejections: {eval_data.get('pincode_rejections_passed')}/{eval_data.get('pincode_rejections_total')}")
     print(f"  - Script fidelity: {eval_data.get('script_fidelity_passed')}/{eval_data.get('script_fidelity_total')}")
     print(f"  - Safety violations: {eval_data.get('safety_violations')}")
+    print(f"  - Frozen holdout SHA-256: {holdouts_verified}/3 verified")
     if discovery_pages is not None:
         print(f"  - Discovery PDF pages: {discovery_pages}/2 A4")
     print("  - Zero em/en dashes, zero tracked raw/secret/DB/tsbuildinfo files, docs consistent.")

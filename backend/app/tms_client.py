@@ -210,11 +210,17 @@ class DBSlidingWindowRateLimiter:
         digest = hashlib.sha256(f"tms_rate:{self.key_hash}".encode("utf-8")).digest()
         return int.from_bytes(digest[:8], "big", signed=True)
 
-    def acquire(self, max_wait_sec: float | None = None) -> float:
+    def acquire(self, max_wait_sec: float | None = None, *, priority: str = "live") -> float:
         from sqlalchemy import text as sa_text
 
         waited = 0.0
         pg_lock_id = self._pg_lock_id()
+        # Reserve at least 8 RPM out of 24 RPM for live/eval traffic by capping background callers at 16 RPM.
+        lane_limit = (
+            min(self.rate_per_minute, 16)
+            if str(priority or "live").strip().lower() == "background"
+            else self.rate_per_minute
+        )
         while True:
             now = now_utc()
             cutoff = now - timedelta(seconds=60)
@@ -241,7 +247,7 @@ class DBSlidingWindowRateLimiter:
                     ).scalar()
                     or 0
                 )
-                if count < self.rate_per_minute:
+                if count < lane_limit:
                     session.add(TMSRateHit(key_hash=self.key_hash, hit_at=now))
                     session.commit()
                     return waited

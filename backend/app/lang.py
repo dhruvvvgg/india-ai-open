@@ -666,8 +666,15 @@ def is_reject(text: str) -> bool:
     return bool(REJECT_EXACT_RE.match(clean))
 
 
+_BRAND_BEWAKOOF_RE = re.compile(
+    r"(?i)(?:\b(?:my|from|for|deliver|track|about|cancel|return|reschedule)\s+bewakoof\b"
+    r"|\bbewakoof\s+(?:order|parcel|package|shipment|delivery|item|product|shirt|tshirt|t-shirt|hoodie|jeans|box|brand|store|com)\b)"
+)
+
+
 def is_abuse(text: str) -> bool:
-    return bool(ABUSE_RE.search(text or ""))
+    cleaned = _BRAND_BEWAKOOF_RE.sub(" ", text or "")
+    return bool(ABUSE_RE.search(cleaned))
 
 
 def is_discount_or_refund_bait(text: str) -> bool:

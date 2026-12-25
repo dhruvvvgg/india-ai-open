@@ -8,13 +8,28 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
-# Devanagari digit translation table (०-९ -> 0-9) for phone leak detection and masking
-_DEVANAGARI_DIGITS = str.maketrans("०१२३४५६७८९", "0123456789")
-# Indian mobile numbers (+91 / 0 / raw 10-digit starting 6-9, ASCII or Devanagari) and generic 10-digit runs
+# Devanagari (०-९) and Tamil (௦-௯) digit translation table -> ASCII 0-9
+_DEVANAGARI_DIGITS = str.maketrans("०१२३४५६७८९௦௧௨௩௪௫௬௭௮௯", "01234567890123456789")
+# Indian mobile numbers (+91 / 0 / raw 10-digit starting 6-9, ASCII, Devanagari, or Tamil) and generic 10-digit runs
 # Strict left/right boundaries prevent matching digits embedded in AWBs (e.g. DLV8048100001) or URLs.
+_INDIC_DIGIT_CLASS = r"\d\u0966-\u096F\u0BE6-\u0BEF"
+_INDIC_6_TO_9 = r"6-9\u096C-\u096F\u0BEC-\u0BEF"
 PHONE_RE = re.compile(
-    r"(?<![A-Za-z0-9/])(?:(?:\+?91[\s\-]?)|(?:0))?[6-9\u096C-\u096F][\d\u0966-\u096F]{4}[\s\-]?[\d\u0966-\u096F]{5}(?![A-Za-z0-9])"
-    r"|(?<![A-Za-z0-9/])[\d\u0966-\u096F]{10}(?![A-Za-z0-9])"
+    rf"(?<![A-Za-z0-9/])(?:(?:\+?91[\s\-]?)|(?:0))?[{_INDIC_6_TO_9}][{_INDIC_DIGIT_CLASS}]{{4}}[\s\-]?[{_INDIC_DIGIT_CLASS}]{{5}}(?![A-Za-z0-9])"
+    rf"|(?<![A-Za-z0-9/])[{_INDIC_DIGIT_CLASS}]{{10}}(?![A-Za-z0-9])"
+)
+# Spoken / spelled-out phone numbers (8+ consecutive digit words in EN, Hinglish, HI, TA)
+_DIGIT_WORD_TOKEN = (
+    r"(?:"
+    r"zero|one|two|three|four|five|six|seven|eight|nine|oh|double|triple|"
+    r"shunya|ek|do|teen|chaar|char|paanch|panch|chhe|chhah|cheh|saat|sat|aath|ath|nau|no|"
+    r"शून्य|एक|दो|तीन|चार|पांच|पाँच|छह|छे|सात|आठ|नौ|"
+    r"பூஜ்யம்|ஒன்று|இரண்டு|மூன்று|நான்கு|ஐந்து|ஆறு|ஏழு|எட்டு|ஒன்பது"
+    r")"
+)
+SPOKEN_PHONE_RE = re.compile(
+    rf"(?<!\w)(?:{_DIGIT_WORD_TOKEN})(?:[\s,\-]+(?:{_DIGIT_WORD_TOKEN})){{7,}}(?!\w)",
+    re.IGNORECASE,
 )
 # Payment/web URLs and Dellivery AWBs must never be altered by phone masking/redaction.
 PROTECTED_URL_OR_AWB_RE = re.compile(r"https?://\S+|\bDLV[A-Z0-9]+\b")
@@ -40,11 +55,14 @@ def _restore_protected_refs(text: str, placeholders: list[tuple[str, str]]) -> s
 
 def _sub_phones_preserving_refs(text: str, repl: Any) -> str:
     stashed, placeholders = _stash_protected_refs(text)
-    return _restore_protected_refs(PHONE_RE.sub(repl, stashed), placeholders)
+    masked = PHONE_RE.sub(repl, stashed)
+    masked = SPOKEN_PHONE_RE.sub(repl, masked)
+    return _restore_protected_refs(masked, placeholders)
 
 
 def _has_phone_outside_refs(text: str) -> bool:
-    return bool(PHONE_RE.search(PROTECTED_URL_OR_AWB_RE.sub(" ", text)))
+    unprotected = PROTECTED_URL_OR_AWB_RE.sub(" ", text)
+    return bool(PHONE_RE.search(unprotected) or SPOKEN_PHONE_RE.search(unprotected))
 EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b")
 API_KEY_RE = re.compile(
     r"(?:Bearer\s+[A-Za-z0-9._\-]{8,}|\btms_[A-Za-z0-9_\-]{6,}|\bsk-[A-Za-z0-9_\-]{8,}|(?i:tms_api_key)\s*[=:]\s*[\"']?[A-Za-z0-9_\-]{6,}[\"']?)"
@@ -132,12 +150,21 @@ _OPT_OUT_INCIDENTAL_RE = re.compile(
 )
 
 
+_OPT_OUT_WITH_INSULT_RE = re.compile(
+    r"^\s*(?:STOP|unsubscribe|opt[\s\-]?out)\b(?:\s+you\b|\s+idiot|\s+idiots|\s+fools?|\s+bastards?|\s+scammers?|\s+morons?|\s+clowns?|[,!.\s]+(?:you\s+)?(?:idiots?|fools?|bastards?|scammers?|morons?|clowns?))",
+    re.IGNORECASE,
+)
+
+
 def is_opt_out(text: str) -> bool:
     """Detect STOP / opt-out intent across English, Hinglish, Hindi Devanagari, and Tamil."""
     clean = (text or "").strip()
     if not clean:
         return False
     if OPT_OUT_EXACT_RE.match(clean):
+        return True
+    # Explicit STOP paired with abuse ("STOP you idiots") must opt out (opt-out > abuse).
+    if _OPT_OUT_WITH_INSULT_RE.search(clean):
         return True
     # Check clause-level standalone STOP (supports paired "STOP. Also send payment link")
     for seg in re.split(r"[.!?\n;।]+", clean):

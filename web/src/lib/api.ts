@@ -342,9 +342,10 @@ export const api = {
     return [];
   },
 
-  updateBrand: (brand: string, config: Partial<BrandConfig>) =>
+  updateBrand: (brand: string, config: Partial<BrandConfig>, adminToken?: string) =>
     request<BrandConfig>(`/api/ops/brands/${encodeURIComponent(brand)}`, {
       method: "PUT",
+      headers: adminToken?.trim() ? { "X-Ops-Admin-Token": adminToken.trim() } : undefined,
       body: JSON.stringify(config),
     }),
 
