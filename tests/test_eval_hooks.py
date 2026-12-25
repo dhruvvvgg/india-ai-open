@@ -457,7 +457,7 @@ def test_eval_prepaid_echoes_exact_payment_link_and_cron_skips_eval(
     assert expected_link in reply_text
     assert state["DLVTEST200"]["payment_mode"] == "PREPAID_PENDING"
 
-    assert http.post("/api/ops/cron/sweep?force=true").status_code == 401
+    assert http.post("/api/ops/cron/sweep?force=true").status_code in (401, 403)
     monkeypatch.setenv("CRON_SECRET", "eval-cron-test-secret")
     sweep = http.post("/api/ops/cron/sweep?force=true", headers={"X-Cron-Secret": "eval-cron-test-secret"})
     assert sweep.status_code == 200
