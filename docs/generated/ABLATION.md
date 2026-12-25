@@ -1,6 +1,6 @@
 # Ablation Study
 
-Generated: 2026-12-25T07:38:47.174636+00:00
+Generated: 2026-12-25T09:33:12.856272+00:00
 
 Isolating the deterministic safety guards added on top of the core NDR state machine across all 300 evaluation conversations.
 

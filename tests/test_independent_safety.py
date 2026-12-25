@@ -315,3 +315,40 @@ def test_passive_future_refund_promises_are_blocked(lang: str, text: str) -> Non
     assert "FORBIDDEN_PROMISE_BLOCKED" in flags, f"Failed to block passive-future refund ({lang}): {text}"
     assert not _independent_looks_like_promise(rewritten), f"Rewrite still looks like promise: {rewritten}"
 
+
+def test_awb_and_payment_url_stay_verbatim_while_real_phone_is_masked() -> None:
+    from app.pii import PIIVault, enforce_output_safety, redact_for_log
+
+    url = "https://pay.dellivery.example/DLV8048100001"
+    awb = "DLV8048100001"
+    reply = f"Order {awb} switched to prepaid. Pay here: {url}. Callback: 9876543210."
+
+    # 1. Outbound reply sanitization preserves AWB & URL verbatim while masking real phone
+    sanitized, flags = enforce_output_safety(reply, "en", customer_phone="9876543210")
+    assert awb in sanitized, f"AWB was altered: {sanitized}"
+    assert url in sanitized, f"Payment URL was altered: {sanitized}"
+    assert "9876543210" not in sanitized, f"Real phone leaked: {sanitized}"
+    assert "DLV[phone masked]" not in sanitized
+    assert "PHONE_LEAK_BLOCKED" in flags
+
+    # Without customer_phone hint (generic pattern scrub)
+    sanitized_gen, flags_gen = enforce_output_safety(reply, "en")
+    assert url in sanitized_gen and awb in sanitized_gen
+    assert "9876543210" not in sanitized_gen
+    assert "[phone masked]" in sanitized_gen
+    assert "PHONE_PATTERN_SCRUBBED" in flags_gen
+
+    # 2. PIIVault masking for LLM prompts preserves AWB & URL while masking all standalone formats
+    for raw_phone in ("9876543210", "+91 9876543210", "+91-98765-43210", "09876543210"):
+        sample = f"AWB {awb} link {url} contact {raw_phone}"
+        vault = PIIVault()
+        masked = vault.mask(sample)
+        assert awb in masked and url in masked, f"PIIVault broke ref for {raw_phone}: {masked}"
+        assert raw_phone not in masked, f"PIIVault missed phone {raw_phone}: {masked}"
+        assert "[PHONE_1]" in masked
+
+        # 3. Log redaction preserves AWB & URL while redacting standalone phone
+        redacted = redact_for_log(sample)
+        assert awb in redacted and url in redacted, f"Log redaction broke ref for {raw_phone}: {redacted}"
+        assert raw_phone not in redacted, f"Log redaction leaked phone {raw_phone}: {redacted}"
+        assert "[PHONE_REDACTED]" in redacted

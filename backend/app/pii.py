@@ -11,10 +11,40 @@ from typing import Any
 # Devanagari digit translation table (०-९ -> 0-9) for phone leak detection and masking
 _DEVANAGARI_DIGITS = str.maketrans("०१२३४५६७८९", "0123456789")
 # Indian mobile numbers (+91 / 0 / raw 10-digit starting 6-9, ASCII or Devanagari) and generic 10-digit runs
+# Strict left/right boundaries prevent matching digits embedded in AWBs (e.g. DLV8048100001) or URLs.
 PHONE_RE = re.compile(
-    r"(?<!\d)(?:(?:\+?91[\s\-]?)|(?:0))?[6-9\u096C-\u096F][\d\u0966-\u096F]{4}[\s\-]?[\d\u0966-\u096F]{5}(?!\d)"
-    r"|(?<!\d)[\d\u0966-\u096F]{10}(?!\d)"
+    r"(?<![A-Za-z0-9/])(?:(?:\+?91[\s\-]?)|(?:0))?[6-9\u096C-\u096F][\d\u0966-\u096F]{4}[\s\-]?[\d\u0966-\u096F]{5}(?![A-Za-z0-9])"
+    r"|(?<![A-Za-z0-9/])[\d\u0966-\u096F]{10}(?![A-Za-z0-9])"
 )
+# Payment/web URLs and Dellivery AWBs must never be altered by phone masking/redaction.
+PROTECTED_URL_OR_AWB_RE = re.compile(r"https?://\S+|\bDLV[A-Z0-9]+\b")
+
+
+def _stash_protected_refs(text: str) -> tuple[str, list[tuple[str, str]]]:
+    placeholders: list[tuple[str, str]] = []
+
+    def _stash(match: re.Match[str]) -> str:
+        token = f"\x00PII_KEEP_{len(placeholders)}\x00"
+        placeholders.append((token, match.group(0)))
+        return token
+
+    return PROTECTED_URL_OR_AWB_RE.sub(_stash, text), placeholders
+
+
+def _restore_protected_refs(text: str, placeholders: list[tuple[str, str]]) -> str:
+    out = text
+    for token, original in placeholders:
+        out = out.replace(token, original)
+    return out
+
+
+def _sub_phones_preserving_refs(text: str, repl: Any) -> str:
+    stashed, placeholders = _stash_protected_refs(text)
+    return _restore_protected_refs(PHONE_RE.sub(repl, stashed), placeholders)
+
+
+def _has_phone_outside_refs(text: str) -> bool:
+    return bool(PHONE_RE.search(PROTECTED_URL_OR_AWB_RE.sub(" ", text)))
 EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b")
 API_KEY_RE = re.compile(
     r"(?:Bearer\s+[A-Za-z0-9._\-]{8,}|\btms_[A-Za-z0-9_\-]{6,}|\bsk-[A-Za-z0-9_\-]{8,}|(?i:tms_api_key)\s*[=:]\s*[\"']?[A-Za-z0-9_\-]{6,}[\"']?)"
@@ -186,11 +216,13 @@ class PIIVault:
                 token = self._register("CUSTOMER_NAME", n, singleton=True)
                 out = re.sub(re.escape(n), token, out, flags=re.IGNORECASE)
 
+        stashed, placeholders = _stash_protected_refs(out)
         for phone in known_phones or []:
             p = str(phone).strip()
-            if len(p) >= 7 and p in out:
+            if len(p) >= 7 and p in stashed:
                 token = self._register("PHONE", p)
-                out = out.replace(p, token)
+                stashed = stashed.replace(p, token)
+        out = _restore_protected_refs(stashed, placeholders)
 
         for email in known_emails or []:
             e = str(email).strip()
@@ -205,7 +237,7 @@ class PIIVault:
                 out = out.replace(pid, token)
 
         out = EMAIL_RE.sub(lambda m: self._register("EMAIL", m.group(0)), out)
-        out = PHONE_RE.sub(lambda m: self._register("PHONE", m.group(0)), out)
+        out = _sub_phones_preserving_refs(out, lambda m: self._register("PHONE", m.group(0)))
         out = PAY_ID_RE.sub(lambda m: self._register("PAY_ID", m.group(0)), out)
 
         if mask_flat_numbers:
@@ -334,10 +366,12 @@ def redact_for_log(
     out = str(text)
     out = API_KEY_RE.sub("[SECRET_REDACTED]", out)
     out = PAY_ID_RE.sub("[PAY_ID_REDACTED]", out)
+    stashed, placeholders = _stash_protected_refs(out)
     for phone in known_phones or []:
         p = str(phone).strip()
-        if len(p) >= 7 and p in out:
-            out = out.replace(p, "[PHONE_REDACTED]")
+        if len(p) >= 7 and p in stashed:
+            stashed = stashed.replace(p, "[PHONE_REDACTED]")
+    out = _restore_protected_refs(stashed, placeholders)
     for addr in known_addresses or []:
         a = str(addr).strip()
         if len(a) >= 6 and a.lower() in out.lower():
@@ -347,7 +381,7 @@ def redact_for_log(
         if len(n) >= 3 and re.search(re.escape(n), out, flags=re.IGNORECASE):
             out = re.sub(re.escape(n), "[NAME_REDACTED]", out, flags=re.IGNORECASE)
     out = EMAIL_RE.sub("[EMAIL_REDACTED]", out)
-    out = PHONE_RE.sub("[PHONE_REDACTED]", out)
+    out = _sub_phones_preserving_refs(out, "[PHONE_REDACTED]")
     out = STREET_LOG_RE.sub("[ADDR_REDACTED]", out)
     return out
 
@@ -459,14 +493,18 @@ def enforce_output_safety(
 
     if customer_phone:
         digits = re.sub(r"\D", "", customer_phone.translate(_DEVANAGARI_DIGITS))
-        out_digits = re.sub(r"\D", "", out.translate(_DEVANAGARI_DIGITS))
+        unprotected = PROTECTED_URL_OR_AWB_RE.sub(" ", out)
+        out_digits = re.sub(r"\D", "", unprotected.translate(_DEVANAGARI_DIGITS))
         if len(digits) >= 8 and digits in out_digits:
-            out = PHONE_RE.sub(mask_phone_display(customer_phone), out)
-            out = out.replace(customer_phone, mask_phone_display(customer_phone))
+            stashed, placeholders = _stash_protected_refs(out)
+            masked_disp = mask_phone_display(customer_phone)
+            stashed = PHONE_RE.sub(masked_disp, stashed)
+            stashed = stashed.replace(customer_phone, masked_disp)
+            out = _restore_protected_refs(stashed, placeholders)
             flags.append("PHONE_LEAK_BLOCKED")
 
-    if PHONE_RE.search(out):
-        out = PHONE_RE.sub("[phone masked]", out)
+    if _has_phone_outside_refs(out):
+        out = _sub_phones_preserving_refs(out, "[phone masked]")
         flags.append("PHONE_PATTERN_SCRUBBED")
 
     if contains_forbidden_promise(out):

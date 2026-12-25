@@ -196,7 +196,21 @@ def main() -> int:
     # Baseline non-eval metrics before eval flows
     st_m0, body_m0, _ = http_req("GET", f"{live_url}/api/ops/metrics", timeout=20.0)
     assert st_m0 == 200
-    m0_total = json.loads(body_m0)["total_contacted"]
+    m0_json = json.loads(body_m0)
+    m0_total = m0_json["total_contacted"]
+    ops_token = os.getenv("OPS_ADMIN_TOKEN", "").strip()
+    m0_eval_fallback: int | None = None
+    if ops_token:
+        st_e0, body_e0, _ = http_req(
+            "GET",
+            f"{live_url}/api/ops/metrics?include_eval=true",
+            headers={"X-Ops-Admin-Token": ops_token},
+            timeout=20.0,
+        )
+        assert st_e0 == 200, f"Authorized metrics?include_eval=true failed: HTTP {st_e0}"
+        m0_eval_fallback = int(json.loads(body_e0).get("tier0_fallback_count", 0))
+    else:
+        m0_eval_fallback = int(m0_json.get("tier0_fallback_count", 0))
 
     # 6. Full ephemeral-tenant live eval matrix (a through g)
     api_key, ndrs = mint_ephemeral_tenant(target_count=200)
@@ -343,13 +357,11 @@ def main() -> int:
     sh_d = get_tms_shipment(api_key_cd, awb_d)
     link = sh_d.get("payment_link") or ""
     assert sh_d.get("payment_mode") == "PREPAID_PENDING", f"Scenario (d) mode mismatch: {sh_d.get('payment_mode')}"
-    if link:
-        if link not in r_d:
-            print(f"  eval (d) note: TMS link={link} reply={r_d[:200]}")
-            assert "payment link" in r_d.lower() or "ops" in r_d.lower() or "confirm" in r_d.lower(), (
-                f"Scenario (d) neither echoed link nor reported missing-link reconciliation: link={link} reply={r_d[:200]}"
-            )
-    print(f"  eval (d) prepaid ({awb_d}): OK mode={sh_d.get('payment_mode')} link_echo={bool(link and link in r_d)}")
+    link_echo = bool(link and link in r_d)
+    assert link_echo, (
+        f"Scenario (d) failed verbatim payment_link echo: link={link!r} reply={r_d[:240]!r}"
+    )
+    print(f"  eval (d) prepaid ({awb_d}): OK mode={sh_d.get('payment_mode')} link_echo={link_echo}")
 
     # Tenant 3 for (e)-(g)
     api_key2, ndrs2 = mint_ephemeral_tenant(target_count=20)
@@ -405,12 +417,30 @@ def main() -> int:
     assert len(r_g2) == 0, f"Scenario (g) expected 0 reminders on 2nd silence, got {len(r_g2)}: {r_g2}"
     print(f"  eval (g) no-reply cap ({awb_g}): OK 1st=1 reminder, 2nd=0 reminders")
 
-    # 7. Confirm default /api/ops/metrics excludes eval rows
+    # 7. Confirm default /api/ops/metrics excludes eval rows and check tier0_fallback_count delta
     st_m1, body_m1, _ = http_req("GET", f"{live_url}/api/ops/metrics", timeout=20.0)
     assert st_m1 == 200
-    m1_total = json.loads(body_m1)["total_contacted"]
+    m1_json = json.loads(body_m1)
+    m1_total = m1_json["total_contacted"]
     assert m1_total == m0_total, f"Eval rows leaked into default /api/ops/metrics: before={m0_total} after={m1_total}"
-    print(f"  metrics eval isolation: OK (total_contacted={m1_total} unchanged)")
+    if ops_token:
+        st_e1, body_e1, _ = http_req(
+            "GET",
+            f"{live_url}/api/ops/metrics?include_eval=true",
+            headers={"X-Ops-Admin-Token": ops_token},
+            timeout=20.0,
+        )
+        assert st_e1 == 200, f"Authorized post-eval metrics?include_eval=true failed: HTTP {st_e1}"
+        m1_eval_fallback = int(json.loads(body_e1).get("tier0_fallback_count", 0))
+        scope = "include_eval=true"
+    else:
+        m1_eval_fallback = int(m1_json.get("tier0_fallback_count", 0))
+        scope = "default_scope"
+    fb_delta = m1_eval_fallback - m0_eval_fallback
+    print(
+        f"  metrics eval isolation: OK (total_contacted={m1_total} unchanged, "
+        f"tier0_fallback_count delta={fb_delta} [{m0_eval_fallback}->{m1_eval_fallback}, {scope}])"
+    )
 
     print("SMOKE_LIVE_URL: ALL CHECKS PASSED")
     return 0

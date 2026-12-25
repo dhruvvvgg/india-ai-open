@@ -313,3 +313,23 @@ def test_idempotent_non_responder_voice_enqueue_and_tts_audio(
     assert aud.headers["content-type"].startswith("audio/")
     assert len(aud.content) > 100
     assert aud.content[:4] == b"RIFF"
+
+
+@pytest.mark.parametrize("awb", ["DLV6123000001", "DLV7999100002", "DLV9000100003"])
+def test_dlv_awbs_never_masked_in_replies_or_payment_links(awb: str) -> None:
+    from app.pii import PIIVault, enforce_output_safety, redact_for_log
+
+    link = f"https://pay.dellivery.example/{awb}"
+    reply = f"Prepaid switch confirmed for {awb}. Complete payment here: {link}"
+
+    sanitized, flags = enforce_output_safety(reply, "en", customer_phone="9876543210")
+    assert sanitized == reply, f"Outbound reply altered {awb}: {sanitized}"
+    assert flags == [], f"Unexpected safety flags for {awb}: {flags}"
+
+    vault = PIIVault()
+    assert vault.mask(reply) == reply
+
+    redacted = redact_for_log(f"GET /v1/shipments/{awb} {link}")
+    assert awb in redacted and link in redacted
+    assert "[PHONE_REDACTED]" not in redacted
+
