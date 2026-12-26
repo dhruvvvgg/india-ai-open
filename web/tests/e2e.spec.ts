@@ -140,9 +140,32 @@ test.describe("Dellivery NDR Rescue Console E2E", () => {
     const openCount = await queueButtons.count();
     expect(resolvedCount + openCount).toBeLessThanOrEqual(allCount);
     await statusSelect.selectOption("all");
-    await page.waitForTimeout(300);
-    await expect(queueButtons.first()).toBeVisible({ timeout: 10000 });
-    await queueButtons.first().click();
+    // Verify matched split-pane bottom alignment on desktop
+    if (test.info().project.name === "desktop") {
+      const leftBox = await page.locator("[data-testid='tower-left-pane']").boundingBox();
+      const rightBox = await page.locator("[data-testid='tower-right-pane']").boundingBox();
+      expect(leftBox).not.toBeNull();
+      expect(rightBox).not.toBeNull();
+      if (leftBox && rightBox) {
+        expect(Math.abs((leftBox.y + leftBox.height) - (rightBox.y + rightBox.height))).toBeLessThanOrEqual(4);
+      }
+    }
+
+    // Spawn a fresh isolated conversation for human-takeover reply so DEMO/FIXTURE threads stay clean
+    const spawnRes = await page.request.post("/api/chat/spawn", {
+      data: { reason_code: "CUSTOMER_NOT_REACHABLE", language: "en", city: "Bengaluru" },
+    });
+    expect(spawnRes.ok()).toBeTruthy();
+    const spawnJson = (await spawnRes.json()) as { awb?: string };
+    await page.goto("/", { waitUntil: "networkidle" });
+    if (spawnJson.awb) {
+      const spawnedItem = page.locator(`[data-testid='queue-item-${spawnJson.awb}']`);
+      await expect(spawnedItem).toBeVisible({ timeout: 10000 });
+      await spawnedItem.click();
+    } else {
+      await expect(queueButtons.first()).toBeVisible({ timeout: 10000 });
+      await queueButtons.first().click();
+    }
 
     // Real PII masked vs unmasked phone text assertion
     const phoneEl = page.locator("[data-testid='detail-customer-phone']");
@@ -173,7 +196,7 @@ test.describe("Dellivery NDR Rescue Console E2E", () => {
       await expect(page.locator("[data-testid='pii-unmask-popover']")).toBeHidden();
     }
 
-    // Human takeover flow
+    // Human takeover flow on isolated spawned thread
     const takeoverBtn = page.locator("[data-testid='takeover-button']");
     const wasTakenOver = (await takeoverBtn.textContent())?.includes("Resume Bot");
     if (!wasTakenOver) {

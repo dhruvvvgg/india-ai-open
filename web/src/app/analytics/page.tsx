@@ -324,13 +324,13 @@ export default function AnalyticsPage() {
             </div>
 
             {/* Language & Action breakdown bars */}
-            <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-              <div className="rounded-md border border-border bg-canvas p-3">
+            <div className="grid grid-cols-1 items-stretch gap-4 lg:grid-cols-2">
+              <div className="flex h-full flex-col rounded-control border border-border bg-canvas p-3">
                 <h3 className="mb-2.5 text-xs font-semibold text-ink">Accuracy by Language</h3>
                 {langEntries.length === 0 ? (
                   <p className="text-xs text-ink-subtle">No per-language breakdown in report.</p>
                 ) : (
-                  <div className="flex flex-col gap-2.5">
+                  <div className="flex flex-1 flex-col justify-between gap-2.5">
                     {langEntries.map(([lang, stats]) => {
                       const pct = extractPct(stats);
                       return (
@@ -343,7 +343,7 @@ export default function AnalyticsPage() {
                           </div>
                           <div className="h-2 w-full overflow-hidden rounded-full bg-surface-subtle">
                             <div
-                              className="h-full rounded-full bg-accent transition-all"
+                              className="h-full rounded-full bg-accent transition-[width] duration-300"
                               style={{ width: `${Math.min(100, Math.max(0, pct))}%` }}
                             />
                           </div>
@@ -354,12 +354,12 @@ export default function AnalyticsPage() {
                 )}
               </div>
 
-              <div className="rounded-md border border-border bg-canvas p-3">
+              <div className="flex h-full flex-col rounded-control border border-border bg-canvas p-3">
                 <h3 className="mb-2.5 text-xs font-semibold text-ink">Accuracy by Action / Outcome</h3>
                 {actionEntries.length === 0 ? (
                   <p className="text-xs text-ink-subtle">No per-action breakdown in report.</p>
                 ) : (
-                  <div className="flex flex-col gap-2.5">
+                  <div className="flex flex-1 flex-col justify-between gap-2.5">
                     {actionEntries.map(([action, stats]) => {
                       const pct = extractPct(stats);
                       return (
@@ -374,7 +374,7 @@ export default function AnalyticsPage() {
                           </div>
                           <div className="h-2 w-full overflow-hidden rounded-full bg-surface-subtle">
                             <div
-                              className="h-full rounded-full bg-emerald-600 transition-all"
+                              className="h-full rounded-full bg-emerald-600 transition-[width] duration-300"
                               style={{ width: `${Math.min(100, Math.max(0, pct))}%` }}
                             />
                           </div>
@@ -708,7 +708,7 @@ export default function AnalyticsPage() {
             </div>
             <div className="h-2 w-full overflow-hidden rounded-full bg-surface-subtle">
               <div
-                className={`h-full transition-all ${budget?.tripped ? "bg-red-600" : "bg-accent"}`}
+                className={`h-full transition-[width] duration-300 ${budget?.tripped ? "bg-red-600" : "bg-accent"}`}
                 style={{ width: `${Math.min(100, Math.max(2, budget?.pct_used ?? 0))}%` }}
               />
             </div>

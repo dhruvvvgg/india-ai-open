@@ -37,8 +37,8 @@
   --scenario: #a04a00;
   --risk: #d70015;
   --focus: #0071e3;
-  --card-ring: rgba(0, 0, 0, 0.08);
-  --card-shadow: rgba(0, 0, 0, 0.05);
+  --card-ring: oklch(0 0 0 / 0.06);
+  --card-shadow: oklch(0 0 0 / 0.04);
   --scroll-thumb: rgba(29, 29, 31, 0.22);
   --scroll-thumb-hover: rgba(29, 29, 31, 0.36);
 
@@ -81,8 +81,8 @@
   --scenario: #ff9f0a;
   --risk: #ff453a;
   --focus: #409cff;
-  --card-ring: rgba(255, 255, 255, 0.06);
-  --card-shadow: transparent;
+  --card-ring: oklch(1 0 0 / 0.08);
+  --card-shadow: oklch(0 0 0 / 0.32);
   --scroll-thumb: rgba(245, 245, 247, 0.24);
   --scroll-thumb-hover: rgba(245, 245, 247, 0.38);
 
@@ -140,28 +140,28 @@ body {
   .control-card {
     background-color: var(--surface);
     border-radius: 12px;
-    box-shadow: 0 0 0 1px var(--card-ring), 0 1px 2px var(--card-shadow);
+    box-shadow: 0 0 0 1px var(--card-ring), 0 1px 3px var(--card-shadow);
     border: 1px solid var(--rule);
   }
   .control-btn {
-    @apply inline-flex shrink-0 items-center justify-center gap-1.5 rounded-control border border-border-strong bg-control px-3 py-1.5 text-xs font-medium text-ink whitespace-nowrap transition-colors hover:bg-fill-3 active:bg-fill-2 disabled:cursor-not-allowed disabled:opacity-45;
+    @apply inline-flex shrink-0 items-center justify-center gap-1.5 rounded-control border border-border-strong bg-control px-3 py-1.5 text-xs font-medium text-ink whitespace-nowrap transition-[color,background-color,border-color,transform] duration-150 hover:bg-fill-3 active:scale-[0.96] active:bg-fill-2 disabled:cursor-not-allowed disabled:opacity-45 disabled:active:scale-100;
   }
   .control-btn-primary {
     background-color: var(--accent);
     color: var(--on-accent);
-    @apply inline-flex shrink-0 items-center justify-center gap-1.5 rounded-control px-3 py-1.5 text-xs font-medium whitespace-nowrap transition-colors disabled:cursor-not-allowed disabled:opacity-45;
+    @apply inline-flex shrink-0 items-center justify-center gap-1.5 rounded-control px-3 py-1.5 text-xs font-medium whitespace-nowrap transition-[color,background-color,transform] duration-150 active:scale-[0.96] disabled:cursor-not-allowed disabled:opacity-45 disabled:active:scale-100;
   }
   .control-btn-primary:hover:not(:disabled) {
     background-color: var(--accent-hover);
   }
   .control-input {
-    @apply w-full rounded-control border border-border-strong bg-control px-2.5 py-1.5 text-xs text-ink placeholder:text-ink-subtle focus:border-focus focus:outline-none;
+    @apply w-full rounded-control border border-border-strong bg-control px-2.5 py-1.5 text-xs text-ink placeholder:text-ink-subtle transition-[border-color,box-shadow] duration-150 focus:border-focus focus:outline-none;
   }
   .control-input:focus {
     box-shadow: 0 0 0 3px color-mix(in srgb, var(--focus) 22%, transparent);
   }
   .control-select {
-    @apply rounded-control border border-border-strong bg-control px-2.5 py-1.5 text-xs text-ink focus:border-focus focus:outline-none;
+    @apply rounded-control border border-border-strong bg-control px-2.5 py-1.5 text-xs text-ink transition-[border-color,box-shadow] duration-150 focus:border-focus focus:outline-none;
   }
   .control-select:focus {
     box-shadow: 0 0 0 3px color-mix(in srgb, var(--focus) 22%, transparent);

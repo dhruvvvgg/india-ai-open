@@ -549,6 +549,42 @@ def get_voice_audio(
     )
 
 
+class VoiceTTSRequest(BaseModel):
+    text: str
+    language: str | None = "en"
+
+
+@router.post("/tts")
+def synthesize_tts_text(
+    body: VoiceTTSRequest,
+) -> Response:
+    """Synthesize spoken audio for a short IVR reply (max 500 chars) using the cached TTS pipeline."""
+    from .pii import enforce_output_safety, redact_for_log
+    from .voice import synthesize_voice_audio
+
+    raw = (body.text or "").strip()
+    if not raw:
+        raise HTTPException(status_code=400, detail="Text is required")
+    if len(raw) > 500:
+        raise HTTPException(status_code=422, detail="Text exceeds 500 character limit")
+
+    lang = (body.language or "en").strip().lower()
+    if lang not in ("en", "hinglish", "hi", "ta"):
+        lang = "en"
+
+    safe_text, _blocked = enforce_output_safety(raw, lang)
+    safe_text = redact_for_log(safe_text)
+    audio_bytes, media_type, source = synthesize_voice_audio(safe_text, lang, load_settings())
+    return Response(
+        content=audio_bytes,
+        media_type=media_type,
+        headers={
+            "X-TTS-Source": source,
+            "Cache-Control": "public, max-age=3600",
+        },
+    )
+
+
 @router.get("/calls/{call_id}")
 def get_voice_call(
     call_id: str,
@@ -558,3 +594,4 @@ def get_voice_call(
     if call is None:
         raise HTTPException(status_code=404, detail="Voice call not found")
     return _serialize_voice_call(call)
+

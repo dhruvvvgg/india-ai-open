@@ -384,13 +384,26 @@ _MONTH_EXPANSIONS: tuple[tuple[str, str], ...] = (
 )
 
 
+TTS_PRIMARY_MODEL = "gpt-4o-mini-tts"
+TTS_PRIMARY_VOICE = "coral"
+TTS_INSTRUCTIONS = (
+    "Speak in a warm, clear, natural Indian customer support tone at a steady pace."
+)
+TTS_FALLBACK_MODEL = "tts-1"
+TTS_FALLBACK_VOICE = "alloy"
+
+
 def expand_spoken_months(text: str) -> str:
-    """Expand short month/weekday abbreviations so TTS pronounces '28 Dec' as '28 December'."""
+    """Expand short month/weekday abbreviations and currency codes for natural TTS pronunciation."""
     import re
 
     out = text or ""
     for pat, full in _MONTH_EXPANSIONS:
         out = re.sub(pat, full, out)
+    # Expand currency markers like "INR 399", "Rs. 399", "₹399" -> "399 rupees"
+    out = re.sub(r"\b(?:INR|Rs\.?)\s*([0-9]+(?:\.[0-9]+)?)\b", r"\1 rupees", out, flags=re.IGNORECASE)
+    out = re.sub(r"₹\s*([0-9]+(?:\.[0-9]+)?)", r"\1 rupees", out)
+    out = re.sub(r"\s+", " ", out).strip()
     return out
 
 
@@ -400,41 +413,69 @@ def synthesize_voice_audio(
     settings: Settings | None = None,
     transport: httpx.BaseTransport | None = None,
 ) -> tuple[bytes, str, str]:
-    """Return (audio_bytes, media_type, source) using cached OpenAI TTS or offline WAV fallback."""
+    """Return (audio_bytes, media_type, source) using cached gpt-4o-mini-tts -> tts-1 -> WAV fallback."""
     import hashlib
 
     cfg = settings or load_settings()
     clean = expand_spoken_months((text or "").strip())[:1200]
-    cache_key = hashlib.sha256(f"{language}:{clean}".encode("utf-8")).hexdigest()
-    if cache_key in _TTS_CACHE:
-        data, media_type = _TTS_CACHE[cache_key]
-        return data, media_type, "cache"
+    norm_lang = (language or "en").strip().lower()
+
+    primary_cache_key = hashlib.sha256(
+        f"{TTS_PRIMARY_MODEL}:{TTS_PRIMARY_VOICE}:{norm_lang}:{clean}".encode("utf-8")
+    ).hexdigest()
+    fallback_cache_key = hashlib.sha256(
+        f"{TTS_FALLBACK_MODEL}:{TTS_FALLBACK_VOICE}:{norm_lang}:{clean}".encode("utf-8")
+    ).hexdigest()
+    if primary_cache_key in _TTS_CACHE:
+        data, media_type = _TTS_CACHE[primary_cache_key]
+        return data, media_type, "openai_tts"
+    if fallback_cache_key in _TTS_CACHE:
+        data, media_type = _TTS_CACHE[fallback_cache_key]
+        return data, media_type, "openai_tts"
 
     if cfg.openai_api_key and clean:
+        attempts = (
+            (
+                primary_cache_key,
+                {
+                    "model": TTS_PRIMARY_MODEL,
+                    "voice": TTS_PRIMARY_VOICE,
+                    "input": clean,
+                    "instructions": TTS_INSTRUCTIONS,
+                    "response_format": "mp3",
+                },
+            ),
+            (
+                fallback_cache_key,
+                {
+                    "model": TTS_FALLBACK_MODEL,
+                    "voice": TTS_FALLBACK_VOICE,
+                    "input": clean,
+                    "response_format": "mp3",
+                },
+            ),
+        )
         try:
             kwargs: dict[str, Any] = {"timeout": 20.0}
             if transport is not None:
                 kwargs["transport"] = transport
             with httpx.Client(**kwargs) as client:
-                resp = client.post(
-                    "https://api.openai.com/v1/audio/speech",
-                    headers={"Authorization": f"Bearer {cfg.openai_api_key}"},
-                    json={
-                        "model": "tts-1",
-                        "voice": "alloy",
-                        "input": clean,
-                        "response_format": "mp3",
-                    },
-                )
-                if resp.status_code == 200 and len(resp.content) > 128:
-                    if len(_TTS_CACHE) >= _TTS_CACHE_MAX:
-                        _TTS_CACHE.pop(next(iter(_TTS_CACHE)))
-                    _TTS_CACHE[cache_key] = (resp.content, "audio/mpeg")
-                    return resp.content, "audio/mpeg", "openai_tts"
+                for cache_key, payload in attempts:
+                    try:
+                        resp = client.post(
+                            "https://api.openai.com/v1/audio/speech",
+                            headers={"Authorization": f"Bearer {cfg.openai_api_key}"},
+                            json=payload,
+                        )
+                        if resp.status_code == 200 and len(resp.content) > 128:
+                            if len(_TTS_CACHE) >= _TTS_CACHE_MAX:
+                                _TTS_CACHE.pop(next(iter(_TTS_CACHE)))
+                            _TTS_CACHE[cache_key] = (resp.content, "audio/mpeg")
+                            return resp.content, "audio/mpeg", "openai_tts"
+                    except Exception:
+                        continue
         except Exception:
             pass
 
     wav_bytes = synthesize_wav_tone_fallback()
     return wav_bytes, "audio/wav", "wav_fallback"
-
-

@@ -110,18 +110,24 @@ export function VoiceCallModal({
   const [outcome, setOutcome] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [isPlaying, setIsPlaying] = useState(false);
+  const [audioStatus, setAudioStatus] = useState<"idle" | "loading" | "speaking">("idle");
   const [audioSourceLabel, setAudioSourceLabel] = useState<"server" | "browser" | "unavailable">("server");
+  const [activeAudioUrl, setActiveAudioUrl] = useState<string>("");
   const [inputText, setInputText] = useState("");
   const [sending, setSending] = useState(false);
   const [listening, setListening] = useState(false);
   const recognitionRef = useRef<SpeechRecognitionInstance | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const blobUrlRef = useRef<string | null>(null);
+  const ttsAbortRef = useRef<AbortController | null>(null);
   const startedRef = useRef(false);
 
   const serverAudioUrl = useMemo(() => {
     if (!conversationId) return "";
     return `/api/voice/audio/${encodeURIComponent(conversationId)}?language=${encodeURIComponent(callLang)}`;
   }, [conversationId, callLang]);
+
+  const effectiveAudioSrc = activeAudioUrl || serverAudioUrl;
 
   const fallbackDateInfo = useMemo(() => getNextValidISTDateInfo(), []);
   const rawDateLabel = nextDateLabel || fallbackDateInfo.label;
@@ -143,6 +149,10 @@ export function VoiceCallModal({
   }, [language]);
 
   const stopAllAudio = useCallback(() => {
+    if (ttsAbortRef.current) {
+      ttsAbortRef.current.abort();
+      ttsAbortRef.current = null;
+    }
     const audio = audioRef.current;
     if (audio) {
       try {
@@ -168,12 +178,14 @@ export function VoiceCallModal({
       setListening(false);
     }
     setIsPlaying(false);
+    setAudioStatus("idle");
   }, []);
 
   const playBrowserFallback = useCallback(
     (text: string, lang: string) => {
       if (!text || typeof window === "undefined" || !("speechSynthesis" in window)) {
         setAudioSourceLabel("unavailable");
+        setAudioStatus("idle");
         setIsPlaying(false);
         return;
       }
@@ -182,13 +194,21 @@ export function VoiceCallModal({
         const utter = new SpeechSynthesisUtterance(text);
         utter.lang = SPEECH_LANG_MAP[lang] || "en-IN";
         utter.rate = 0.96;
-        utter.onend = () => setIsPlaying(false);
-        utter.onerror = () => setIsPlaying(false);
+        utter.onend = () => {
+          setIsPlaying(false);
+          setAudioStatus("idle");
+        };
+        utter.onerror = () => {
+          setIsPlaying(false);
+          setAudioStatus("idle");
+        };
         setAudioSourceLabel("browser");
+        setAudioStatus("speaking");
         setIsPlaying(true);
         window.speechSynthesis.speak(utter);
       } catch {
         setAudioSourceLabel("unavailable");
+        setAudioStatus("idle");
         setIsPlaying(false);
       }
     },
@@ -206,7 +226,7 @@ export function VoiceCallModal({
         }
       }
       const audio = audioRef.current;
-      if (!audio || !serverAudioUrl) {
+      if (!audio || !effectiveAudioSrc) {
         if (fallbackText) playBrowserFallback(fallbackText, fallbackLang || callLang);
         return;
       }
@@ -215,6 +235,7 @@ export function VoiceCallModal({
           audio.currentTime = 0;
         }
         setAudioSourceLabel("server");
+        setAudioStatus("speaking");
         await audio.play();
         setIsPlaying(true);
       } catch {
@@ -222,11 +243,62 @@ export function VoiceCallModal({
         if (textToSpeak) {
           playBrowserFallback(textToSpeak, fallbackLang || callLang);
         } else {
+          setAudioStatus("idle");
           setIsPlaying(false);
         }
       }
     },
-    [callLang, playBrowserFallback, serverAudioUrl, spokenScript]
+    [callLang, effectiveAudioSrc, playBrowserFallback, spokenScript]
+  );
+
+  const playReplyViaTTS = useCallback(
+    async (replyText: string, lang: string) => {
+      const clean = (replyText || "").trim().slice(0, 500);
+      if (!clean) return;
+      stopAllAudio();
+      const ctrl = new AbortController();
+      ttsAbortRef.current = ctrl;
+      setAudioSourceLabel("server");
+      setAudioStatus("loading");
+      try {
+        const resp = await fetch("/api/voice/tts", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ text: clean, language: lang || "en" }),
+          signal: ctrl.signal,
+        });
+        if (!resp.ok) {
+          throw new Error(`TTS HTTP ${resp.status}`);
+        }
+        const blob = await resp.blob();
+        if (ctrl.signal.aborted) return;
+        const nextUrl = URL.createObjectURL(blob);
+        if (blobUrlRef.current) {
+          URL.revokeObjectURL(blobUrlRef.current);
+        }
+        blobUrlRef.current = nextUrl;
+        setActiveAudioUrl(nextUrl);
+        const audio = audioRef.current;
+        if (audio) {
+          audio.src = nextUrl;
+          audio.load();
+          setAudioStatus("speaking");
+          await audio.play();
+          setIsPlaying(true);
+        } else {
+          setAudioStatus("idle");
+        }
+      } catch (err) {
+        if (err instanceof DOMException && err.name === "AbortError") return;
+        if (ctrl.signal.aborted) return;
+        playBrowserFallback(clean, lang);
+      } finally {
+        if (ttsAbortRef.current === ctrl) {
+          ttsAbortRef.current = null;
+        }
+      }
+    },
+    [playBrowserFallback, stopAllAudio]
   );
 
   const togglePlayPause = useCallback(() => {
@@ -244,6 +316,11 @@ export function VoiceCallModal({
 
   const initiateCall = useCallback(async () => {
     stopAllAudio();
+    if (blobUrlRef.current) {
+      URL.revokeObjectURL(blobUrlRef.current);
+      blobUrlRef.current = null;
+    }
+    setActiveAudioUrl("");
     setCallState("ringing");
     setErrorMsg(null);
     setTmsAction(null);
@@ -296,12 +373,17 @@ export function VoiceCallModal({
   useEffect(() => {
     return () => {
       stopAllAudio();
+      if (blobUrlRef.current) {
+        URL.revokeObjectURL(blobUrlRef.current);
+        blobUrlRef.current = null;
+      }
     };
   }, [stopAllAudio]);
 
   // Stop audio if switching to a different conversation while modal stays mounted.
   useEffect(() => {
     stopAllAudio();
+    setActiveAudioUrl("");
   }, [conversationId, stopAllAudio]);
 
   const sendTurn = async (payload: { dtmf?: string; text?: string }) => {
@@ -325,6 +407,7 @@ export function VoiceCallModal({
       }
       if (replyText) {
         setSpokenScript(replyText);
+        void playReplyViaTTS(replyText, String(res.language || callLang));
       }
       if (res.tms_action) {
         setTmsAction(res.tms_action as Record<string, unknown> | string);
@@ -473,12 +556,16 @@ export function VoiceCallModal({
               <span className="rounded-control border border-rule bg-surface px-2 py-0.5 font-mono text-[11px] font-medium text-ink">
                 {LANGUAGE_LABELS[callLang] || callLang}
               </span>
-              <span className="font-mono text-[10px] text-ink-subtle">
-                {audioSourceLabel === "server"
-                  ? "Server TTS audio"
-                  : audioSourceLabel === "browser"
-                    ? "Browser voice fallback"
-                    : "Audio unavailable"}
+              <span className="font-mono text-[10px] text-ink-subtle" data-testid="voice-audio-status">
+                {audioStatus === "loading"
+                  ? "Loading audio..."
+                  : audioStatus === "speaking" || isPlaying
+                    ? "Speaking..."
+                    : audioSourceLabel === "server"
+                      ? "Server TTS audio"
+                      : audioSourceLabel === "browser"
+                        ? "Browser voice fallback"
+                        : "Audio unavailable"}
               </span>
             </div>
 
@@ -487,12 +574,22 @@ export function VoiceCallModal({
                 ref={audioRef}
                 preload="metadata"
                 data-testid="voice-server-audio"
-                src={serverAudioUrl}
-                onPlay={() => setIsPlaying(true)}
-                onPause={() => setIsPlaying(false)}
-                onEnded={() => setIsPlaying(false)}
+                src={effectiveAudioSrc}
+                onPlay={() => {
+                  setIsPlaying(true);
+                  setAudioStatus("speaking");
+                }}
+                onPause={() => {
+                  setIsPlaying(false);
+                  setAudioStatus("idle");
+                }}
+                onEnded={() => {
+                  setIsPlaying(false);
+                  setAudioStatus("idle");
+                }}
                 onError={() => {
                   setIsPlaying(false);
+                  setAudioStatus("idle");
                   if (spokenScript) {
                     setAudioSourceLabel("browser");
                   }

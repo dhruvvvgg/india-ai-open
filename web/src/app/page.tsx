@@ -580,7 +580,7 @@ export default function ControlTowerPage() {
           </div>
           <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-surface-subtle">
             <div
-              className={`h-full transition-all ${
+              className={`h-full transition-[width] duration-300 ${
                 metrics?.budget.tripped
                   ? "bg-red-600"
                   : budgetPct > 75
@@ -590,17 +590,20 @@ export default function ControlTowerPage() {
               style={{ width: `${Math.max(2, budgetPct)}%` }}
             />
           </div>
-          <div className="mt-0.5 text-[10px] text-ink-subtle">
+          <div className="mt-0.5 text-[10px] text-ink-subtle tabular-nums">
             {metrics ? `${metrics.tier0_fallback_count ?? metrics.budget.tier0_fallback_count ?? 0} fallbacks | ${formatINR(metrics.cost.cost_per_rescued_inr, 2)}/act` : ""}
           </div>
         </div>
       </section>
 
       {/* Main split workspace */}
-      <div className="grid grid-cols-1 gap-3 lg:grid-cols-12">
+      <div className="grid grid-cols-1 gap-3 lg:h-[calc(100dvh-230px)] lg:min-h-[540px] lg:grid-cols-12 lg:items-stretch">
         {/* Left NDR Queue */}
-        <section className="control-card flex flex-col lg:col-span-5 xl:col-span-4">
-          <div className="border-b border-border p-3">
+        <section
+          data-testid="tower-left-pane"
+          className="control-card flex min-h-0 flex-col overflow-hidden lg:col-span-5 lg:h-full xl:col-span-4"
+        >
+          <div className="shrink-0 border-b border-border p-3">
             <div className="relative">
               <MagnifyingGlass
                 size={14}
@@ -725,7 +728,7 @@ export default function ControlTowerPage() {
             </div>
           </div>
 
-          <div className="ops-scroll max-h-[580px] divide-y divide-border overflow-y-auto">
+          <div className="ops-scroll min-h-0 flex-1 divide-y divide-border overflow-y-auto">
             {loadingList ? (
               <div className="p-6 text-center text-xs text-ink-subtle">Loading NDR queue...</div>
             ) : visibleConversations.length === 0 ? (
@@ -770,7 +773,7 @@ export default function ControlTowerPage() {
                           <AttemptBadge attemptNo={item.attempt_no} />
                           <LanguageBadge language={item.language} />
                         </div>
-                        <div className="mt-0.5 truncate text-[11px] text-ink-muted">
+                        <div className="mt-0.5 truncate text-[11px] text-ink-muted tabular-nums">
                           {item.brand} / {item.city || "India"} / {formatINRWhole(item.cod_amount)}
                         </div>
                       </div>
@@ -812,11 +815,14 @@ export default function ControlTowerPage() {
         </section>
 
         {/* Right Detail Panel */}
-        <section className="control-card flex min-h-[600px] flex-col lg:col-span-7 xl:col-span-8">
+        <section
+          data-testid="tower-right-pane"
+          className="control-card flex min-h-[540px] flex-col overflow-hidden lg:col-span-7 lg:h-full lg:min-h-0 xl:col-span-8"
+        >
           {!selectedId || (!detail && !loadingDetail) ? (
             <div className="flex flex-1 flex-col items-center justify-center p-8 text-center">
               <div className="text-sm font-medium text-ink">Select an NDR case</div>
-              <p className="mt-1 max-w-sm text-xs text-ink-subtle">
+              <p className="mt-1 max-w-sm text-pretty text-xs text-ink-subtle">
                 Inspect WhatsApp messages, merged TMS timeline events, idempotency outbox keys, or trigger human takeover and voice fallback.
               </p>
             </div>
@@ -827,7 +833,7 @@ export default function ControlTowerPage() {
           ) : detail ? (
             <>
               {/* Detail header */}
-              <div className="border-b border-border p-3.5">
+              <div className="shrink-0 border-b border-border p-3.5">
                 <div className="flex flex-wrap items-start justify-between gap-3">
                   <div>
                     <div className="flex flex-wrap items-center gap-2">
@@ -1043,20 +1049,19 @@ export default function ControlTowerPage() {
               </div>
 
               {/* Tab content */}
-              <div className="flex min-h-0 flex-1 flex-col gap-3 p-3.5">
+              <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-hidden p-3.5">
                 {activeTab === "conversation" && (
                   <>
-                    <div className="flex min-h-[360px] max-h-[540px] flex-1 flex-col overflow-hidden rounded-card border border-border">
+                    <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
                       <WhatsAppThread
                         messages={detail.messages}
-                        fallbackPaymentLink={detail.payment_link}
                         threadKey={detail.id}
                         compact
                       />
                     </div>
 
                     {!detail.taken_over && (
-                      <div className="flex flex-wrap items-center justify-between gap-2 rounded-control border border-border bg-surface-subtle px-3 py-2 text-xs text-ink-muted">
+                      <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 rounded-control border border-border bg-surface-subtle px-3 py-2 text-xs text-ink-muted">
                         <span className="inline-flex items-center gap-1.5">
                           <ShieldCheck size={14} weight="duotone" className="text-accent" />
                           <span>
@@ -1075,7 +1080,7 @@ export default function ControlTowerPage() {
                     {detail.taken_over && (
                       <div
                         data-testid="operator-panel"
-                        className="rounded-card border border-accent-border bg-accent-soft/40 p-3"
+                        className="shrink-0 rounded-card border border-accent-border bg-accent-soft/40 p-3"
                       >
                         <div className="mb-2 flex items-center justify-between text-xs font-semibold text-accent-text">
                           <span className="inline-flex items-center gap-1.5">
@@ -1205,7 +1210,7 @@ export default function ControlTowerPage() {
                 )}
 
                 {activeTab === "timeline" && (
-                  <div className="ops-scroll max-h-[480px] overflow-y-auto rounded-md border border-border bg-canvas p-3">
+                  <div className="ops-scroll min-h-0 flex-1 overflow-y-auto rounded-control border border-border bg-canvas p-3 pb-6">
                     {detail.timeline.length === 0 ? (
                       <div className="py-8 text-center text-xs text-ink-subtle">No timeline events recorded.</div>
                     ) : (

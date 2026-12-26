@@ -142,13 +142,13 @@ export default function BrandsPage() {
         </button>
       </div>
 
-      <div className="grid grid-cols-1 gap-3 lg:grid-cols-12">
+      <div className="grid grid-cols-1 gap-3 lg:h-[calc(100dvh-148px)] lg:min-h-[580px] lg:grid-cols-12 lg:items-stretch">
         {/* Left brand selector */}
-        <section className="control-card lg:col-span-4 xl:col-span-3">
-          <div className="border-b border-border px-3 py-2 text-[11px] font-semibold uppercase tracking-wider text-ink-subtle">
+        <section className="control-card flex min-h-0 flex-col overflow-hidden lg:col-span-4 lg:h-full xl:col-span-3">
+          <div className="shrink-0 border-b border-border px-3 py-2 text-[11px] font-semibold uppercase tracking-wider text-ink-subtle tabular-nums">
             Brands ({brands.length})
           </div>
-          <div className="ops-scroll max-h-[600px] divide-y divide-border overflow-y-auto">
+          <div className="ops-scroll min-h-0 flex-1 divide-y divide-border overflow-y-auto">
             {loading ? (
               <div className="p-4 text-center text-xs text-ink-subtle">Loading brands...</div>
             ) : (
@@ -170,11 +170,11 @@ export default function BrandsPage() {
                       <div className="truncate text-xs font-semibold text-ink">
                         {b.brand === "default" ? "default (Fallback)" : b.brand}
                       </div>
-                      <div className="mt-0.5 text-[10px] text-ink-subtle">
+                      <div className="mt-0.5 text-[10px] text-ink-subtle tabular-nums">
                         {b.tone.replace(/_/g, " ")} | Voice min {formatINRWhole(b.voice_min_cod_inr)}
                       </div>
                     </div>
-                    <span className="shrink-0 rounded border border-border bg-surface px-1.5 py-0.5 font-mono text-[10px] text-ink-muted">
+                    <span className="shrink-0 rounded border border-border bg-surface px-1.5 py-0.5 font-mono text-[10px] text-ink-muted tabular-nums">
                       {b.allowed_actions.length}A / {b.languages.length}L
                     </span>
                   </button>
@@ -185,15 +185,15 @@ export default function BrandsPage() {
         </section>
 
         {/* Right editor */}
-        <section className="control-card lg:col-span-8 xl:col-span-9">
+        <section className="control-card flex min-h-0 flex-col overflow-hidden lg:col-span-8 lg:h-full xl:col-span-9">
           {!draft ? (
             <div className="flex flex-col items-center justify-center p-12 text-center text-xs text-ink-subtle">
               <SlidersHorizontal size={28} className="mb-2" />
               Select a brand to edit its rescue policy.
             </div>
           ) : (
-            <div className="flex flex-col">
-              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border bg-surface-subtle px-4 py-3">
+            <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+              <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-border bg-surface-subtle px-4 py-3">
                 <div>
                   <h2 className="text-sm font-semibold text-ink">
                     {draft.brand === "default" ? "default (Fallback Policy)" : draft.brand}
@@ -227,7 +227,7 @@ export default function BrandsPage() {
                 </div>
               </div>
 
-              <div className="grid grid-cols-1 gap-5 p-4 md:grid-cols-2">
+              <div className="ops-scroll grid min-h-0 flex-1 grid-cols-1 content-start gap-5 overflow-y-auto p-4 md:grid-cols-2">
                 {/* Tone */}
                 <div className="flex flex-col gap-1.5">
                   <label htmlFor="brand-tone" className="text-xs font-semibold text-ink">

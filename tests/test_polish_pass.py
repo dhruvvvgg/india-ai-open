@@ -465,30 +465,85 @@ def test_trai_ist_quiet_hours_defers_proactive_cron_unless_forced(
 def test_expand_spoken_months_and_tts_payload(monkeypatch: pytest.MonkeyPatch) -> None:
     import httpx
     from app.config import load_settings
-    from app.voice import _TTS_CACHE, expand_spoken_months, synthesize_voice_audio
+    from app.voice import (
+        TTS_FALLBACK_MODEL,
+        TTS_PRIMARY_MODEL,
+        TTS_PRIMARY_VOICE,
+        _TTS_CACHE,
+        expand_spoken_months,
+        synthesize_voice_audio,
+    )
 
     assert expand_spoken_months("Re-attempt on Mon 28 Dec") == "Re-attempt on Monday 28 December"
+    assert expand_spoken_months("COD INR 399 due on 28 Dec, Rs. 150 fee, ₹99") == (
+        "COD 399 rupees due on 28 December, 150 rupees fee, 99 rupees"
+    )
     assert expand_spoken_months("5 Jan, 14 Feb, 22 Mar, 9 Apr, 11 Jun, 7 Jul, 15 Aug, 3 Sep, 20 Oct, 30 Nov, 25 Dec") == (
         "5 January, 14 February, 22 March, 9 April, 11 June, 7 July, 15 August, 3 September, 20 October, 30 November, 25 December"
     )
 
-    seen_inputs: list[str] = []
+    seen_payloads: list[dict[str, object]] = []
 
     def _mock_tts(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content.decode("utf-8"))
-        seen_inputs.append(body["input"])
+        seen_payloads.append(body)
         return httpx.Response(200, content=b"ID3" + b"\x00" * 256, headers={"Content-Type": "audio/mpeg"})
 
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test-tts-months")
     _TTS_CACHE.clear()
     data, media_type, source = synthesize_voice_audio(
-        "Please expect delivery on Mon 28 Dec morning.",
+        "Please expect delivery on Mon 28 Dec morning for INR 399.",
         "en",
         settings=load_settings(),
         transport=httpx.MockTransport(_mock_tts),
     )
     assert media_type == "audio/mpeg" and source == "openai_tts" and len(data) > 128
-    assert seen_inputs == ["Please expect delivery on Monday 28 December morning."]
+    assert seen_payloads[0]["model"] == TTS_PRIMARY_MODEL
+    assert seen_payloads[0]["voice"] == TTS_PRIMARY_VOICE
+    assert "instructions" in seen_payloads[0]
+    assert seen_payloads[0]["input"] == "Please expect delivery on Monday 28 December morning for 399 rupees."
+
+    # Cache hit returns without re-calling OpenAI
+    data2, media_type2, source2 = synthesize_voice_audio(
+        "Please expect delivery on Mon 28 Dec morning for INR 399.",
+        "en",
+        settings=load_settings(),
+        transport=httpx.MockTransport(_mock_tts),
+    )
+    assert data2 == data and media_type2 == "audio/mpeg" and source2 == "openai_tts"
+    assert len(seen_payloads) == 1
+
+    # Verify fallback to tts-1 when gpt-4o-mini-tts returns 400
+    fallback_models: list[str] = []
+
+    def _mock_fallback(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        fallback_models.append(body["model"])
+        if body["model"] == TTS_PRIMARY_MODEL:
+            return httpx.Response(400, json={"error": "model unsupported"})
+        return httpx.Response(200, content=b"ID3" + b"\x01" * 256, headers={"Content-Type": "audio/mpeg"})
+
+    _TTS_CACHE.clear()
+    data3, media_type3, source3 = synthesize_voice_audio(
+        "Confirmed for Tue 29 Dec.",
+        "en",
+        settings=load_settings(),
+        transport=httpx.MockTransport(_mock_fallback),
+    )
+    assert fallback_models == [TTS_PRIMARY_MODEL, TTS_FALLBACK_MODEL]
+    assert media_type3 == "audio/mpeg" and source3 == "openai_tts" and len(data3) > 128
 
 
+def test_post_voice_tts_endpoint_and_limit(app_client: TestClient) -> None:
+    ok = app_client.post("/api/voice/tts", json={"text": "Your order for INR 399 is set for 28 Dec.", "language": "en"})
+    assert ok.status_code == 200
+    assert ok.headers["content-type"].startswith("audio/")
+    assert ok.headers.get("x-tts-source") in ("openai_tts", "wav_fallback")
+    assert len(ok.content) > 100
+
+    empty = app_client.post("/api/voice/tts", json={"text": "   ", "language": "en"})
+    assert empty.status_code == 400
+
+    too_long = app_client.post("/api/voice/tts", json={"text": "a" * 501, "language": "en"})
+    assert too_long.status_code == 422
 

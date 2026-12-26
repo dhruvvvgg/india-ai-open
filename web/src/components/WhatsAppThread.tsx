@@ -79,24 +79,8 @@ export function WhatsAppThread({
         const isSystem = role === "system";
         const isVoice = msg.channel === "voice" || role.startsWith("voice_");
 
-        const metaPaymentLink =
-          typeof msg.metadata?.payment_link === "string" ? msg.metadata.payment_link : null;
         const inlineLinks = extractPaymentLinks(msg.text || "");
-        const paymentLinks = Array.from(
-          new Set(
-            [
-              ...(metaPaymentLink ? [metaPaymentLink] : []),
-              ...inlineLinks,
-              ...(idx === messages.length - 1 &&
-              !isCustomer &&
-              fallbackPaymentLink &&
-              !metaPaymentLink &&
-              inlineLinks.length === 0
-                ? [fallbackPaymentLink]
-                : []),
-            ].filter(Boolean)
-          )
-        );
+        const paymentLinks = Array.from(new Set(inlineLinks.filter(Boolean)));
 
         const pincodeChecked =
           typeof msg.metadata?.pincode_checked === "string" ? msg.metadata.pincode_checked : null;

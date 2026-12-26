@@ -256,11 +256,11 @@ export default function ChatSimulatorPage() {
         </button>
       </div>
 
-      <div className="grid grid-cols-1 gap-3 lg:grid-cols-12">
+      <div className="grid grid-cols-1 gap-3 lg:h-[calc(100dvh-148px)] lg:min-h-[580px] lg:grid-cols-12 lg:items-stretch">
         {/* Left Sidebar: Spawn + Thread picker */}
-        <aside className="flex flex-col gap-3 lg:col-span-4 xl:col-span-3">
+        <aside className="flex min-h-0 flex-col gap-3 lg:col-span-4 lg:h-full lg:overflow-hidden xl:col-span-3">
           {/* Spawn Fresh Sandbox NDR card */}
-          <div className="control-card p-3">
+          <div className="control-card shrink-0 p-3">
             <div className="mb-2 flex items-center gap-1.5 text-xs font-semibold text-ink">
               <Sparkle size={14} weight="bold" className="text-accent-text" />
               Spawn Fresh Sandbox NDR
@@ -345,7 +345,7 @@ export default function ChatSimulatorPage() {
               </label>
             </div>
 
-            <p className="mt-2 text-[10px] leading-relaxed text-ink-subtle" data-testid="spawn-scope-note">
+            <p className="mt-2 text-pretty text-[10px] leading-relaxed text-ink-subtle" data-testid="spawn-scope-note">
               Reason code and language apply to both modes. Brand, city, and attempt selectors apply to local demo fallback only (live TMS <code className="font-mono">/v1/sandbox/ndr</code> assigns them).
             </p>
 
@@ -362,11 +362,11 @@ export default function ChatSimulatorPage() {
           </div>
 
           {/* Threads list */}
-          <div className="control-card flex flex-col">
-            <div className="border-b border-border px-3 py-2 text-[11px] font-semibold uppercase tracking-wider text-ink-subtle">
+          <div className="control-card flex min-h-0 flex-1 flex-col overflow-hidden">
+            <div className="shrink-0 border-b border-border px-3 py-2 text-[11px] font-semibold uppercase tracking-wider text-ink-subtle tabular-nums">
               Active Threads ({conversations.length})
             </div>
-            <div className="ops-scroll max-h-[420px] divide-y divide-border overflow-y-auto">
+            <div className="ops-scroll min-h-0 flex-1 divide-y divide-border overflow-y-auto">
               {loadingList ? (
                 <div className="p-4 text-center text-xs text-ink-subtle">Loading threads...</div>
               ) : conversations.length === 0 ? (
@@ -409,21 +409,24 @@ export default function ChatSimulatorPage() {
         </aside>
 
         {/* Right WhatsApp chat stage */}
-        <section className="control-card flex h-[calc(100dvh-11rem)] min-h-[540px] flex-col overflow-hidden lg:col-span-8 xl:col-span-9">
+        <section
+          data-testid="chat-right-pane"
+          className="control-card flex min-h-[520px] flex-col overflow-hidden lg:col-span-8 lg:h-full lg:min-h-0 xl:col-span-9"
+        >
           {!detail ? (
             <div className="flex flex-1 flex-col items-center justify-center gap-3 p-8 text-center">
               <ChatCircleText size={32} className="text-ink-subtle" />
               <div className="text-sm font-medium text-ink">
                 {loadingDetail ? "Loading conversation..." : "No conversation selected"}
               </div>
-              <p className="max-w-sm text-xs text-ink-subtle">
+              <p className="max-w-sm text-pretty text-xs text-ink-subtle">
                 Pick an existing NDR thread on the left or click &quot;Spawn Fresh Sandbox NDR&quot; to test a live rescue flow.
               </p>
             </div>
           ) : (
             <>
               {/* Chat Header */}
-              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border bg-surface-subtle px-4 py-3">
+              <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-border bg-surface-subtle px-4 py-3">
                 <div>
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="font-mono text-sm font-bold text-ink">{detail.awb}</span>
@@ -444,7 +447,7 @@ export default function ChatSimulatorPage() {
                     <span>/</span>
                     <span>{detail.city}</span>
                     <span>/</span>
-                    <span className="font-mono">{formatINRWhole(detail.cod_amount)} {detail.payment_mode}</span>
+                    <span className="font-mono tabular-nums">{formatINRWhole(detail.cod_amount)} {detail.payment_mode}</span>
                     {detail.courier_remark && (
                       <>
                         <span>/</span>
@@ -478,17 +481,16 @@ export default function ChatSimulatorPage() {
               </div>
 
               {/* Message thread */}
-              <div className="flex-1 overflow-hidden p-3">
-                <div className="h-[430px]">
-                  <WhatsAppThread
-                    messages={detail.messages}
-                    fallbackPaymentLink={detail.payment_link}
-                  />
-                </div>
+              <div className="flex min-h-0 flex-1 flex-col overflow-hidden p-3">
+                <WhatsAppThread
+                  messages={detail.messages}
+                  threadKey={detail.id}
+                  typing={sending && !detail.taken_over}
+                />
               </div>
 
               {/* Quick replies + composer */}
-              <div className="border-t border-border bg-surface-subtle p-3">
+              <div className="shrink-0 border-t border-border bg-surface-subtle p-3">
                 {quickReplies.length > 0 && (
                   <div className="mb-2 flex flex-wrap items-center gap-1.5">
                     <span className="mr-1 text-[10px] font-semibold uppercase tracking-wider text-ink-subtle">
