@@ -144,7 +144,7 @@ Zero em dashes. Every decision logs rationale, tradeoffs, and verification path.
   - **`UH-20` (slot-only reattempt without date):** On Turn 1 (`"सुबह वाले स्लॉट में भेज दीजिए न"`), Tier 1 had `slot="morning"` with `date_iso=None` and answered in prose without populating `pending_action`, leaving Turn 2 (`"हाँ, ठीक है"`) stranded. Fixed generically: when Tier 1 returns `intent="reattempt"` with a valid `slot` and no date, propose the next valid non-Sunday IST date with that slot via `_propose_reattempt_with_ist_guard` so the customer can explicitly confirm before any write.
 - **Integrity:** Frozen `untouched_holdout_v1_results.json` (`30/45`), `untouched_holdout_v2_results.json` (`11/15`), and `untouched_holdout_v3_results.json` (`19/20`) were NOT modified or overwritten.
 
-## D31: Final Competitive Hardening (Brand Auth, Unmask Audit, Indic/Spoken PII, STOP > Abuse, Priority Rate Limiter, TRAI Quiet Hours)
+## D31: Targeted Production Hardening (Brand Auth, Unmask Audit, Indic/Spoken PII, STOP > Abuse, Priority Rate Limiter, TRAI Quiet Hours)
 - **Date:** 2026-12-25
 - **Changes:**
   1. Auth-gated `PUT /api/ops/brands/{brand}` with fail-closed `_verify_ops_admin_token` while keeping `GET /api/ops/brands` open for judge inspection; added optional masked `Ops Admin Token` input in `web/src/app/brands/page.tsx`.

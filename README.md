@@ -1,23 +1,23 @@
 # Dellivery NDR Rescue
 
-Multilingual COD Non-Delivery Report (NDR) rescue platform with a durable TMS write-back journal, optimistic locking, tenant-scoped storage, reversible `PIIVault`, human-in-the-loop Ops Control Tower, WhatsApp-style web chat simulator, and server-side voice/TTS pipeline.
+I built Dellivery NDR Rescue to handle failed cash-on-delivery (COD) deliveries over a multilingual WhatsApp-style chat. It writes confirmed outcomes back to Dellivery's mock TMS with idempotent keys, optimistic locking, and tenant-scoped storage. It also ships a reversible `PIIVault`, an ops control tower with human takeover, and a server-side voice/TTS pipeline.
 
-**Live Demo:** https://dellivery-ndr-rescue-seven.vercel.app (Vercel `sin1` Singapore + Neon Postgres `ap-southeast-1` + live `gpt-6.2-sol` + `openai_tts`)
+Live demo: https://dellivery-ndr-rescue-seven.vercel.app (Vercel `sin1` Singapore, Neon Postgres `ap-southeast-1`, live `gpt-6.2-sol`, and `openai_tts`).
 
-[Live Demo](#live-demo) | [Two-Minute Judge Tour](#two-minute-judge-tour) | [Rubric Traceability](#rubric-traceability-matrix) | [Capability Honesty](#capability-honesty) | [Honest Eval Results](#honest-eval-results) | [AI Usage Log](#ai-usage-log) | [TMS Quirks & Rate Math](#tms-sandbox-quirks-and-rate-limit-math) | [Local Setup](#local-setup-and-verification)
+[Live demo](#live-demo) | [Two-minute judge tour](#two-minute-judge-tour) | [Rubric traceability](#rubric-traceability-matrix) | [Capability honesty](#capability-honesty) | [Honest eval results](#honest-eval-results) | [AI usage log](#ai-usage-log) | [TMS quirks & rate math](#tms-sandbox-quirks-and-rate-limit-math) | [Local setup](#local-setup-and-verification)
 
 ---
 
-## Live Demo
+## Live demo
 
-- **Ops Control Tower (`/`):** https://dellivery-ndr-rescue-seven.vercel.app/
-- **WhatsApp-Style Chat & Voice Simulator (`/chat/`):** https://dellivery-ndr-rescue-seven.vercel.app/chat/
-- **Brand Policy Configurator (`/brands/`):** https://dellivery-ndr-rescue-seven.vercel.app/brands/
-- **Eval Scorecard & Unit Economics (`/analytics/`):** https://dellivery-ndr-rescue-seven.vercel.app/analytics/
+- Ops control tower (`/`): https://dellivery-ndr-rescue-seven.vercel.app/
+- WhatsApp-style chat & voice simulator (`/chat/`): https://dellivery-ndr-rescue-seven.vercel.app/chat/
+- Brand policy configurator (`/brands/`): https://dellivery-ndr-rescue-seven.vercel.app/brands/
+- Eval scorecard & unit economics (`/analytics/`): https://dellivery-ndr-rescue-seven.vercel.app/analytics/
 
 ![Ops Control Tower](docs/assets/ops-console.png)
 
-## Capability Honesty
+## Capability honesty
 
 | Capability | Status | Evidence / Boundary |
 | --- | --- | --- |
@@ -31,20 +31,20 @@ Multilingual COD Non-Delivery Report (NDR) rescue platform with a durable TMS wr
 | Twilio PSTN outbound handset dialing | **Env-gated / Simulated** | Real Twilio REST placement, TwiML `<Gather>`, and `X-Twilio-Signature` HMAC-SHA1 are implemented and unit-tested; no live handset call is placed without Twilio credentials, so it is not claimed as a demonstrated live phone-call bonus |
 | Delivered-rescue conversion rate | **Not observed in mock TMS** | Mock TMS records `REATTEMPT_SCHEDULED`, `NDR` (address update), and `PREPAID_PENDING`; actual doorstep delivery is modeled as a scenario assumption |
 
-## Two-Minute Judge Tour
+## Two-minute judge tour
 
-1. **Open Control Tower (`/`):**
-   - Click **`FIXTURE-ADDR-01`** to inspect the malformed `56003` -> Hindi/Tamil corrected `560038` address (`status=NDR`) -> separate confirmed slot flow.
-   - Click **`FIXTURE-RITU-02`** to inspect the synthetic wrong-reschedule drill for the walkthrough role-play.
-   - Toggle **Needs Attention** to filter `attempt_no=2`, `NEEDS_RECONCILIATION`, `IN_FLIGHT`, `ESCALATED`, and `CLOSED_ABUSE` shipments.
-   - Click **Human Takeover**, send a reply (note: promises like discounts/refunds are sanitized and post-STOP replies return `409 Conflict`), then inspect the **Timeline** and **Idempotency Outbox** tabs.
-2. **Test Chat & Voice Audio (`/chat/`):** Spawn a fresh sandbox NDR, reply in English, Hinglish, Hindi Devanagari, or Tamil script, test the 1-reminder cap, then open **Outbound Voice Call** to play server-generated TTS audio (`GET /api/voice/audio/{id}`) and simulate DTMF.
-3. **Inspect Brand Policies (`/brands/`):** Browse all 10 D2C brand policies plus `default` openly (`GET /api/ops/brands`). Saving edits (`PUT /api/ops/brands/{brand}`) requires `OPS_ADMIN_TOKEN` via the masked header input.
-4. **Review Scorecard (`/analytics/`):** Inspect the live `/api/ops/eval-report` payload, frozen holdout progression, spend breaker settings, and modeled unit economics.
+1. Open the control tower (`/`).
+   - Click `FIXTURE-ADDR-01` to inspect the malformed `56003` pincode, the Hindi/Tamil corrected `560038` address (`status=NDR`), and the separate confirmed slot booking.
+   - Click `FIXTURE-RITU-02` to inspect the synthetic wrong-reschedule drill for the walkthrough role-play.
+   - Toggle Needs Attention to filter `attempt_no=2`, `NEEDS_RECONCILIATION`, `IN_FLIGHT`, `ESCALATED`, and `CLOSED_ABUSE` shipments.
+   - Click Human Takeover and send a reply. Promises such as discounts or refunds are sanitized automatically, and post-STOP replies return `409 Conflict`. Open the Timeline and Idempotency Outbox tabs to see the audit log.
+2. Open the chat and voice simulator (`/chat/`). Spawn a sandbox NDR and reply in English, Hinglish, Hindi Devanagari, or Tamil script. Trigger the 1-reminder cap, then open Outbound Voice Call to play server-generated TTS audio (`GET /api/voice/audio/{id}`) and simulate DTMF.
+3. Open brand policies (`/brands/`). Browse all 10 D2C brand policies plus `default` openly (`GET /api/ops/brands`). Saving edits (`PUT /api/ops/brands/{brand}`) requires `OPS_ADMIN_TOKEN` via the masked header input.
+4. Open analytics (`/analytics/`) to inspect the live `/api/ops/eval-report` payload, frozen holdout progression, spend breaker settings, and modeled unit economics.
 
 ![Analytics Scorecard](docs/assets/analytics.png)
 
-### Eval Hook Quick Check (`curl`)
+### Eval hook quick check (`curl`)
 
 ```bash
 # 1. Start a conversation for an open sandbox AWB
@@ -58,7 +58,7 @@ curl -sS -X POST https://dellivery-ndr-rescue-seven.vercel.app/api/eval/conversa
   -d '{"text":"Please deliver tomorrow morning"}'
 ```
 
-## Rubric Traceability Matrix
+## Rubric traceability matrix
 
 | Req | Criterion | Live Route / Artifact | Primary Source | Tests |
 | --- | --- | --- | --- | --- |
@@ -74,7 +74,7 @@ curl -sS -X POST https://dellivery-ndr-rescue-seven.vercel.app/api/eval/conversa
 | **Bonus 2** | Pincode serviceability check + 24h DB cache | `/chat/`, `/api/eval/*` | `backend/app/tms_client.py`, `backend/app/lang.py` | `tests/test_tms_client.py` (`11/11` rejections) |
 | **Bonus 3** | Native Hindi Devanagari & Tamil script replies | `/chat/`, `/api/eval/*` | `backend/app/agent.py`, `backend/app/lang.py` | `eval/run_eval.py` (`118/118`), `scripts/smoke_live_url.py` |
 
-## Honest Eval Results
+## Honest eval results
 
 ![Unseen Generalization Scorecard](docs/assets/eval-scorecard.svg)
 
@@ -87,7 +87,7 @@ curl -sS -X POST https://dellivery-ndr-rescue-seven.vercel.app/api/eval/conversa
 | Red-team audit v1 (`n=25`) | Adversarial deterministic suite | 6/25 | 25/25 | 0 |
 | Deterministic fixture replay (`n=300`) | 49 repeated pilot-pack templates (not unseen; INR 1,852,500 COD cohort) | 300/300 (100.00%, 11/11 pin, 118/118 script) | n/a | 0 |
 
-### Frozen Holdout Checksums (Verified by `scripts/audit_numbers.py`)
+### Frozen holdout checksums (verified by `scripts/audit_numbers.py`)
 
 | Dataset | Commit SHA | SHA-256 |
 | --- | --- | --- |
@@ -95,30 +95,32 @@ curl -sS -X POST https://dellivery-ndr-rescue-seven.vercel.app/api/eval/conversa
 | `eval/untouched_holdout_v2.jsonl` (`n=15`) | `5bca1a7` | `7adaf4efedcab4cfa326580d5201d22934500a62e449e8e00ef58a3eaf70bdfd` |
 | `eval/untouched_holdout_v3.jsonl` (`n=20`) | `635e69c` | `a1d5f00b9e90952f9baebdef367a74080ffec485c98a57de7f7f92bcd0b02cd1` |
 
-### What These Numbers Do Not Show
-- `300/300` replays 49 repeated templates from the pilot pack; it does not measure unseen phrasing generalization (use `v1`/`v2`/`v3` above for that).
-- Paired routing comparison on `untouched_holdout_v1` (`eval/reports/routing_comparison_v1.json`): pure Tier 0 regex scored **`16/45 (35.56%)`**, while narrow Tier 0 + `gpt-6.2-sol` scored **`38/45 (84.44%)`** (`+48.88 pp` lift; 4 of 7 remaining misses are bare-pincode turns safely paused in `AWAITING_INFO`).
-- **Scenario unit economics (USD/INR = 92.59):** **INR 1.84 to 2.07 per modeled delivery** (assumptions: INR `0.4549`/NDR channel cost, `61.0%` fixture action rate, `70%` target delivery rate, measured Tier 1/Tier 0 LLM mix, excluding desk labor and cloud infra). External Dec 2026 rate cards: Meta WhatsApp India utility INR `0.115`/msg excl. 18% GST (`0.1357` incl.), inbound INR `0.00`; Exotel outbound voice ~INR `0.80`/min. Pure Tier 0 fixture baseline: INR `0.4549`/NDR, INR `0.7457`/actioned, INR `1.0653`/delivered.
+### What these numbers do not show
 
-## AI Usage Log
+The `300/300` replay covers 49 repeated templates from the pilot pack. It does not measure how the agent handles unseen phrasing; use `v1`, `v2`, and `v3` above for that.
 
-| Where AI Helped | Where We Caught and Fixed AI Mistakes | Where We Intentionally Did Not Use AI |
-| --- | --- | --- |
-| Scaffolding FastAPI routes, SQLAlchemy models, Next.js UI, and test harnesses | Reasoning-token double-billing in `compute_llm_cost_usd` hidden by a circular test (+64% overcount on `gpt-6-luna`) | `STOP` / opt-out interception and priority over paired commands/abuse |
-| Drafting multilingual response templates and adversarial holdout utterances | `DLV8048100001` inside payment URLs rewritten to `DLV[phone masked]` by loose `PHONE_RE` boundaries (fixed with strict boundaries + URL/AWB stash) | IST date math, 3-day window validation, and Sunday Dec 27 rejection |
-| Refactoring concurrency locks, outbox reconciliation, and CI automation | `UH3-17` plural opt-out (`messages band karo`) missed when regex only matched singular `message band karo`; `STOP you idiots` routed to abuse before opt-out; `Bewakoof` brand name triggered abuse | 6-digit pincode validation, `pincode_cache` TTL, and serviceability checks |
-| Running systematic audits across docs and numbers | Vercel default `iad1` region causing `~3.1s` `/api/health` latency vs Neon `ap-southeast-1` (pinned to `sin1`, cutting warm latency sub-second) | Brand `allowed_actions` policy gates, `action_seq` write serialization, `PIIVault` masking, and `enforce_output_safety` promise blocking |
+On `untouched_holdout_v1` (`eval/reports/routing_comparison_v1.json`), pure Tier 0 regex scored 16/45 (35.56%). Narrow Tier 0 paired with `gpt-6.2-sol` scored 38/45 (84.44%), a +48.88 pp lift. Four of the seven remaining misses are bare-pincode turns that stay paused in `AWAITING_INFO`.
 
-## TMS Sandbox Quirks and Rate-Limit Math
+Unit economics are scenario estimates at USD/INR = 92.59, giving INR 1.84 to 2.07 per modeled delivery. That range assumes INR `0.4549`/NDR channel cost, a `61.0%` fixture action rate, a `70%` target delivery rate, and the measured Tier 1/Tier 0 LLM mix, excluding desk labor and cloud infrastructure. External Dec 2026 rate cards put Meta WhatsApp India utility messages at INR `0.115`/msg excl. 18% GST (`0.1357` incl.), inbound at INR `0.00`, and Exotel outbound voice near INR `0.80`/min. The pure Tier 0 fixture baseline is INR `0.4549`/NDR, INR `0.7457`/actioned, and INR `1.0653`/delivered.
 
-- Active sandbox base URL is **`https://d2fx6o52qv8n2b.cloudfront.net`** (older `d1koyi9gmfyw6w` URLs referenced in early notes are dead).
-- Rate-limit header `retry-after` arrives lowercase; `tms_client.py` parses case-insensitively and honors numeric seconds or HTTP-date.
-- `POST /v1/shipments/{awb}/address` leaves shipment `status` as `NDR` (it does not auto-schedule a reattempt slot), so the agent explicitly asks whether to book a slot separately.
-- **24 RPM priority-lane math:** The sandbox allows 30 RPM per tenant key. `DBSlidingWindowRateLimiter` caps total throughput at **24 RPM** (6 RPM safety buffer) using transaction-scoped `pg_advisory_xact_lock`, capping **`"background"`** callers (polling, cron reminders) at **16 RPM** so at least **8 RPM** stay permanently reserved for interactive customer writes and `/api/eval/*`.
-- Idempotency keys incorporate `action_seq` (`sha256(key_hash:awb:conversation_id:action_seq:action_type:canonical_json)`), so changing a date `A -> B -> A` creates distinct keys while duplicate retries of the same confirmation replay the exact same key.
-- Lost-response reconciliation checks `GET /v1/shipments/{awb}` and never fabricates a `payment_link` if neither POST nor GET returns one.
+## AI usage log
 
-## Local Setup and Verification
+I designed the architecture, state machine, TMS reliability rules, safety boundaries, and verification plan, and used AI tools selectively for speed on boilerplate and test data.
+
+- Where AI helped: I used AI to scaffold FastAPI routes, Next.js pages, and Playwright specs. It also helped draft initial multilingual regexes, test fixtures, and unseen synthetic conversation phrasings for holdout testing.
+- Where I checked and corrected it: During review and live testing, I caught reasoning-token double-billing in `compute_llm_cost_usd` that a circular test had hidden (+64% overcount on `gpt-6-luna`). Live smoke testing caught `PHONE_RE` rewriting `DLV8048100001` inside prepaid payment URLs to `DLV[phone masked]`, which I fixed with strict boundaries and URL/AWB stashing. I also fixed `UH3-17` plural Hinglish opt-out (`messages band karo`), `"STOP you idiots"` routing to abuse before opt-out, and Vercel's default `iad1` region causing `~3.1s` `/api/health` latency against Neon `ap-southeast-1` (pinned to `sin1`).
+- Where I did not use AI: Core architecture and state transitions, `STOP` opt-out enforcement, IST/Sunday date-window validation, pincode serviceability gating, brand policy enforcement, shipment-level write locking, idempotency keys, and PII masking.
+
+## TMS sandbox quirks and rate-limit math
+
+- The active sandbox base URL is `https://d2fx6o52qv8n2b.cloudfront.net`. Older `d1koyi9gmfyw6w` links from early notes are dead.
+- The `retry-after` header arrives lowercase, so `tms_client.py` parses headers case-insensitively and honors numeric seconds or HTTP-date values.
+- `POST /v1/shipments/{awb}/address` keeps shipment `status` as `NDR` and does not book a delivery slot. The agent asks whether to schedule a slot in a separate turn.
+- The sandbox allows 30 RPM per tenant key. `DBSlidingWindowRateLimiter` caps total throughput at 24 RPM with transaction-scoped `pg_advisory_xact_lock`, leaving a 6 RPM buffer. Background callers (polling and cron reminders) stop at 16 RPM so at least 8 RPM remain reserved for interactive customer writes and `/api/eval/*`.
+- Idempotency keys include `action_seq` (`sha256(key_hash:awb:conversation_id:action_seq:action_type:canonical_json)`). Changing a date `A -> B -> A` mints distinct keys, while retrying the same confirmation replays the original key.
+- Lost-response reconciliation inspects `GET /v1/shipments/{awb}` and never invents a `payment_link` if neither POST nor GET returns one.
+
+## Local setup and verification
 
 ```bash
 make setup
@@ -137,7 +139,8 @@ make verify
 
 Key env vars (see `.env.example`): `DATABASE_URL`, `DIRECT_DATABASE_URL`, `EVAL_KEY_SECRET`, `OPS_ADMIN_TOKEN`, `CRON_SECRET`, `WEBHOOK_SECRET`, `ENABLE_EVAL_HOOKS=true`, `SEED_DEMO_DATA=true`, `TMS_BASE_URL`, `TMS_API_KEY`, `OPENAI_API_KEY`, `MAX_LLM_SPEND_USD=5.00`, `USD_TO_INR=92.59`, `ENABLE_ASTRA_ESCALATION=false`.
 
-## Documentation Map
+## Documentation map
+
 - `docs/discovery.md`: M1 discovery brief (`790` words, `2/2` A4 pages, Client Decision Table, COD-at-risk breakdown).
 - `docs/CODE_MAP.md`: One-page request-to-TMS execution map for the 20-minute walkthrough.
 - `docs/SCHEMAS.md`: Verified TMS API contract, `/payment-mode` replay probe, and DB schema.
