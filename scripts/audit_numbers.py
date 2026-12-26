@@ -266,9 +266,9 @@ def check_doc_consistency(errors: list[str], eval_data: dict) -> None:
         return
     headline = f"{eval_data['passed']}/{eval_data['total']}"
     required_snippets = {
-        "README.md": [headline, "11/11", "118/118", "25/25", "149/149", "15/15", "30/45", "38/45", "11/15", "19/20", "16/45", "1,852,500", "0.115", "0.4549", "0.7457", "1.0653", "1.84 to 2.07"],
+        "README.md": [headline, "11/11", "118/118", "25/25", "151/151", "15/15", "30/45", "38/45", "11/15", "19/20", "16/45", "1,852,500", "0.115", "0.4549", "0.7457", "1.0653", "1.84 to 2.07"],
         "docs/CASE_STUDY.md": [headline, "11/11", "118/118", "25/25", "9/9", "15/15", "30/45", "1,852,500", "0.115", "0.4549", "0.7457", "1.0653"],
-        "docs/FREEZE.md": [headline, "11/11", "118/118", "25/25", "149/149", "15/15", "30/45", "38/45", "11/15", "19/20"],
+        "docs/FREEZE.md": [headline, "11/11", "118/118", "25/25", "151/151", "15/15", "30/45", "38/45", "11/15", "19/20"],
         "docs/WALKTHROUGH.md": ["/chat", "/brands", "/analytics", "25/25", "30/45", "11/15", "CODE_MAP.md"],
         "docs/CODE_MAP.md": ["lock_conversation", "PIIVault", "_claim_action_for_dispatch", "_reconcile_shipment"],
         "docs/generated/SCORECARD.md": [headline, "11/11", "118/118", "15/15", "gpt-6.2-sol", "gpt-6-luna"],

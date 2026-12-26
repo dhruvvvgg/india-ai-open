@@ -194,7 +194,7 @@ export default function BrandsPage() {
           ) : (
             <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
               <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-border bg-surface-subtle px-4 py-3">
-                <div>
+                <div className="min-w-0">
                   <h2 className="text-sm font-semibold text-ink">
                     {draft.brand === "default" ? "default (Fallback Policy)" : draft.brand}
                   </h2>
@@ -202,7 +202,7 @@ export default function BrandsPage() {
                     Changes persist in the backend database and apply immediately to subsequent turns.
                   </p>
                 </div>
-                <div className="flex flex-wrap items-center gap-2">
+                <div className="flex shrink-0 flex-nowrap items-center gap-2">
                   <input
                     id="brand-admin-token"
                     type="password"
@@ -212,14 +212,14 @@ export default function BrandsPage() {
                     placeholder="Ops Admin Token (to save)"
                     aria-label="Ops Admin Token"
                     data-testid="brand-admin-token-input"
-                    className="control-input w-48 py-1.5 text-xs font-mono"
+                    className="control-input w-44 py-1.5 font-mono text-xs sm:w-52"
                   />
                   <button
                     type="button"
                     onClick={() => void handleSave()}
                     disabled={saving}
                     data-testid="save-brand-button"
-                    className="control-btn-primary px-4 py-2"
+                    className="control-btn-primary shrink-0 px-4 py-1.5"
                   >
                     <FloppyDisk size={14} weight="bold" />
                     {saving ? "Saving..." : "Save Policy"}
@@ -227,140 +227,199 @@ export default function BrandsPage() {
                 </div>
               </div>
 
-              <div className="ops-scroll grid min-h-0 flex-1 grid-cols-1 content-start gap-5 overflow-y-auto p-4 md:grid-cols-2">
-                {/* Tone */}
-                <div className="flex flex-col gap-1.5">
-                  <label htmlFor="brand-tone" className="text-xs font-semibold text-ink">
-                    Messaging Tone
-                  </label>
-                  <select
-                    id="brand-tone"
-                    value={draft.tone}
-                    onChange={(e) => setDraft({ ...draft, tone: e.target.value })}
-                    className="control-select w-full py-2"
-                  >
-                    {TONE_OPTIONS.map((t) => (
-                      <option key={t.value} value={t.value}>
-                        {t.label}
-                      </option>
-                    ))}
-                  </select>
-                  <span className="text-[11px] text-ink-subtle">
-                    Controls greeting phrasing and closing cadence across all 4 languages.
-                  </span>
-                </div>
-
-                {/* Min COD INR */}
-                <div className="flex flex-col gap-1.5">
-                  <label htmlFor="brand-min-cod" className="text-xs font-semibold text-ink">
-                    Voice Escalation Min COD (INR)
-                  </label>
-                  <input
-                    id="brand-min-cod"
-                    type="number"
-                    min={0}
-                    step={50}
-                    value={draft.voice_min_cod_inr}
-                    onChange={(e) =>
-                      setDraft({ ...draft, voice_min_cod_inr: Math.max(0, Number(e.target.value) || 0) })
-                    }
-                    className="control-input py-2 font-mono"
-                  />
-                  <span className="text-[11px] text-ink-subtle">
-                    High-value attempt 2 shipments at or above this COD threshold queue outbound voice fallback.
-                  </span>
-                </div>
-
-                {/* Allowed Actions */}
-                <div className="flex flex-col gap-2">
-                  <div className="text-xs font-semibold text-ink">Allowed TMS Actions</div>
-                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                    {ALL_ACTIONS.map((action) => {
-                      const checked = draft.allowed_actions.includes(action);
-                      return (
-                        <label
-                          key={action}
-                          className={`flex cursor-pointer items-center gap-2 rounded-md border px-3 py-2 text-xs transition-colors ${
-                            checked
-                              ? "border-accent-border bg-accent-soft/60 text-ink"
-                              : "border-border bg-surface text-ink-muted hover:bg-surface-subtle"
-                          }`}
-                        >
-                          <input
-                            type="checkbox"
-                            checked={checked}
-                            onChange={() => toggleAction(action)}
-                            data-testid={`action-${action}`}
-                            className="h-3.5 w-3.5 rounded border-border-strong text-accent focus:ring-accent"
-                          />
-                          <span className="font-medium">{ACTION_LABELS[action] || action}</span>
-                        </label>
-                      );
-                    })}
+              <div className="ops-scroll flex min-h-0 flex-1 flex-col justify-between gap-6 overflow-y-auto p-5">
+                <div className="grid grid-cols-1 content-start gap-6 md:grid-cols-2">
+                  {/* Tone */}
+                  <div className="flex flex-col gap-1.5">
+                    <label htmlFor="brand-tone" className="text-xs font-semibold text-ink">
+                      Messaging Tone
+                    </label>
+                    <select
+                      id="brand-tone"
+                      value={draft.tone}
+                      onChange={(e) => setDraft({ ...draft, tone: e.target.value })}
+                      className="control-select w-full py-2"
+                    >
+                      {TONE_OPTIONS.map((t) => (
+                        <option key={t.value} value={t.value}>
+                          {t.label}
+                        </option>
+                      ))}
+                    </select>
+                    <span className="text-[11px] text-ink-subtle">
+                      Controls greeting phrasing and closing cadence across all 4 languages.
+                    </span>
                   </div>
-                </div>
 
-                {/* Supported Languages */}
-                <div className="flex flex-col gap-2">
-                  <div className="text-xs font-semibold text-ink">Supported Languages</div>
-                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                    {ALL_LANGUAGES.map((lang) => {
-                      const checked = draft.languages.includes(lang);
-                      return (
-                        <label
-                          key={lang}
-                          className={`flex cursor-pointer items-center gap-2 rounded-md border px-3 py-2 text-xs transition-colors ${
-                            checked
-                              ? "border-accent-border bg-accent-soft/60 text-ink"
-                              : "border-border bg-surface text-ink-muted hover:bg-surface-subtle"
-                          }`}
-                        >
-                          <input
-                            type="checkbox"
-                            checked={checked}
-                            onChange={() => toggleLanguage(lang)}
-                            data-testid={`lang-${lang}`}
-                            className="h-3.5 w-3.5 rounded border-border-strong text-accent focus:ring-accent"
-                          />
-                          <span className="font-medium">{LANGUAGE_LABELS[lang] || lang}</span>
-                        </label>
-                      );
-                    })}
-                  </div>
-                </div>
-
-                {/* Voice fallback toggle */}
-                <div className="flex items-start justify-between gap-4 rounded-md border border-border bg-surface-subtle p-3">
-                  <div>
-                    <div className="text-xs font-semibold text-ink">Voice Fallback Enabled</div>
-                    <p className="mt-0.5 text-[11px] text-ink-subtle">
-                      Allow automated outbound voice queue when WhatsApp reminder goes unanswered on attempt 2.
-                    </p>
-                  </div>
-                  <label className="relative inline-flex cursor-pointer items-center">
+                  {/* Min COD INR */}
+                  <div className="flex flex-col gap-1.5">
+                    <label htmlFor="brand-min-cod" className="text-xs font-semibold text-ink">
+                      Voice Escalation Min COD (INR)
+                    </label>
                     <input
-                      type="checkbox"
-                      checked={draft.voice_fallback_enabled}
-                      onChange={(e) => setDraft({ ...draft, voice_fallback_enabled: e.target.checked })}
-                      data-testid="voice-fallback-toggle"
-                      className="h-4 w-4 rounded border-border-strong text-accent focus:ring-accent"
+                      id="brand-min-cod"
+                      type="number"
+                      min={0}
+                      step={50}
+                      value={draft.voice_min_cod_inr}
+                      onChange={(e) =>
+                        setDraft({ ...draft, voice_min_cod_inr: Math.max(0, Number(e.target.value) || 0) })
+                      }
+                      className="control-input py-2 font-mono tabular-nums"
                     />
-                  </label>
+                    <span className="text-[11px] text-ink-subtle">
+                      High-value attempt 2 shipments at or above this COD threshold queue outbound voice fallback.
+                    </span>
+                  </div>
+
+                  {/* Allowed Actions */}
+                  <div className="flex flex-col gap-2">
+                    <div className="text-xs font-semibold text-ink">Allowed TMS Actions</div>
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                      {ALL_ACTIONS.map((action) => {
+                        const checked = draft.allowed_actions.includes(action);
+                        return (
+                          <label
+                            key={action}
+                            className={`flex cursor-pointer items-center gap-2 rounded-control border px-3 py-2 text-xs transition-colors ${
+                              checked
+                                ? "border-accent-border bg-accent-soft/60 text-ink"
+                                : "border-border bg-surface text-ink-muted hover:bg-surface-subtle"
+                            }`}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() => toggleAction(action)}
+                              data-testid={`action-${action}`}
+                              className="h-3.5 w-3.5 rounded border-border-strong text-accent focus:ring-accent"
+                            />
+                            <span className="font-medium">{ACTION_LABELS[action] || action}</span>
+                          </label>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {/* Supported Languages */}
+                  <div className="flex flex-col gap-2">
+                    <div className="text-xs font-semibold text-ink">Supported Languages</div>
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                      {ALL_LANGUAGES.map((lang) => {
+                        const checked = draft.languages.includes(lang);
+                        return (
+                          <label
+                            key={lang}
+                            className={`flex cursor-pointer items-center gap-2 rounded-control border px-3 py-2 text-xs transition-colors ${
+                              checked
+                                ? "border-accent-border bg-accent-soft/60 text-ink"
+                                : "border-border bg-surface text-ink-muted hover:bg-surface-subtle"
+                            }`}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() => toggleLanguage(lang)}
+                              data-testid={`lang-${lang}`}
+                              className="h-3.5 w-3.5 rounded border-border-strong text-accent focus:ring-accent"
+                            />
+                            <span className="font-medium">{LANGUAGE_LABELS[lang] || lang}</span>
+                          </label>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {/* Voice fallback toggle */}
+                  <div className="flex items-start justify-between gap-4 rounded-control border border-border bg-surface-subtle p-3.5">
+                    <div>
+                      <div className="text-xs font-semibold text-ink">Voice Fallback Enabled</div>
+                      <p className="mt-0.5 text-[11px] text-ink-subtle">
+                        Allow automated outbound voice queue when WhatsApp reminder goes unanswered on attempt 2.
+                      </p>
+                    </div>
+                    <label className="relative inline-flex cursor-pointer items-center">
+                      <input
+                        type="checkbox"
+                        checked={draft.voice_fallback_enabled}
+                        onChange={(e) => setDraft({ ...draft, voice_fallback_enabled: e.target.checked })}
+                        data-testid="voice-fallback-toggle"
+                        className="h-4 w-4 rounded border-border-strong text-accent focus:ring-accent"
+                      />
+                    </label>
+                  </div>
+
+                  {/* Locked guardrails */}
+                  <div className="flex flex-col gap-1.5 rounded-control border border-border bg-surface-subtle p-3.5 text-xs">
+                    <div className="flex items-center gap-1.5 font-semibold text-ink">
+                      <LockKey size={14} weight="bold" className="text-ink-subtle" />
+                      Hard Safety Guardrails (Locked)
+                    </div>
+                    <div className="flex items-center gap-1.5 text-[11px] text-ink-muted">
+                      <CheckCircle size={12} weight="bold" className="text-emerald-600" />
+                      Max reminders per NDR capped at <strong>1</strong> (anti-spam policy)
+                    </div>
+                    <div className="flex items-center gap-1.5 text-[11px] text-ink-muted">
+                      <CheckCircle size={12} weight="bold" className="text-emerald-600" />
+                      Discounts, cashback, and refund promises locked to <strong>false</strong>
+                    </div>
+                  </div>
                 </div>
 
-                {/* Locked guardrails */}
-                <div className="flex flex-col gap-1.5 rounded-md border border-border bg-surface-subtle p-3 text-xs">
-                  <div className="flex items-center gap-1.5 font-semibold text-ink">
-                    <LockKey size={14} weight="bold" className="text-ink-subtle" />
-                    Hard Safety Guardrails (Locked)
+                {/* Live Policy Summary & Tone Preview footer pinned cleanly to bottom */}
+                <div
+                  data-testid="brand-policy-preview"
+                  className="mt-auto rounded-card border border-border bg-surface-subtle p-4"
+                >
+                  <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                    <div className="text-xs font-semibold text-ink">Live Policy Summary &amp; Tone Preview</div>
+                    <span className="rounded-control border border-border bg-surface px-2 py-0.5 font-mono text-[10px] font-medium text-ink-muted">
+                      Tone: {TONE_OPTIONS.find((t) => t.value === draft.tone)?.label || draft.tone}
+                    </span>
                   </div>
-                  <div className="flex items-center gap-1.5 text-[11px] text-ink-muted">
-                    <CheckCircle size={12} weight="bold" className="text-emerald-600" />
-                    Max reminders per NDR capped at <strong>1</strong> (anti-spam policy)
+
+                  <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+                    <div className="rounded-control border border-border bg-surface px-3 py-2">
+                      <div className="text-[10px] uppercase tracking-wide text-ink-subtle">Active Actions</div>
+                      <div className="mt-0.5 font-mono text-sm font-bold tabular-nums text-ink">
+                        {draft.allowed_actions.length} / {ALL_ACTIONS.length}
+                      </div>
+                    </div>
+                    <div className="rounded-control border border-border bg-surface px-3 py-2">
+                      <div className="text-[10px] uppercase tracking-wide text-ink-subtle">Active Languages</div>
+                      <div className="mt-0.5 font-mono text-sm font-bold tabular-nums text-ink">
+                        {draft.languages.length} / {ALL_LANGUAGES.length}
+                      </div>
+                    </div>
+                    <div className="rounded-control border border-border bg-surface px-3 py-2">
+                      <div className="text-[10px] uppercase tracking-wide text-ink-subtle">Voice Min COD</div>
+                      <div className="mt-0.5 font-mono text-sm font-bold tabular-nums text-ink">
+                        {formatINRWhole(draft.voice_min_cod_inr)}
+                      </div>
+                    </div>
+                    <div className="rounded-control border border-border bg-surface px-3 py-2">
+                      <div className="text-[10px] uppercase tracking-wide text-ink-subtle">Voice Fallback</div>
+                      <div className="mt-0.5 font-mono text-sm font-bold text-ink">
+                        {draft.voice_fallback_enabled ? "Enabled" : "Off"}
+                      </div>
+                    </div>
                   </div>
-                  <div className="flex items-center gap-1.5 text-[11px] text-ink-muted">
-                    <CheckCircle size={12} weight="bold" className="text-emerald-600" />
-                    Discounts, cashback, and refund promises locked to <strong>false</strong>
+
+                  <div className="mt-3 rounded-control border border-border bg-surface px-3.5 py-2.5 text-xs text-ink-muted">
+                    <span className="mr-1.5 font-mono text-[10px] font-semibold uppercase tracking-wider text-ink-subtle">
+                      Sample Opener:
+                    </span>
+                    <span className="text-ink">
+                      {draft.tone === "friendly_casual"
+                        ? `Hey! Quick update on your ${draft.brand} order. Delivery missed you today. Want to pick a better slot?`
+                        : draft.tone === "concise_professional"
+                          ? `Update for your ${draft.brand} order: delivery attempt failed. Reply with a valid slot or updated address.`
+                          : draft.tone === "empathetic_care"
+                            ? `Sorry we missed you with your ${draft.brand} order. Tell us what works best and we will sort it out.`
+                            : draft.tone === "energetic_concise"
+                              ? `Hi! Your ${draft.brand} order is waiting for a quick re-attempt. Pick a delivery slot to get it fast.`
+                              : `Hello, we attempted to deliver your ${draft.brand} order today. Please share a convenient date and slot so we can reschedule.`}
+                    </span>
                   </div>
                 </div>
               </div>

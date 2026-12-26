@@ -25,7 +25,7 @@ verify:
 	@if [ -d web/tests ] && [ -f web/package.json ]; then \
 		bash -euo pipefail -c ' \
 			if [ ! -d web/out ]; then (cd web && npm run build); fi; \
-			OPS_ADMIN_TOKEN=$${OPS_ADMIN_TOKEN:-e2e-local-admin-token} PYTHONPATH=backend $(PYTHON) -m uvicorn app.main:app --host 127.0.0.1 --port 8765 >/tmp/iao_verify_uvicorn.log 2>&1 & \
+			PUBLIC_IP_RATE_LIMIT_PER_MIN=120 OPS_ADMIN_TOKEN=$${OPS_ADMIN_TOKEN:-e2e-local-admin-token} PYTHONPATH=backend $(PYTHON) -m uvicorn app.main:app --host 127.0.0.1 --port 8765 >/tmp/iao_verify_uvicorn.log 2>&1 & \
 			SERVER_PID=$$!; \
 			trap "kill $$SERVER_PID 2>/dev/null || true; wait $$SERVER_PID 2>/dev/null || true" EXIT; \
 			for i in $$(seq 1 40); do \

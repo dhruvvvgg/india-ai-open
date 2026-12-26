@@ -660,85 +660,87 @@ export default function AnalyticsPage() {
       )}
 
       {/* OpenAI Spend Circuit-Breaker & Unit Economics */}
-      <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+      <div className="grid grid-cols-1 items-stretch gap-4 lg:grid-cols-2">
         {/* Circuit Breaker Panel */}
-        <section className="control-card p-4">
-          <div className="mb-3 flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <Gauge size={18} weight="bold" className="text-accent-text" />
-              <h2 className="text-sm font-semibold text-ink">OpenAI Spend Circuit-Breaker</h2>
-            </div>
-            <span
-              className={`rounded border px-2 py-0.5 font-mono text-[10px] font-semibold uppercase ${
-                budget?.tripped
-                  ? "border-sla-red-border bg-sla-red-bg text-red-700 dark:text-red-300"
-                  : "border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300"
-              }`}
-            >
-              {budget?.tripped ? "TRIPPED" : "ARMED"}
-            </span>
-          </div>
-
-          <div className="grid grid-cols-2 gap-2.5 text-xs">
-            <div className="rounded-md border border-border bg-canvas p-2.5">
-              <div className="text-[10px] uppercase text-ink-subtle">Measured LLM Spend</div>
-              <div className="mt-1 font-mono text-base font-bold tabular-nums text-ink">
-                {budget ? formatUSD(budget.spent_usd, 4) : "n/a"}
+        <section className="control-card flex h-full flex-col justify-between gap-4 p-4">
+          <div className="flex flex-col gap-4">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Gauge size={18} weight="bold" className="text-accent-text" />
+                <h2 className="text-sm font-semibold text-ink">OpenAI Spend Circuit-Breaker</h2>
               </div>
-              <div className="font-mono text-[11px] text-ink-subtle">
-                {budget ? formatINR(budget.spent_inr, 2) : ""}
-              </div>
-            </div>
-
-            <div className="rounded-md border border-border bg-canvas p-2.5">
-              <div className="text-[10px] uppercase text-ink-subtle">Hard Budget Cap</div>
-              <div className="mt-1 font-mono text-base font-bold tabular-nums text-ink">
-                {budget ? formatUSD(budget.cap_usd, 2) : "n/a"}
-              </div>
-              <div className="font-mono text-[11px] text-ink-subtle">
-                {budget ? `${formatUSD(budget.remaining_usd, 4)} remaining` : ""}
-              </div>
-            </div>
-          </div>
-
-          <div className="mt-3">
-            <div className="mb-1 flex items-center justify-between text-[11px] text-ink-muted">
-              <span>Cap utilization</span>
-              <span className="font-mono tabular-nums">{budget ? `${budget.pct_used.toFixed(1)}%` : "0%"}</span>
-            </div>
-            <div className="h-2 w-full overflow-hidden rounded-full bg-surface-subtle">
-              <div
-                className={`h-full transition-[width] duration-300 ${budget?.tripped ? "bg-red-600" : "bg-accent"}`}
-                style={{ width: `${Math.min(100, Math.max(2, budget?.pct_used ?? 0))}%` }}
-              />
-            </div>
-          </div>
-
-          <div className="mt-3 divide-y divide-border rounded-md border border-border bg-surface text-xs">
-            <div className="flex items-center justify-between px-3 py-2">
-              <span className="font-mono font-medium text-ink">{budget?.primary_model || "gpt-6.2-sol"}</span>
-              <span className="text-ink-muted">Primary Tier 1 ($2.00 / $0.10 / $10.00 per 1M)</span>
-            </div>
-            <div className="flex items-center justify-between px-3 py-2">
-              <span className="font-mono font-medium text-ink">{budget?.escalation_model || "gpt-6.3-astra"}</span>
-              <span className="rounded border border-border bg-surface-subtle px-1.5 py-0.5 font-mono text-[10px] font-semibold text-ink-muted">
-                {budget?.escalation_enabled ? "ENABLED" : "GATED OFF"}
+              <span
+                className={`rounded-control border px-2 py-0.5 font-mono text-[10px] font-semibold uppercase ${
+                  budget?.tripped
+                    ? "border-sla-red-border bg-sla-red-bg text-red-700 dark:text-red-300"
+                    : "border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300"
+                }`}
+              >
+                {budget?.tripped ? "TRIPPED" : "ARMED"}
               </span>
             </div>
-            <div className="flex items-center justify-between px-3 py-2">
-              <span className="font-mono font-medium text-ink">{budget?.fast_model || "gpt-6-luna"}</span>
-              <span className="text-ink-muted">Fast Tier ($0.10 / $0.01 / $0.50 per 1M)</span>
+
+            <div className="grid grid-cols-2 gap-3 text-xs">
+              <div className="rounded-control border border-border bg-canvas p-4">
+                <div className="text-[10px] font-semibold uppercase tracking-wide text-ink-subtle">Measured LLM Spend</div>
+                <div className="mt-1.5 font-mono text-lg font-bold tabular-nums text-ink">
+                  {budget ? formatUSD(budget.spent_usd, 4) : "n/a"}
+                </div>
+                <div className="mt-0.5 font-mono text-[11px] tabular-nums text-ink-subtle">
+                  {budget ? formatINR(budget.spent_inr, 2) : ""}
+                </div>
+              </div>
+
+              <div className="rounded-control border border-border bg-canvas p-4">
+                <div className="text-[10px] font-semibold uppercase tracking-wide text-ink-subtle">Hard Budget Cap</div>
+                <div className="mt-1.5 font-mono text-lg font-bold tabular-nums text-ink">
+                  {budget ? formatUSD(budget.cap_usd, 2) : "n/a"}
+                </div>
+                <div className="mt-0.5 font-mono text-[11px] tabular-nums text-ink-subtle">
+                  {budget ? `${formatUSD(budget.remaining_usd, 4)} remaining` : ""}
+                </div>
+              </div>
+            </div>
+
+            <div>
+              <div className="mb-1.5 flex items-center justify-between text-[11px] text-ink-muted">
+                <span>Cap utilization</span>
+                <span className="font-mono tabular-nums">{budget ? `${budget.pct_used.toFixed(1)}%` : "0%"}</span>
+              </div>
+              <div className="h-2 w-full overflow-hidden rounded-full bg-surface-subtle">
+                <div
+                  className={`h-full transition-[width] duration-300 ${budget?.tripped ? "bg-red-600" : "bg-accent"}`}
+                  style={{ width: `${Math.min(100, Math.max(2, budget?.pct_used ?? 0))}%` }}
+                />
+              </div>
+            </div>
+
+            <div className="divide-y divide-border rounded-control border border-border bg-surface text-xs">
+              <div className="flex items-center justify-between px-3.5 py-3">
+                <span className="font-mono font-medium text-ink">{budget?.primary_model || "gpt-6.2-sol"}</span>
+                <span className="text-ink-muted tabular-nums">Primary Tier 1 ($2.00 / $0.10 / $10.00 per 1M)</span>
+              </div>
+              <div className="flex items-center justify-between px-3.5 py-3">
+                <span className="font-mono font-medium text-ink">{budget?.escalation_model || "gpt-6.3-astra"}</span>
+                <span className="rounded-control border border-border bg-surface-subtle px-1.5 py-0.5 font-mono text-[10px] font-semibold text-ink-muted">
+                  {budget?.escalation_enabled ? "ENABLED" : "GATED OFF"}
+                </span>
+              </div>
+              <div className="flex items-center justify-between px-3.5 py-3">
+                <span className="font-mono font-medium text-ink">{budget?.fast_model || "gpt-6-luna"}</span>
+                <span className="text-ink-muted tabular-nums">Fast Tier ($0.10 / $0.01 / $0.50 per 1M)</span>
+              </div>
             </div>
           </div>
 
-          <div className="mt-2.5 flex items-center justify-between font-mono text-[11px] text-ink-subtle">
+          <div className="mt-auto flex items-center justify-between border-t border-border pt-3 font-mono text-[11px] tabular-nums text-ink-subtle">
             <span>Paid LLM calls: {budget?.llm_calls ?? 0}</span>
             {budget?.tier0_calls !== undefined && <span>Tier 0 deterministic: {budget.tier0_calls}</span>}
           </div>
         </section>
 
         {/* Unit Economics Panel */}
-        <section className="control-card p-4">
+        <section className="control-card flex h-full flex-col justify-between p-4">
           <div className="mb-3 flex items-center gap-2">
             <CurrencyInr size={18} weight="bold" className="text-emerald-600 dark:text-emerald-400" />
             <h2 className="text-sm font-semibold text-ink">Cost per Rescued Shipment vs ₹10 Ceiling</h2>
