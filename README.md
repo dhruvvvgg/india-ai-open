@@ -4,7 +4,7 @@ I built Dellivery NDR Rescue to handle failed cash-on-delivery (COD) deliveries 
 
 Live demo: https://dellivery-ndr-rescue-seven.vercel.app (Vercel `sin1` Singapore, Neon Postgres `ap-southeast-1`, live `gpt-6.2-sol`, and `openai_tts`).
 
-[Live demo](#live-demo) | [Two-minute judge tour](#two-minute-judge-tour) | [Rubric traceability](#rubric-traceability-matrix) | [Capability honesty](#capability-honesty) | [Honest eval results](#honest-eval-results) | [AI usage log](#ai-usage-log) | [TMS quirks & rate math](#tms-sandbox-quirks-and-rate-limit-math) | [Local setup](#local-setup-and-verification)
+[Live demo](#live-demo) | [Quick verification](#quick-verification) | [Requirements map](#requirements-map) | [Capability honesty](#capability-honesty) | [Evaluation results](#evaluation-results) | [AI usage log](#ai-usage-log) | [TMS quirks & rate math](#tms-sandbox-quirks-and-rate-limit-math) | [Local setup](#local-setup-and-verification)
 
 ---
 
@@ -13,7 +13,7 @@ Live demo: https://dellivery-ndr-rescue-seven.vercel.app (Vercel `sin1` Singapor
 - Ops control tower (`/`): https://dellivery-ndr-rescue-seven.vercel.app/
 - WhatsApp-style chat & voice simulator (`/chat/`): https://dellivery-ndr-rescue-seven.vercel.app/chat/
 - Brand policy configurator (`/brands/`): https://dellivery-ndr-rescue-seven.vercel.app/brands/
-- Eval scorecard & unit economics (`/analytics/`): https://dellivery-ndr-rescue-seven.vercel.app/analytics/
+- Evaluation results & unit economics (`/analytics/`): https://dellivery-ndr-rescue-seven.vercel.app/analytics/
 
 ![Ops Control Tower](docs/assets/ops-console.png)
 
@@ -31,18 +31,18 @@ Live demo: https://dellivery-ndr-rescue-seven.vercel.app (Vercel `sin1` Singapor
 | Twilio PSTN outbound handset dialing | **Env-gated / Simulated** | Real Twilio REST placement, TwiML `<Gather>`, and `X-Twilio-Signature` HMAC-SHA1 are implemented and unit-tested; no live handset call is placed without Twilio credentials, so it is not claimed as a demonstrated live phone-call bonus |
 | Delivered-rescue conversion rate | **Not observed in mock TMS** | Mock TMS records `REATTEMPT_SCHEDULED`, `NDR` (address update), and `PREPAID_PENDING`; actual doorstep delivery is modeled as a scenario assumption |
 
-## Two-minute judge tour
+## Quick verification
 
 1. Open the control tower (`/`).
    - Click `FIXTURE-ADDR-01` to inspect the malformed `56003` pincode, the Hindi/Tamil corrected `560038` address (`status=NDR`), and the separate confirmed slot booking.
-   - Click `FIXTURE-RITU-02` to inspect the synthetic wrong-reschedule drill for the walkthrough role-play.
+   - Click `FIXTURE-RITU-02` to inspect the synthetic wrong-reschedule drill.
    - Toggle Needs Attention to filter `attempt_no=2`, `NEEDS_RECONCILIATION`, `IN_FLIGHT`, `ESCALATED`, and `CLOSED_ABUSE` shipments.
    - Click Human Takeover and send a reply. Promises such as discounts or refunds are sanitized automatically, and post-STOP replies return `409 Conflict`. Open the Timeline and Idempotency Outbox tabs to see the audit log.
 2. Open the chat and voice simulator (`/chat/`). Spawn a sandbox NDR and reply in English, Hinglish, Hindi Devanagari, or Tamil script. Trigger the 1-reminder cap, then open Outbound Voice Call to play server-generated TTS audio (`GET /api/voice/audio/{id}`) and simulate DTMF.
 3. Open brand policies (`/brands/`). Browse all 10 D2C brand policies plus `default` openly (`GET /api/ops/brands`). Saving edits (`PUT /api/ops/brands/{brand}`) requires `OPS_ADMIN_TOKEN` via the masked header input.
 4. Open analytics (`/analytics/`) to inspect the live `/api/ops/eval-report` payload, frozen holdout progression, spend breaker settings, and modeled unit economics.
 
-![Analytics Scorecard](docs/assets/analytics.png)
+![Analytics](docs/assets/analytics.png)
 
 ### Eval hook quick check (`curl`)
 
@@ -58,7 +58,7 @@ curl -sS -X POST https://dellivery-ndr-rescue-seven.vercel.app/api/eval/conversa
   -d '{"text":"Please deliver tomorrow morning"}'
 ```
 
-## Rubric traceability matrix
+## Requirements map
 
 | Req | Criterion | Live Route / Artifact | Primary Source | Tests |
 | --- | --- | --- | --- | --- |
@@ -74,9 +74,9 @@ curl -sS -X POST https://dellivery-ndr-rescue-seven.vercel.app/api/eval/conversa
 | **Bonus 2** | Pincode serviceability check + 24h DB cache | `/chat/`, `/api/eval/*` | `backend/app/tms_client.py`, `backend/app/lang.py` | `tests/test_tms_client.py` (`11/11` rejections) |
 | **Bonus 3** | Native Hindi Devanagari & Tamil script replies | `/chat/`, `/api/eval/*` | `backend/app/agent.py`, `backend/app/lang.py` | `eval/run_eval.py` (`118/118`), `scripts/smoke_live_url.py` |
 
-## Honest eval results
+## Evaluation results
 
-![Unseen Generalization Scorecard](docs/assets/eval-scorecard.svg)
+![Holdout progression](docs/assets/eval-scorecard.svg)
 
 | Suite | Mode / Scope | Raw First Pass | Post-Fix Regression | Safety Violations |
 | --- | --- | --- | --- | --- |
@@ -130,7 +130,7 @@ make verify
 
 | Verification Check | Result | Source / Command |
 | --- | --- | --- |
-| Backend, safety, concurrency, chaos, TTL & polish tests | **149/149 passed** (0 failed) | `OPENAI_API_KEY="" pytest -q` |
+| Backend, safety, concurrency, chaos, TTL & voice tests | **149/149 passed** (0 failed) | `OPENAI_API_KEY="" pytest -q` |
 | Deterministic fixture replay (`n=300`) | **300/300 (100.00%)**, `11/11` pin, `118/118` script | `eval/run_eval.py --mode deterministic` |
 | Playwright E2E (desktop + mobile) | **12/12 passed** | `web/tests/e2e.spec.ts` |
 | Live Neon Postgres (`psycopg` v3, pooled `DATABASE_URL`) | **8/8 checks passed** | `SERVERLESS_DB=1 python3 scripts/verify_postgres.py` |
@@ -142,8 +142,8 @@ Key env vars (see `.env.example`): `DATABASE_URL`, `DIRECT_DATABASE_URL`, `EVAL_
 ## Documentation map
 
 - `docs/discovery.md`: M1 discovery brief (`790` words, `2/2` A4 pages, Client Decision Table, COD-at-risk breakdown).
-- `docs/CODE_MAP.md`: One-page request-to-TMS execution map for the 20-minute walkthrough.
+- `docs/CODE_MAP.md`: One-page request-to-TMS execution map.
 - `docs/SCHEMAS.md`: Verified TMS API contract, `/payment-mode` replay probe, and DB schema.
-- `docs/DECISIONS.md`: Architectural decisions D01 through D31.
+- `docs/DECISIONS.md`: Architectural decisions D01 through D30.
 - `docs/DEPLOY.md`: Cloud Run / Vercel Hobby + Neon Postgres deployment guide.
 - `docs/FREEZE.md`: Release freeze record and verification log.

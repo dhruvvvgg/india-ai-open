@@ -31,9 +31,9 @@ Status: Frozen after red-team audit remediation, full `make verify`, and 9/9 liv
 | Rem-Web | `efeb3c1` | Backend-aligned status filter, unmasked manual address guard, IST date picker, Voice modal fixes, fixed RTO calculator, stricter E2E |
 | Rem-QA | `e452ebd` | Expanded live TMS sandbox verification (9/9 scenarios) |
 
-## Post-Remediation & Final Release Verification Snapshot
+## Release Verification Snapshot
 - **`make verify` / CI checks:** `149/149` pytest, `300/300` deterministic replay, `12/12` Playwright E2E, `AUDIT PASSED` (`3/3` frozen holdout SHA-256 verified, `2/2` A4 PDF check for `docs/discovery.md`).
-- **Backend, safety, concurrency, chaos, TTL & polish tests (`pytest -q`):** **149/149 passed, 0 failed** (includes independent zero-shared-code safety tests, Tamil digit + spoken phone masking, `STOP you idiots` / `stop calling` / `Bewakoof` brand tests, operator promise guard + post-STOP `409 Conflict`, `PII_UNMASKED` audit event, `PUT /api/ops/brands` fail-closed auth, 16/8 priority-lane DB rate limiter, `A -> B -> A` idempotency, TRAI `21:00-09:00 IST` cron quiet hours, Twilio HMAC-SHA1, and server TTS audio tests).
+- **Backend, safety, concurrency, chaos, TTL & voice tests (`pytest -q`):** **149/149 passed, 0 failed** (includes independent zero-shared-code safety tests, Tamil digit + spoken phone masking, `STOP you idiots` / `stop calling` / `Bewakoof` brand tests, operator promise guard + post-STOP `409 Conflict`, `PII_UNMASKED` audit event, `PUT /api/ops/brands` fail-closed auth, 16/8 priority-lane DB rate limiter, `A -> B -> A` idempotency, TRAI `21:00-09:00 IST` cron quiet hours, Twilio HMAC-SHA1, and server TTS audio tests).
 - **Live Neon Postgres (`psycopg` v3, pooled `DATABASE_URL`):** **8/8 checks passed** (`sslmode=require` and `channel_binding=require` preserved, `prepare_threshold=None` zero prepared statements, 11 brands seeded, concurrent two-tenant isolation, Fernet cross-engine round-trip, `tms_actions` idempotency, DB sliding-window limiter with `pg_advisory_xact_lock`, advisory-lock spend reservation).
 - **Deterministic fixture replay (`n=300`, 49 repeated templates):** **300/300 (100.00%)**, `11/11` pincode rejections, `118/118` (100.00%) script fidelity, `0` safety violations.
 - **Red-team audit v1 (`tests/test_adversarial_eval.py`):** **`6/25 raw -> 25/25 regression`** (100.0%).
