@@ -51,23 +51,29 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   };
 
   return (
-    <div className="flex min-h-screen flex-col bg-canvas text-ink">
-      <header className="sticky top-0 z-40 border-b border-border bg-surface">
+    <div className="flex min-h-dvh flex-col bg-paper text-ink">
+      <header className="sticky top-0 z-40 border-b border-rule bg-surface/95 backdrop-blur">
         <div className="mx-auto flex h-14 max-w-[1600px] items-center justify-between gap-3 px-4">
-          <div className="flex min-w-0 items-center gap-4">
+          <div className="flex min-w-0 items-center gap-5">
             <Link href="/" className="flex shrink-0 items-center gap-2.5">
-              <div className="flex h-8 w-8 items-center justify-center rounded-md bg-accent text-white">
-                <Truck size={18} weight="bold" />
+              <div
+                className="flex h-8 w-8 items-center justify-center rounded-control"
+                style={{ backgroundColor: "var(--accent)", color: "var(--on-accent)" }}
+              >
+                <Truck size={17} weight="bold" />
               </div>
               <div className="leading-tight">
-                <div className="text-sm font-semibold tracking-tight text-ink">Dellivery</div>
+                <div className="text-[13px] font-semibold tracking-[-0.01em] text-ink">Dellivery</div>
                 <div className="font-mono text-[10px] font-medium uppercase tracking-wider text-ink-subtle">
                   NDR Rescue Ops
                 </div>
               </div>
             </Link>
 
-            <nav aria-label="Primary navigation" className="hidden items-center gap-1 md:flex">
+            <nav
+              aria-label="Primary navigation"
+              className="hidden items-center gap-1 rounded-control bg-fill-3 p-0.5 md:flex"
+            >
               {NAV_ITEMS.map((item) => {
                 const Icon = item.icon;
                 const active = isActive(item.href);
@@ -75,13 +81,13 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                   <Link
                     key={item.href}
                     href={item.href}
-                    className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
+                    className={`inline-flex items-center gap-1.5 rounded-[6px] px-3 py-1.5 text-xs font-medium transition-colors ${
                       active
-                        ? "bg-accent-soft text-accent-text border border-accent-border"
-                        : "border border-transparent text-ink-muted hover:bg-surface-subtle hover:text-ink"
+                        ? "bg-surface text-ink shadow-[0_1px_2px_rgba(0,0,0,0.08)] ring-1 ring-inset ring-rule"
+                        : "text-ink-muted hover:text-ink"
                     }`}
                   >
-                    <Icon size={15} weight={active ? "bold" : "regular"} />
+                    <Icon size={14} weight={active ? "bold" : "regular"} />
                     {item.label}
                   </Link>
                 );
@@ -91,15 +97,15 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
           <div className="flex shrink-0 items-center gap-2">
             {health && (
-              <div className="hidden items-center gap-1.5 rounded-md border border-border bg-surface-subtle px-2.5 py-1 font-mono text-[10px] text-ink-muted sm:inline-flex">
+              <div className="hidden items-center gap-1.5 rounded-control border border-rule bg-fill-3 px-2.5 py-1 font-mono text-[10px] text-ink-muted tabular-nums sm:inline-flex">
                 <Database size={12} className="text-ink-subtle" />
                 <span>{(health.db_dialect || "db").toUpperCase()}</span>
-                <span className="text-border-strong">|</span>
+                <span className="text-rule-strong">|</span>
                 <span>{health.openai_configured ? health.primary_model || "OPENAI" : "DETERMINISTIC"}</span>
                 {health.is_ephemeral_db && (
                   <>
-                    <span className="text-border-strong">|</span>
-                    <span className="font-semibold text-amber-700 dark:text-amber-400">EPHEMERAL</span>
+                    <span className="text-rule-strong">|</span>
+                    <span className="font-semibold text-warn">EPHEMERAL</span>
                   </>
                 )}
               </div>
@@ -109,10 +115,10 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               type="button"
               onClick={toggleTheme}
               aria-label={theme === "light" ? "Switch to dark theme" : "Switch to light theme"}
-              className="inline-flex h-8 w-8 items-center justify-center rounded-md border border-border bg-surface text-ink transition-colors hover:bg-surface-subtle"
+              className="inline-flex h-8 w-8 items-center justify-center rounded-control border border-rule-strong bg-control text-ink transition-colors hover:bg-fill-3"
               title={theme === "light" ? "Dark mode" : "Light mode"}
             >
-              {theme === "light" ? <Moon size={16} /> : <Sun size={16} />}
+              {theme === "light" ? <Moon size={15} /> : <Sun size={15} />}
             </button>
           </div>
         </div>
@@ -120,7 +126,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         {/* Mobile navigation row fitting all 4 routes cleanly inside 390px */}
         <nav
           aria-label="Mobile navigation"
-          className="grid grid-cols-4 gap-1 border-t border-border bg-surface px-2 py-1.5 md:hidden"
+          className="grid grid-cols-4 gap-1 border-t border-rule bg-surface px-2 py-1.5 md:hidden"
         >
           {NAV_ITEMS.map((item) => {
             const Icon = item.icon;
@@ -129,10 +135,10 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               <Link
                 key={item.href}
                 href={item.href}
-                className={`inline-flex items-center justify-center gap-1 rounded-md px-2 py-1.5 text-[11px] font-medium ${
+                className={`inline-flex items-center justify-center gap-1 rounded-[6px] px-2 py-1.5 text-[11px] font-medium ${
                   active
-                    ? "bg-accent-soft text-accent-text border border-accent-border"
-                    : "border border-transparent text-ink-muted hover:bg-surface-subtle"
+                    ? "bg-fill-2 text-ink ring-1 ring-inset ring-rule-strong"
+                    : "text-ink-muted hover:bg-fill-3"
                 }`}
               >
                 <Icon size={14} weight={active ? "bold" : "regular"} />
@@ -143,7 +149,9 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         </nav>
       </header>
 
-      <main className="mx-auto w-full max-w-[1600px] flex-1 px-4 py-4">{children}</main>
+      <main className="mx-auto flex w-full max-w-[1600px] min-h-0 flex-1 flex-col px-4 py-4">
+        {children}
+      </main>
     </div>
   );
 }

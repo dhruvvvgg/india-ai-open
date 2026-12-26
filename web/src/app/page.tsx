@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import {
   ArrowClockwise,
@@ -13,6 +13,7 @@ import {
   EyeSlash,
   Gauge,
   Key,
+  LockSimple,
   MagnifyingGlass,
   PaperPlaneRight,
   PhoneCall,
@@ -21,7 +22,7 @@ import {
   Warning,
   X,
 } from "@phosphor-icons/react";
-import { api, type ConversationFilterParams } from "@/lib/api";
+import { ApiError, api, type ConversationFilterParams } from "@/lib/api";
 import type { ConversationDetail, ConversationSummary, MetricsResponse } from "@/lib/types";
 import {
   ALL_BRANDS,
@@ -73,6 +74,10 @@ export default function ControlTowerPage() {
   const [detail, setDetail] = useState<ConversationDetail | null>(null);
   const [activeTab, setActiveTab] = useState<DetailTab>("conversation");
   const [unmaskPII, setUnmaskPII] = useState(false);
+  const [showUnmaskPopover, setShowUnmaskPopover] = useState(false);
+  const [unmaskToken, setUnmaskToken] = useState("");
+  const [unmaskReason, setUnmaskReason] = useState("");
+  const [unmaskError, setUnmaskError] = useState<string | null>(null);
 
   const [loadingList, setLoadingList] = useState(true);
   const [loadingDetail, setLoadingDetail] = useState(false);
@@ -85,6 +90,7 @@ export default function ControlTowerPage() {
 
   // Filters
   const [search, setSearch] = useState("");
+  const [debouncedSearch, setDebouncedSearch] = useState("");
   const [filterStatus, setFilterStatus] = useState("all");
   const [filterReason, setFilterReason] = useState("all");
   const [filterBrand, setFilterBrand] = useState("all");
@@ -92,6 +98,14 @@ export default function ControlTowerPage() {
   const [filterLang, setFilterLang] = useState("all");
   const [filterAttempt, setFilterAttempt] = useState("all");
   const [needsAttentionOnly, setNeedsAttentionOnly] = useState(false);
+
+  const listAbortRef = useRef<AbortController | null>(null);
+  const detailAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    const t = window.setTimeout(() => setDebouncedSearch(search), 250);
+    return () => window.clearTimeout(t);
+  }, [search]);
 
   // Operator controls
   const [opReply, setOpReply] = useState("");
@@ -134,6 +148,9 @@ export default function ControlTowerPage() {
   }, []);
 
   const loadConversations = useCallback(async () => {
+    listAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    listAbortRef.current = ctrl;
     setLoadingList(true);
     try {
       const params: ConversationFilterParams = {
@@ -143,9 +160,10 @@ export default function ControlTowerPage() {
         city: filterCity,
         language: filterLang,
         attempt_no: filterAttempt,
-        search: search.trim() || undefined,
+        search: debouncedSearch.trim() || undefined,
       };
-      const rows = await api.listConversations(params);
+      const rows = await api.listConversations(params, { signal: ctrl.signal });
+      if (ctrl.signal.aborted) return;
       const sorted = [...rows].sort((a, b) => computeUrgencyScore(b) - computeUrgencyScore(a));
       setConversations(sorted);
       setSelectedId((prev) => {
@@ -153,30 +171,55 @@ export default function ControlTowerPage() {
         return sorted[0]?.id ?? null;
       });
     } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") return;
+      if (ctrl.signal.aborted) return;
       pushToast("error", err instanceof Error ? err.message : "Failed to load NDR queue.");
     } finally {
-      setLoadingList(false);
+      if (listAbortRef.current === ctrl) {
+        setLoadingList(false);
+      }
     }
-  }, [filterAttempt, filterBrand, filterCity, filterLang, filterReason, filterStatus, pushToast, search]);
+  }, [debouncedSearch, filterAttempt, filterBrand, filterCity, filterLang, filterReason, filterStatus, pushToast]);
 
   const loadDetail = useCallback(
-    async (id: string, unmask: boolean) => {
+    async (id: string, unmask: boolean, tokenOverride?: string, reasonOverride?: string) => {
+      detailAbortRef.current?.abort();
+      const ctrl = new AbortController();
+      detailAbortRef.current = ctrl;
       setLoadingDetail(true);
       try {
-        const data = await api.getConversation(id, unmask);
+        const data = await api.getConversation(id, unmask, {
+          signal: ctrl.signal,
+          adminToken: tokenOverride ?? unmaskToken,
+          reason: reasonOverride ?? unmaskReason,
+        });
+        if (ctrl.signal.aborted) return;
         setDetail(data);
+        setUnmaskError(null);
         const rawLine1 = data.address?.line1 || "";
         const rawLandmark = data.address?.landmark || "";
         setManualLine1(!unmask || isMaskedValue(rawLine1) ? "" : rawLine1);
         setManualLandmark(!unmask || isMaskedValue(rawLandmark) ? "" : rawLandmark);
         setManualPincode(data.address?.pincode || data.pincode || "");
+        return true;
       } catch (err) {
+        if (err instanceof DOMException && err.name === "AbortError") return false;
+        if (ctrl.signal.aborted) return false;
+        if (unmask && err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+          setUnmaskPII(false);
+          setShowUnmaskPopover(true);
+          setUnmaskError("Admin token required to unmask PII");
+          return false;
+        }
         pushToast("error", err instanceof Error ? err.message : "Failed to load conversation detail.");
+        return false;
       } finally {
-        setLoadingDetail(false);
+        if (detailAbortRef.current === ctrl) {
+          setLoadingDetail(false);
+        }
       }
     },
-    [pushToast]
+    [pushToast, unmaskReason, unmaskToken]
   );
 
   const openWalkthroughFixture = useCallback(
@@ -205,6 +248,9 @@ export default function ControlTowerPage() {
 
   useEffect(() => {
     void loadConversations();
+    return () => {
+      listAbortRef.current?.abort();
+    };
   }, [loadConversations]);
 
   useEffect(() => {
@@ -213,6 +259,9 @@ export default function ControlTowerPage() {
     } else {
       setDetail(null);
     }
+    return () => {
+      detailAbortRef.current?.abort();
+    };
   }, [selectedId, unmaskPII, loadDetail]);
 
   const refreshAll = useCallback(async () => {
@@ -816,16 +865,128 @@ export default function ControlTowerPage() {
                   </div>
 
                   {/* Quick ops controls */}
-                  <div className="flex flex-wrap items-center gap-1.5">
+                  <div className="relative flex flex-wrap items-center gap-1.5">
+                    {loadingDetail && detail && (
+                      <span className="inline-flex items-center gap-1 rounded-full bg-surface-subtle px-2 py-1 text-[10px] font-medium text-ink-subtle">
+                        <ArrowClockwise size={11} className="animate-spin" />
+                        Updating...
+                      </span>
+                    )}
+
                     <button
                       type="button"
-                      onClick={() => setUnmaskPII((v) => !v)}
+                      onClick={() => {
+                        if (unmaskPII) {
+                          setUnmaskPII(false);
+                          setShowUnmaskPopover(false);
+                          setUnmaskError(null);
+                        } else {
+                          setShowUnmaskPopover((v) => !v);
+                          setUnmaskError(null);
+                        }
+                      }}
                       className="control-btn"
                       data-testid="pii-toggle"
                     >
                       {unmaskPII ? <EyeSlash size={13} /> : <Eye size={13} />}
                       {unmaskPII ? "Mask PII" : "Unmask PII"}
                     </button>
+
+                    {showUnmaskPopover && !unmaskPII && (
+                      <div
+                        data-testid="pii-unmask-popover"
+                        className="absolute right-0 top-9 z-30 w-72 rounded-card border border-border bg-surface p-3 shadow-lg"
+                      >
+                        <div className="mb-2 flex items-center justify-between">
+                          <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-ink">
+                            <LockSimple size={13} weight="bold" className="text-accent" />
+                            Admin Authorization
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => setShowUnmaskPopover(false)}
+                            className="rounded p-0.5 text-ink-subtle hover:bg-surface-subtle hover:text-ink"
+                            aria-label="Close unmask dialog"
+                          >
+                            <X size={13} />
+                          </button>
+                        </div>
+                        <p className="mb-2 text-[11px] leading-relaxed text-ink-muted">
+                          Enter <span className="font-mono text-ink">OPS_ADMIN_TOKEN</span> to reveal unmasked PII. Every reveal is recorded in the audit log.
+                        </p>
+                        <form
+                          onSubmit={(e) => {
+                            e.preventDefault();
+                            if (!detail) return;
+                            if (!unmaskToken.trim()) {
+                              setUnmaskError("Admin token required to unmask PII");
+                              return;
+                            }
+                            void (async () => {
+                              const ok = await loadDetail(detail.id, true, unmaskToken.trim(), unmaskReason.trim());
+                              if (ok) {
+                                setUnmaskPII(true);
+                                setShowUnmaskPopover(false);
+                                setUnmaskError(null);
+                                pushToast("info", "PII unmasked and audit logged.");
+                              }
+                            })();
+                          }}
+                          className="space-y-2"
+                        >
+                          <input
+                            type="password"
+                            autoComplete="off"
+                            value={unmaskToken}
+                            onChange={(e) => setUnmaskToken(e.target.value)}
+                            placeholder="OPS_ADMIN_TOKEN"
+                            data-testid="pii-admin-token-input"
+                            className="control-input w-full font-mono text-[11px]"
+                          />
+                          <input
+                            type="text"
+                            value={unmaskReason}
+                            onChange={(e) => setUnmaskReason(e.target.value)}
+                            placeholder="Reason (optional)"
+                            data-testid="pii-reason-input"
+                            className="control-input w-full text-[11px]"
+                          />
+                          {unmaskError && (
+                            <div
+                              data-testid="pii-unmask-error"
+                              className="rounded border border-sla-red-border bg-sla-red-bg px-2 py-1 text-[11px] font-medium text-sla-red"
+                            >
+                              {unmaskError}
+                            </div>
+                          )}
+                          <div className="flex items-center justify-end gap-1.5 pt-0.5">
+                            <button
+                              type="button"
+                              onClick={() => setShowUnmaskPopover(false)}
+                              className="control-btn py-1 text-[11px]"
+                            >
+                              Cancel
+                            </button>
+                            <button
+                              type="submit"
+                              data-testid="pii-unmask-submit"
+                              className="control-btn-primary py-1 text-[11px]"
+                            >
+                              Reveal PII
+                            </button>
+                          </div>
+                        </form>
+                      </div>
+                    )}
+
+                    <Link
+                      href={`/chat/?id=${encodeURIComponent(detail.id)}`}
+                      className="control-btn"
+                      data-testid="open-in-chat-link"
+                    >
+                      <ChatCircleText size={13} />
+                      Open in Chat Simulator
+                    </Link>
 
                     <button
                       type="button"
@@ -869,7 +1030,7 @@ export default function ControlTowerPage() {
                       key={tab.id}
                       type="button"
                       onClick={() => setActiveTab(tab.id as DetailTab)}
-                      className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
+                      className={`rounded-control px-3 py-1.5 text-xs font-medium transition-colors ${
                         activeTab === tab.id
                           ? "bg-accent-soft text-accent-text border border-accent-border"
                           : "border border-transparent text-ink-muted hover:bg-surface-subtle"
@@ -882,21 +1043,39 @@ export default function ControlTowerPage() {
               </div>
 
               {/* Tab content */}
-              <div className="flex flex-1 flex-col gap-3 p-3.5">
+              <div className="flex min-h-0 flex-1 flex-col gap-3 p-3.5">
                 {activeTab === "conversation" && (
                   <>
-                    <div className="min-h-[300px] max-h-[420px] flex-1 overflow-hidden">
+                    <div className="flex min-h-[360px] max-h-[540px] flex-1 flex-col overflow-hidden rounded-card border border-border">
                       <WhatsAppThread
                         messages={detail.messages}
                         fallbackPaymentLink={detail.payment_link}
+                        threadKey={detail.id}
                         compact
                       />
                     </div>
 
+                    {!detail.taken_over && (
+                      <div className="flex flex-wrap items-center justify-between gap-2 rounded-control border border-border bg-surface-subtle px-3 py-2 text-xs text-ink-muted">
+                        <span className="inline-flex items-center gap-1.5">
+                          <ShieldCheck size={14} weight="duotone" className="text-accent" />
+                          <span>
+                            <strong className="font-semibold text-ink">AI Monitoring Mode (read-only)</strong> - click Human Takeover to reply as Ops.
+                          </span>
+                        </span>
+                        <Link
+                          href={`/chat/?id=${encodeURIComponent(detail.id)}`}
+                          className="font-medium text-accent hover:underline"
+                        >
+                          Simulate customer turn
+                        </Link>
+                      </div>
+                    )}
+
                     {detail.taken_over && (
                       <div
                         data-testid="operator-panel"
-                        className="rounded-md border border-accent-border bg-accent-soft/40 p-3"
+                        className="rounded-card border border-accent-border bg-accent-soft/40 p-3"
                       >
                         <div className="mb-2 flex items-center justify-between text-xs font-semibold text-accent-text">
                           <span className="inline-flex items-center gap-1.5">

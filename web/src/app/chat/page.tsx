@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowClockwise,
   BellRinging,
@@ -83,6 +83,8 @@ export default function ChatSimulatorPage() {
   const [spawnCity, setSpawnCity] = useState<string>("Bengaluru");
   const [spawnAttempt, setSpawnAttempt] = useState<number>(2);
 
+  const detailAbortRef = useRef<AbortController | null>(null);
+
   const loadList = useCallback(async () => {
     setLoadingList(true);
     try {
@@ -93,8 +95,11 @@ export default function ChatSimulatorPage() {
         rows = await api.listConversations();
       }
       setConversations(rows);
+      const urlId =
+        typeof window !== "undefined" ? new URLSearchParams(window.location.search).get("id") : null;
       setSelectedId((prev) => {
         if (prev && rows.some((r) => r.id === prev)) return prev;
+        if (urlId && rows.some((r) => r.id === urlId)) return urlId;
         return rows[0]?.id ?? null;
       });
     } catch (err) {
@@ -106,14 +111,23 @@ export default function ChatSimulatorPage() {
 
   const loadDetail = useCallback(
     async (id: string) => {
+      detailAbortRef.current?.abort();
+      const ctrl = new AbortController();
+      detailAbortRef.current = ctrl;
       setLoadingDetail(true);
       try {
-        const d = await api.getConversation(id, false);
-        setDetail(d);
+        const d = await api.getConversation(id, false, { signal: ctrl.signal });
+        if (!ctrl.signal.aborted) {
+          setDetail(d);
+        }
       } catch (err) {
+        if (err instanceof DOMException && err.name === "AbortError") return;
+        if (ctrl.signal.aborted) return;
         pushToast("error", err instanceof Error ? err.message : "Failed to load thread.");
       } finally {
-        setLoadingDetail(false);
+        if (detailAbortRef.current === ctrl) {
+          setLoadingDetail(false);
+        }
       }
     },
     [pushToast]
@@ -121,6 +135,9 @@ export default function ChatSimulatorPage() {
 
   useEffect(() => {
     void loadList();
+    return () => {
+      detailAbortRef.current?.abort();
+    };
   }, [loadList]);
 
   useEffect(() => {
@@ -163,13 +180,35 @@ export default function ChatSimulatorPage() {
   const handleSend = async (textOverride?: string) => {
     const text = (textOverride ?? inputText).trim();
     if (!selectedId || !text || sending) return;
+    const prevDetail = detail;
+    const tempId = `optimistic-${Date.now()}`;
     setSending(true);
     if (!textOverride) setInputText("");
+
+    // Immediate optimistic user message bubble for live WhatsApp feel
+    if (prevDetail && prevDetail.id === selectedId) {
+      setDetail({
+        ...prevDetail,
+        messages: [
+          ...prevDetail.messages,
+          {
+            id: tempId,
+            role: "customer",
+            text,
+            channel: "whatsapp",
+            created_at: new Date().toISOString(),
+          },
+        ],
+      });
+    }
+
     try {
       await api.sendChatMessage(selectedId, text);
       await loadDetail(selectedId);
-      await loadList();
     } catch (err) {
+      if (prevDetail && prevDetail.id === selectedId) {
+        setDetail(prevDetail);
+      }
       pushToast("error", err instanceof Error ? err.message : "Failed to send message.");
     } finally {
       setSending(false);
@@ -370,7 +409,7 @@ export default function ChatSimulatorPage() {
         </aside>
 
         {/* Right WhatsApp chat stage */}
-        <section className="control-card flex min-h-[640px] flex-col lg:col-span-8 xl:col-span-9">
+        <section className="control-card flex h-[calc(100dvh-11rem)] min-h-[540px] flex-col overflow-hidden lg:col-span-8 xl:col-span-9">
           {!detail ? (
             <div className="flex flex-1 flex-col items-center justify-center gap-3 p-8 text-center">
               <ChatCircleText size={32} className="text-ink-subtle" />

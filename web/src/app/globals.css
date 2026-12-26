@@ -11,75 +11,110 @@
 @tailwind utilities;
 
 :root {
-  --canvas: #F6F7F9;
-  --surface: #FFFFFF;
-  --surface-subtle: #F1F5F9;
-  --surface-elevated: #FFFFFF;
-  --border: #E2E8F0;
-  --border-strong: #CBD5E1;
-  --ink: #0F172A;
-  --ink-muted: #475569;
-  --ink-subtle: #64748B;
-  --accent-soft: #EFF6FF;
-  --accent-border: #BFDBFE;
-  --accent-text: #1D4ED8;
-  --wa-bubble: #E7FCE8;
-  --wa-bubble-border: #BBF7D0;
-  --wa-in: #FFFFFF;
-  --wa-bg: #EFEAE2;
-  --sla-amber-bg: #FFFBEB;
-  --sla-amber-border: #FDE68A;
-  --sla-red-bg: #FEF2F2;
-  --sla-red-border: #FECACA;
+  color-scheme: light;
+  /* Apple semantic palette matched to mks-aiml-hackathon */
+  --paper: #f5f5f7;
+  --surface: #ffffff;
+  --raised: #ffffff;
+  --sidebar: #eeeef1;
+  --control: #ffffff;
+  --ink: #1d1d1f;
+  --ink-2: #68686d;
+  --ink-3: #8e8e93;
+  --ink-4: #c7c7cc;
+  --rule: #e3e3e8;
+  --rule-strong: #d2d2d7;
+  --fill: #e8e8ed;
+  --fill-2: #eeeef1;
+  --fill-3: #f1f1f4;
+  --accent: #004788;
+  --accent-hover: #00386c;
+  --on-accent: #ffffff;
+  --accent-soft: #eaf1f8;
+  --accent-border: #b8cde2;
+  --accent-text: #004788;
+  --good: #1a7f37;
+  --scenario: #a04a00;
+  --risk: #d70015;
+  --focus: #0071e3;
+  --card-ring: rgba(0, 0, 0, 0.08);
+  --card-shadow: rgba(0, 0, 0, 0.05);
+  --scroll-thumb: rgba(29, 29, 31, 0.22);
+  --scroll-thumb-hover: rgba(29, 29, 31, 0.36);
+
+  /* WhatsApp thread palette tuned for neutral paper/surface harmony */
+  --wa-bubble: #e6f4ea;
+  --wa-bubble-border: #b7dfc2;
+  --wa-in: #ffffff;
+  --wa-bg: #f1f1f4;
+
+  /* SLA alert tones */
+  --sla-amber-bg: #fff6ea;
+  --sla-amber-border: #f0cf9e;
+  --sla-red-bg: #fff1f2;
+  --sla-red-border: #f5bfc3;
 }
 
 .dark {
-  --canvas: #0B0F17;
-  --surface: #111827;
-  --surface-subtle: #1E293B;
-  --surface-elevated: #172033;
-  --border: #1E293B;
-  --border-strong: #334155;
-  --ink: #F1F5F9;
-  --ink-muted: #CBD5E1;
-  --ink-subtle: #94A3B8;
-  --accent-soft: #172554;
-  --accent-border: #1E40AF;
-  --accent-text: #93C5FD;
-  --wa-bubble: #064E3B;
-  --wa-bubble-border: #047857;
-  --wa-in: #1E293B;
-  --wa-bg: #0D1418;
-  --sla-amber-bg: #451A03;
-  --sla-amber-border: #92400E;
-  --sla-red-bg: #450A0A;
-  --sla-red-border: #991B1B;
+  color-scheme: dark;
+  --paper: #000000;
+  --surface: #1c1c1e;
+  --raised: #2c2c2e;
+  --sidebar: #101012;
+  --control: #2c2c2e;
+  --ink: #f5f5f7;
+  --ink-2: #98989f;
+  --ink-3: #636366;
+  --ink-4: #48484a;
+  --rule: #38383a;
+  --rule-strong: #48484a;
+  --fill: #3d3d41;
+  --fill-2: #39393d;
+  --fill-3: #2c2c2e;
+  --accent: #5e9edc;
+  --accent-hover: #7bb1e5;
+  --on-accent: #000000;
+  --accent-soft: #1a2838;
+  --accent-border: #2e4c6b;
+  --accent-text: #8abdf0;
+  --good: #30d158;
+  --scenario: #ff9f0a;
+  --risk: #ff453a;
+  --focus: #409cff;
+  --card-ring: rgba(255, 255, 255, 0.06);
+  --card-shadow: transparent;
+  --scroll-thumb: rgba(245, 245, 247, 0.24);
+  --scroll-thumb-hover: rgba(245, 245, 247, 0.38);
+
+  --wa-bubble: #133120;
+  --wa-bubble-border: #1f5436;
+  --wa-in: #2c2c2e;
+  --wa-bg: #121214;
+
+  --sla-amber-bg: #362205;
+  --sla-amber-border: #6e460b;
+  --sla-red-bg: #381214;
+  --sla-red-border: #732528;
 }
 
 html,
 body {
-  background-color: var(--canvas);
+  background-color: var(--paper);
   color: var(--ink);
   font-family: "Inter", "Noto Sans Devanagari", "Noto Sans Tamil", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
 }
 
-/* Subtle industrial grid for WhatsApp chat container */
 .wa-canvas {
   background-color: var(--wa-bg);
-  background-image: radial-gradient(rgba(15, 23, 42, 0.05) 1px, transparent 1px);
-  background-size: 18px 18px;
+  background-image: radial-gradient(color-mix(in srgb, var(--ink) 6%, transparent) 1px, transparent 1px);
+  background-size: 20px 20px;
 }
 
-.dark .wa-canvas {
-  background-image: radial-gradient(rgba(241, 245, 249, 0.04) 1px, transparent 1px);
-}
-
-/* Slim scrollbars for dense ops panels */
 .ops-scroll::-webkit-scrollbar {
-  width: 6px;
-  height: 6px;
+  width: 10px;
+  height: 10px;
 }
 
 .ops-scroll::-webkit-scrollbar-track {
@@ -87,29 +122,48 @@ body {
 }
 
 .ops-scroll::-webkit-scrollbar-thumb {
-  background-color: var(--border-strong);
+  background-color: var(--scroll-thumb);
+  background-clip: content-box;
+  border: 3px solid transparent;
   border-radius: 9999px;
 }
 
-/* Tabular numbers everywhere for aligned KPIs and AWBs */
+.ops-scroll::-webkit-scrollbar-thumb:hover {
+  background-color: var(--scroll-thumb-hover);
+}
+
 .tabular-nums {
   font-variant-numeric: tabular-nums;
 }
 
 @layer utilities {
   .control-card {
-    @apply bg-surface border border-border rounded-lg shadow-[0_1px_2px_rgba(15,23,42,0.04)];
+    background-color: var(--surface);
+    border-radius: 12px;
+    box-shadow: 0 0 0 1px var(--card-ring), 0 1px 2px var(--card-shadow);
+    border: 1px solid var(--rule);
   }
   .control-btn {
-    @apply inline-flex items-center justify-center gap-1.5 rounded-md border border-border bg-surface px-3 py-1.5 text-xs font-medium text-ink transition-colors hover:bg-surface-subtle disabled:opacity-50 disabled:cursor-not-allowed;
+    @apply inline-flex shrink-0 items-center justify-center gap-1.5 rounded-control border border-border-strong bg-control px-3 py-1.5 text-xs font-medium text-ink whitespace-nowrap transition-colors hover:bg-fill-3 active:bg-fill-2 disabled:cursor-not-allowed disabled:opacity-45;
   }
   .control-btn-primary {
-    @apply inline-flex items-center justify-center gap-1.5 rounded-md bg-accent px-3 py-1.5 text-xs font-medium text-white transition-colors hover:bg-accent-hover disabled:opacity-50 disabled:cursor-not-allowed;
+    background-color: var(--accent);
+    color: var(--on-accent);
+    @apply inline-flex shrink-0 items-center justify-center gap-1.5 rounded-control px-3 py-1.5 text-xs font-medium whitespace-nowrap transition-colors disabled:cursor-not-allowed disabled:opacity-45;
+  }
+  .control-btn-primary:hover:not(:disabled) {
+    background-color: var(--accent-hover);
   }
   .control-input {
-    @apply w-full rounded-md border border-border bg-surface px-2.5 py-1.5 text-xs text-ink placeholder:text-ink-subtle focus:border-accent focus:outline-none focus:ring-1 focus:ring-accent;
+    @apply w-full rounded-control border border-border-strong bg-control px-2.5 py-1.5 text-xs text-ink placeholder:text-ink-subtle focus:border-focus focus:outline-none;
+  }
+  .control-input:focus {
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--focus) 22%, transparent);
   }
   .control-select {
-    @apply rounded-md border border-border bg-surface px-2.5 py-1.5 text-xs text-ink focus:border-accent focus:outline-none focus:ring-1 focus:ring-accent;
+    @apply rounded-control border border-border-strong bg-control px-2.5 py-1.5 text-xs text-ink focus:border-focus focus:outline-none;
+  }
+  .control-select:focus {
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--focus) 22%, transparent);
   }
 }

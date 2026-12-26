@@ -269,7 +269,10 @@ function normalizeMetrics(raw: Record<string, unknown>): MetricsResponse {
 export const api = {
   health: () => request<HealthResponse>("/api/health"),
 
-  listConversations: async (params: ConversationFilterParams = {}): Promise<ConversationSummary[]> => {
+  listConversations: async (
+    params: ConversationFilterParams = {},
+    opts?: { signal?: AbortSignal }
+  ): Promise<ConversationSummary[]> => {
     const qs = new URLSearchParams();
     Object.entries(params).forEach(([k, v]) => {
       if (v !== undefined && v !== null && String(v).trim() !== "" && v !== "all") {
@@ -277,7 +280,7 @@ export const api = {
       }
     });
     const suffix = qs.toString() ? `?${qs.toString()}` : "";
-    const data = await request<unknown>(`/api/ops/conversations${suffix}`);
+    const data = await request<unknown>(`/api/ops/conversations${suffix}`, { signal: opts?.signal });
     const list = Array.isArray(data)
       ? data
       : data && typeof data === "object" && "conversations" in data
@@ -288,9 +291,22 @@ export const api = {
     return (list as Record<string, unknown>[]).map(normalizeConversationSummary);
   },
 
-  getConversation: async (id: string, unmask = false): Promise<ConversationDetail> => {
-    const qs = unmask ? "?unmask=true" : "";
-    const data = await request<Record<string, unknown>>(`/api/ops/conversations/${encodeURIComponent(id)}${qs}`);
+  getConversation: async (
+    id: string,
+    unmask = false,
+    opts?: { signal?: AbortSignal; adminToken?: string; reason?: string }
+  ): Promise<ConversationDetail> => {
+    const qs = new URLSearchParams();
+    if (unmask) qs.set("unmask", "true");
+    if (unmask && opts?.reason?.trim()) qs.set("reason", opts.reason.trim());
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    const headers: Record<string, string> = {};
+    if (opts?.adminToken?.trim()) headers["X-Ops-Admin-Token"] = opts.adminToken.trim();
+    if (opts?.reason?.trim()) headers["X-Ops-Reason"] = opts.reason.trim();
+    const data = await request<Record<string, unknown>>(
+      `/api/ops/conversations/${encodeURIComponent(id)}${suffix}`,
+      { signal: opts?.signal, headers }
+    );
     return normalizeConversationDetail(data);
   },
 

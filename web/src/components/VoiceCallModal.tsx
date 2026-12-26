@@ -2,14 +2,15 @@
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  ArrowCounterClockwise,
   CheckCircle,
   Microphone,
   MicrophoneSlash,
   PaperPlaneRight,
+  Pause,
   PhoneCall,
   PhoneDisconnect,
-  SpeakerHigh,
-  SpeakerSlash,
+  Play,
   WarningCircle,
   X,
 } from "@phosphor-icons/react";
@@ -108,13 +109,19 @@ export function VoiceCallModal({
   const [tmsAction, setTmsAction] = useState<Record<string, unknown> | string | null>(null);
   const [outcome, setOutcome] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [ttsMuted, setTtsMuted] = useState(false);
-  const [ttsAvailable, setTtsAvailable] = useState(false);
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [audioSourceLabel, setAudioSourceLabel] = useState<"server" | "browser" | "unavailable">("server");
   const [inputText, setInputText] = useState("");
   const [sending, setSending] = useState(false);
   const [listening, setListening] = useState(false);
   const recognitionRef = useRef<SpeechRecognitionInstance | null>(null);
+  const audioRef = useRef<HTMLAudioElement | null>(null);
   const startedRef = useRef(false);
+
+  const serverAudioUrl = useMemo(() => {
+    if (!conversationId) return "";
+    return `/api/voice/audio/${encodeURIComponent(conversationId)}?language=${encodeURIComponent(callLang)}`;
+  }, [conversationId, callLang]);
 
   const fallbackDateInfo = useMemo(() => getNextValidISTDateInfo(), []);
   const rawDateLabel = nextDateLabel || fallbackDateInfo.label;
@@ -135,53 +142,21 @@ export function VoiceCallModal({
     setCallLang(language || "en");
   }, [language]);
 
-  useEffect(() => {
-    if (typeof window === "undefined" || !("speechSynthesis" in window)) {
-      setTtsAvailable(false);
-      return;
+  const stopAllAudio = useCallback(() => {
+    const audio = audioRef.current;
+    if (audio) {
+      try {
+        audio.pause();
+        audio.currentTime = 0;
+      } catch {
+        // Ignore media reset error
+      }
     }
-    const updateVoices = () => {
-      try {
-        const voices = window.speechSynthesis.getVoices();
-        setTtsAvailable(Array.isArray(voices) && voices.length > 0);
-      } catch {
-        setTtsAvailable(false);
-      }
-    };
-    updateVoices();
-    const prevHandler = window.speechSynthesis.onvoiceschanged;
-    window.speechSynthesis.onvoiceschanged = updateVoices;
-    return () => {
-      if ("speechSynthesis" in window) {
-        window.speechSynthesis.onvoiceschanged = prevHandler ?? null;
-      }
-    };
-  }, []);
-
-  const speakText = useCallback(
-    (text: string, lang: string) => {
-      if (ttsMuted || !ttsAvailable || !text || typeof window === "undefined" || !("speechSynthesis" in window)) {
-        return;
-      }
-      try {
-        window.speechSynthesis.cancel();
-        const utter = new SpeechSynthesisUtterance(text);
-        utter.lang = SPEECH_LANG_MAP[lang] || "en-IN";
-        utter.rate = 0.96;
-        window.speechSynthesis.speak(utter);
-      } catch {
-        // Graceful text fallback when synthesis is blocked or unsupported
-      }
-    },
-    [ttsAvailable, ttsMuted]
-  );
-
-  const stopSpeech = useCallback(() => {
     if (typeof window !== "undefined" && "speechSynthesis" in window) {
       try {
         window.speechSynthesis.cancel();
       } catch {
-        // Ignore
+        // Ignore synthesis cancel error
       }
     }
     if (recognitionRef.current) {
@@ -192,15 +167,90 @@ export function VoiceCallModal({
       }
       setListening(false);
     }
+    setIsPlaying(false);
   }, []);
 
+  const playBrowserFallback = useCallback(
+    (text: string, lang: string) => {
+      if (!text || typeof window === "undefined" || !("speechSynthesis" in window)) {
+        setAudioSourceLabel("unavailable");
+        setIsPlaying(false);
+        return;
+      }
+      try {
+        window.speechSynthesis.cancel();
+        const utter = new SpeechSynthesisUtterance(text);
+        utter.lang = SPEECH_LANG_MAP[lang] || "en-IN";
+        utter.rate = 0.96;
+        utter.onend = () => setIsPlaying(false);
+        utter.onerror = () => setIsPlaying(false);
+        setAudioSourceLabel("browser");
+        setIsPlaying(true);
+        window.speechSynthesis.speak(utter);
+      } catch {
+        setAudioSourceLabel("unavailable");
+        setIsPlaying(false);
+      }
+    },
+    []
+  );
+
+  const playServerAudio = useCallback(
+    async (restart = false, fallbackText?: string, fallbackLang?: string) => {
+      // Never play both server <audio> and browser speechSynthesis simultaneously.
+      if (typeof window !== "undefined" && "speechSynthesis" in window) {
+        try {
+          window.speechSynthesis.cancel();
+        } catch {
+          // Ignore
+        }
+      }
+      const audio = audioRef.current;
+      if (!audio || !serverAudioUrl) {
+        if (fallbackText) playBrowserFallback(fallbackText, fallbackLang || callLang);
+        return;
+      }
+      try {
+        if (restart) {
+          audio.currentTime = 0;
+        }
+        setAudioSourceLabel("server");
+        await audio.play();
+        setIsPlaying(true);
+      } catch {
+        const textToSpeak = fallbackText || spokenScript;
+        if (textToSpeak) {
+          playBrowserFallback(textToSpeak, fallbackLang || callLang);
+        } else {
+          setIsPlaying(false);
+        }
+      }
+    },
+    [callLang, playBrowserFallback, serverAudioUrl, spokenScript]
+  );
+
+  const togglePlayPause = useCallback(() => {
+    if (isPlaying) {
+      stopAllAudio();
+      return;
+    }
+    void playServerAudio(false, spokenScript, callLang);
+  }, [callLang, isPlaying, playServerAudio, spokenScript, stopAllAudio]);
+
+  const handleReplay = useCallback(() => {
+    stopAllAudio();
+    void playServerAudio(true, spokenScript, callLang);
+  }, [callLang, playServerAudio, spokenScript, stopAllAudio]);
+
   const initiateCall = useCallback(async () => {
+    stopAllAudio();
     setCallState("ringing");
     setErrorMsg(null);
     setTmsAction(null);
     setOutcome(null);
     setTranscript([]);
     setSpokenScript("");
+    setAudioSourceLabel("server");
 
     try {
       const res = await api.startVoiceCall(conversationId, callLang);
@@ -225,13 +275,12 @@ export function VoiceCallModal({
 
       window.setTimeout(() => {
         setCallState((prev) => (prev === "ringing" ? "connected" : prev));
-        speakText(initialScript, res.language || callLang);
-      }, 350);
+      }, 300);
     } catch (err) {
       setCallState("error");
       setErrorMsg(err instanceof Error ? err.message : "Failed to start voice call.");
     }
-  }, [callLang, conversationId, speakText]);
+  }, [callLang, conversationId, stopAllAudio]);
 
   useEffect(() => {
     if (open && !startedRef.current) {
@@ -240,14 +289,26 @@ export function VoiceCallModal({
     }
     if (!open) {
       startedRef.current = false;
-      stopSpeech();
+      stopAllAudio();
     }
-  }, [open, initiateCall, stopSpeech]);
+  }, [open, initiateCall, stopAllAudio]);
+
+  useEffect(() => {
+    return () => {
+      stopAllAudio();
+    };
+  }, [stopAllAudio]);
+
+  // Stop audio if switching to a different conversation while modal stays mounted.
+  useEffect(() => {
+    stopAllAudio();
+  }, [conversationId, stopAllAudio]);
 
   const sendTurn = async (payload: { dtmf?: string; text?: string }) => {
     if (!callId || sending || callState === "ended" || callState === "error") return;
     setSending(true);
     setErrorMsg(null);
+    stopAllAudio();
 
     const localEntry: TranscriptEntry = payload.dtmf
       ? { speaker: "dtmf", text: `Pressed DTMF ${payload.dtmf}`, dtmf: payload.dtmf }
@@ -264,7 +325,6 @@ export function VoiceCallModal({
       }
       if (replyText) {
         setSpokenScript(replyText);
-        speakText(replyText, res.language || callLang);
       }
       if (res.tms_action) {
         setTmsAction(res.tms_action as Record<string, unknown> | string);
@@ -279,7 +339,6 @@ export function VoiceCallModal({
       setInputText("");
       onCallUpdated?.();
     } catch (err) {
-      // Roll back optimistic transcript entry on failure
       setTranscript((prev) => prev.filter((item) => item !== localEntry));
       setErrorMsg(err instanceof Error ? err.message : "Voice turn failed.");
     } finally {
@@ -325,7 +384,7 @@ export function VoiceCallModal({
   };
 
   const handleClose = () => {
-    stopSpeech();
+    stopAllAudio();
     onCallUpdated?.();
     onClose();
   };
@@ -337,30 +396,33 @@ export function VoiceCallModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-[1px]"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4 backdrop-blur-[2px]"
       role="dialog"
       aria-modal="true"
       aria-labelledby="voice-modal-title"
       data-testid="voice-call-modal"
     >
-      <div className="flex max-h-[90vh] w-full max-w-2xl flex-col overflow-hidden rounded-lg border border-border bg-surface shadow-xl">
+      <div className="flex max-h-[90vh] w-full max-w-2xl flex-col overflow-hidden rounded-card border border-rule bg-surface shadow-2xl">
         {/* Header */}
-        <div className="flex items-center justify-between border-b border-border bg-surface-subtle px-4 py-3">
+        <div className="flex items-center justify-between border-b border-rule bg-fill-3 px-4 py-3">
           <div className="flex items-center gap-2.5">
-            <div className="flex h-8 w-8 items-center justify-center rounded-md bg-accent text-white">
+            <div
+              className="flex h-8 w-8 items-center justify-center rounded-control"
+              style={{ backgroundColor: "var(--accent)", color: "var(--on-accent)" }}
+            >
               <PhoneCall size={16} weight="bold" />
             </div>
             <div>
               <h2 id="voice-modal-title" className="text-sm font-semibold text-ink">
-                Interactive Browser Voice Simulator (TwiML Adapter)
+                Outbound Voice Simulator (TwiML Adapter)
               </h2>
-              <div className="flex flex-wrap items-center gap-2 font-mono text-[11px] text-ink-muted">
+              <div className="flex flex-wrap items-center gap-2 font-mono text-[11px] text-ink-muted tabular-nums">
                 <span>{awb}</span>
-                <span className="text-border-strong">|</span>
+                <span className="text-rule-strong">|</span>
                 <span>{customerName}</span>
                 {codAmount !== undefined && (
                   <>
-                    <span className="text-border-strong">|</span>
+                    <span className="text-rule-strong">|</span>
                     <span>COD {formatINRWhole(codAmount)}</span>
                   </>
                 )}
@@ -371,14 +433,14 @@ export function VoiceCallModal({
           <div className="flex items-center gap-2">
             <span
               data-testid="voice-call-status"
-              className={`rounded border px-2 py-0.5 font-mono text-[10px] font-semibold uppercase ${
+              className={`rounded-control border px-2 py-0.5 font-mono text-[10px] font-semibold uppercase ${
                 callState === "connected"
-                  ? "border-emerald-300 bg-emerald-50 text-emerald-700 dark:border-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300"
+                  ? "border-rule bg-wa-bubble text-good"
                   : callState === "ringing"
-                    ? "border-sla-amber-border bg-sla-amber-bg text-amber-800 dark:text-amber-300"
+                    ? "border-sla-amber-border bg-sla-amber-bg text-warn"
                     : callState === "error"
-                      ? "border-sla-red-border bg-sla-red-bg text-red-700 dark:text-red-300"
-                      : "border-border bg-surface text-ink-muted"
+                      ? "border-sla-red-border bg-sla-red-bg text-risk"
+                      : "border-rule bg-surface text-ink-muted"
               }`}
             >
               {callState === "ringing"
@@ -395,7 +457,7 @@ export function VoiceCallModal({
               type="button"
               onClick={handleClose}
               aria-label="Close voice modal"
-              className="inline-flex h-7 w-7 items-center justify-center rounded-md border border-border bg-surface text-ink hover:bg-surface-subtle"
+              className="inline-flex h-7 w-7 items-center justify-center rounded-control border border-rule-strong bg-control text-ink hover:bg-fill-3"
             >
               <X size={14} />
             </button>
@@ -403,64 +465,77 @@ export function VoiceCallModal({
         </div>
 
         {/* Body */}
-        <div className="ops-scroll flex flex-1 flex-col gap-3 overflow-y-auto p-4">
-          {/* Audio controls & language */}
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-surface-subtle px-3 py-2 text-xs">
+        <div className="ops-scroll flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto p-4">
+          {/* Single unified audio player (server TTS primary, browser fallback only on error) */}
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-control border border-rule bg-fill-3 px-3 py-2.5 text-xs">
             <div className="flex flex-wrap items-center gap-2">
-              <span className="font-medium text-ink-muted">Script language:</span>
-              <span className="rounded border border-border bg-surface px-2 py-0.5 font-mono text-[11px] font-medium text-ink">
+              <span className="font-medium text-ink-muted">Language:</span>
+              <span className="rounded-control border border-rule bg-surface px-2 py-0.5 font-mono text-[11px] font-medium text-ink">
                 {LANGUAGE_LABELS[callLang] || callLang}
               </span>
-              {!ttsAvailable && (
-                <span className="text-[11px] font-medium text-amber-800 dark:text-amber-300">
-                  Browser voice unavailable; server audio active below
-                </span>
-              )}
+              <span className="font-mono text-[10px] text-ink-subtle">
+                {audioSourceLabel === "server"
+                  ? "Server TTS audio"
+                  : audioSourceLabel === "browser"
+                    ? "Browser voice fallback"
+                    : "Audio unavailable"}
+              </span>
             </div>
+
             {conversationId && (
               <audio
-                controls
-                preload="none"
+                ref={audioRef}
+                preload="metadata"
                 data-testid="voice-server-audio"
-                src={`/api/voice/audio/${encodeURIComponent(conversationId)}?language=${encodeURIComponent(callLang)}`}
-                className="h-7 max-w-[230px]"
-              >
-                Your browser does not support audio playback.
-              </audio>
+                src={serverAudioUrl}
+                onPlay={() => setIsPlaying(true)}
+                onPause={() => setIsPlaying(false)}
+                onEnded={() => setIsPlaying(false)}
+                onError={() => {
+                  setIsPlaying(false);
+                  if (spokenScript) {
+                    setAudioSourceLabel("browser");
+                  }
+                }}
+                className="hidden"
+              />
             )}
+
             <div className="flex items-center gap-2">
               <button
                 type="button"
-                disabled={!ttsAvailable}
-                onClick={() => {
-                  const next = !ttsMuted;
-                  setTtsMuted(next);
-                  if (next) stopSpeech();
-                }}
-                className="control-btn py-1"
+                onClick={togglePlayPause}
+                disabled={!serverAudioUrl && !spokenScript}
+                data-testid="voice-play-toggle"
+                className="control-btn-primary py-1.5"
               >
-                {ttsMuted || !ttsAvailable ? <SpeakerSlash size={13} /> : <SpeakerHigh size={13} />}
-                {!ttsAvailable ? "Text Only" : ttsMuted ? "Audio Muted" : "TTS On"}
+                {isPlaying ? <Pause size={13} weight="fill" /> : <Play size={13} weight="fill" />}
+                {isPlaying ? "Pause" : "Play"}
               </button>
-              {spokenScript && ttsAvailable && (
-                <button type="button" onClick={() => speakText(spokenScript, callLang)} className="control-btn py-1">
-                  Replay Script
-                </button>
-              )}
+              <button
+                type="button"
+                onClick={handleReplay}
+                disabled={!serverAudioUrl && !spokenScript}
+                data-testid="voice-replay-button"
+                className="control-btn py-1.5"
+              >
+                <ArrowCounterClockwise size={13} />
+                Replay
+              </button>
             </div>
           </div>
 
           {errorMsg && (
-            <div className="flex items-center gap-2 rounded-md border border-sla-red-border bg-sla-red-bg px-3 py-2 text-xs text-red-700 dark:text-red-300">
+            <div className="flex items-center gap-2 rounded-control border border-sla-red-border bg-sla-red-bg px-3 py-2 text-xs text-risk">
               <WarningCircle size={15} weight="bold" className="shrink-0" />
               <span>{errorMsg}</span>
             </div>
           )}
 
           {/* Live Transcript */}
-          <div className="rounded-md border border-border bg-canvas p-3">
+          <div className="rounded-control border border-rule bg-paper p-3">
             <div className="mb-2 text-[10px] font-semibold uppercase tracking-wider text-ink-subtle">
-              Live Call Transcript
+              Call Transcript
             </div>
             <div className="ops-scroll flex max-h-48 flex-col gap-2 overflow-y-auto text-xs">
               {transcript.length === 0 ? (
@@ -469,12 +544,12 @@ export function VoiceCallModal({
                 transcript.map((entry, idx) => (
                   <div
                     key={idx}
-                    className={`rounded border px-2.5 py-1.5 ${
+                    className={`rounded-control border px-2.5 py-1.5 ${
                       entry.speaker === "agent"
                         ? "border-accent-border bg-accent-soft text-ink"
                         : entry.speaker === "dtmf"
-                          ? "border-sla-amber-border bg-sla-amber-bg font-mono text-[11px] text-amber-900 dark:text-amber-200"
-                          : "border-border bg-surface text-ink"
+                          ? "border-sla-amber-border bg-sla-amber-bg font-mono text-[11px] text-warn"
+                          : "border-rule bg-surface text-ink"
                     }`}
                   >
                     <span className="mr-2 font-mono text-[10px] font-semibold uppercase text-ink-subtle">
@@ -490,7 +565,7 @@ export function VoiceCallModal({
           {/* DTMF Keypad */}
           <div>
             <div className="mb-1.5 text-[10px] font-semibold uppercase tracking-wider text-ink-subtle">
-              DTMF Keypad {callState === "ended" ? "(Call ended - press Redial to start again)" : ""}
+              DTMF Keypad {callState === "ended" ? "(Call ended, press Redial to start again)" : ""}
             </div>
             <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
               {dtmfKeys.map((item) => (
@@ -500,7 +575,7 @@ export function VoiceCallModal({
                   disabled={controlsDisabled}
                   onClick={() => void sendTurn({ dtmf: item.key })}
                   data-testid={`dtmf-${item.key}`}
-                  className="flex flex-col items-start rounded-md border border-border bg-surface px-3 py-2 text-left transition-colors hover:border-accent hover:bg-accent-soft disabled:cursor-not-allowed disabled:opacity-50"
+                  className="flex flex-col items-start rounded-control border border-rule-strong bg-control px-3 py-2 text-left transition-colors hover:border-focus hover:bg-accent-soft disabled:cursor-not-allowed disabled:opacity-45"
                 >
                   <span className="font-mono text-sm font-bold text-accent-text">{item.key}</span>
                   <span className="text-[11px] font-medium text-ink">{item.label}</span>
@@ -524,8 +599,8 @@ export function VoiceCallModal({
               type="button"
               onClick={toggleMic}
               disabled={controlsDisabled}
-              className={`inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-md border border-border bg-surface text-ink hover:bg-surface-subtle disabled:opacity-50 ${
-                listening ? "border-red-400 bg-sla-red-bg text-red-700" : ""
+              className={`inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-control border border-rule-strong bg-control text-ink hover:bg-fill-3 disabled:opacity-45 ${
+                listening ? "border-risk bg-sla-red-bg text-risk" : ""
               }`}
               title={listening ? "Stop microphone" : "Speak reply"}
               aria-label="Toggle microphone input"
@@ -554,21 +629,21 @@ export function VoiceCallModal({
           {(tmsAction || outcome) && (
             <div
               data-testid="voice-tms-confirmation"
-              className="rounded-md border border-emerald-300 bg-emerald-50 p-3 text-xs text-emerald-900 dark:border-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-200"
+              className="rounded-control border border-wa-bubble-border bg-wa-bubble p-3 text-xs text-ink"
             >
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-1.5 font-semibold">
+                <div className="flex items-center gap-1.5 font-semibold text-good">
                   <CheckCircle size={15} weight="bold" />
                   Call Outcome Recorded
                 </div>
                 {outcome && (
-                  <span className="rounded border border-emerald-300 bg-surface px-2 py-0.5 font-mono text-[10px] font-semibold uppercase text-emerald-800 dark:border-emerald-700 dark:text-emerald-300">
+                  <span className="rounded-control border border-rule bg-surface px-2 py-0.5 font-mono text-[10px] font-semibold uppercase text-good">
                     {outcome.replace(/_/g, " ")}
                   </span>
                 )}
               </div>
               {confirmationFields.length > 0 && (
-                <dl className="mt-2 grid grid-cols-1 gap-1.5 rounded border border-emerald-200 bg-surface/90 p-2.5 sm:grid-cols-2 dark:border-emerald-800">
+                <dl className="mt-2 grid grid-cols-1 gap-1.5 rounded-control border border-rule bg-surface p-2.5 sm:grid-cols-2">
                   {confirmationFields.map((field) => (
                     <div key={`${field.label}-${field.value}`} className="flex flex-col">
                       <dt className="text-[10px] font-semibold uppercase tracking-wide text-ink-subtle">
@@ -584,7 +659,7 @@ export function VoiceCallModal({
         </div>
 
         {/* Footer */}
-        <div className="flex items-center justify-between border-t border-border bg-surface-subtle px-4 py-2.5">
+        <div className="flex items-center justify-between border-t border-rule bg-fill-3 px-4 py-2.5">
           <span className="font-mono text-[10px] text-ink-subtle">
             Adapter: browser simulator (Exotel rate card ~₹0.80/min)
           </span>
@@ -604,7 +679,7 @@ export function VoiceCallModal({
             <button
               type="button"
               onClick={handleClose}
-              className="inline-flex items-center gap-1.5 rounded-md border border-red-300 bg-sla-red-bg px-3 py-1.5 text-xs font-medium text-red-700 hover:bg-red-100 dark:border-red-800 dark:text-red-300"
+              className="inline-flex items-center gap-1.5 rounded-control border border-sla-red-border bg-sla-red-bg px-3 py-1.5 text-xs font-medium text-risk hover:opacity-90"
             >
               <PhoneDisconnect size={14} weight="bold" />
               {callState === "ended" ? "Close" : "End Call"}

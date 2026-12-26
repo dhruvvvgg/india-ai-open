@@ -361,6 +361,39 @@ def synthesize_wav_tone_fallback(duration_sec: float = 0.5, sample_rate: int = 8
     return buf.getvalue()
 
 
+_MONTH_EXPANSIONS: tuple[tuple[str, str], ...] = (
+    (r"\bJan\.?\b", "January"),
+    (r"\bFeb\.?\b", "February"),
+    (r"\bMar\.?\b", "March"),
+    (r"\bApr\.?\b", "April"),
+    (r"\bJun\.?\b", "June"),
+    (r"\bJul\.?\b", "July"),
+    (r"\bAug\.?\b", "August"),
+    (r"\bSep\.?\b", "September"),
+    (r"\bSept\.?\b", "September"),
+    (r"\bOct\.?\b", "October"),
+    (r"\bNov\.?\b", "November"),
+    (r"\bDec\.?\b", "December"),
+    (r"\bMon\.?\b", "Monday"),
+    (r"\bTue\.?\b", "Tuesday"),
+    (r"\bWed\.?\b", "Wednesday"),
+    (r"\bThu\.?\b", "Thursday"),
+    (r"\bFri\.?\b", "Friday"),
+    (r"\bSat\.?\b", "Saturday"),
+    (r"\bSun\.?\b", "Sunday"),
+)
+
+
+def expand_spoken_months(text: str) -> str:
+    """Expand short month/weekday abbreviations so TTS pronounces '28 Dec' as '28 December'."""
+    import re
+
+    out = text or ""
+    for pat, full in _MONTH_EXPANSIONS:
+        out = re.sub(pat, full, out)
+    return out
+
+
 def synthesize_voice_audio(
     text: str,
     language: str,
@@ -371,7 +404,7 @@ def synthesize_voice_audio(
     import hashlib
 
     cfg = settings or load_settings()
-    clean = (text or "").strip()[:1200]
+    clean = expand_spoken_months((text or "").strip())[:1200]
     cache_key = hashlib.sha256(f"{language}:{clean}".encode("utf-8")).hexdigest()
     if cache_key in _TTS_CACHE:
         data, media_type = _TTS_CACHE[cache_key]
@@ -403,4 +436,5 @@ def synthesize_voice_audio(
 
     wav_bytes = synthesize_wav_tone_fallback()
     return wav_bytes, "audio/wav", "wav_fallback"
+
 

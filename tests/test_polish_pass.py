@@ -462,3 +462,33 @@ def test_trai_ist_quiet_hours_defers_proactive_cron_unless_forced(
     assert active.json()["quiet_hours_deferred"] == 0
 
 
+def test_expand_spoken_months_and_tts_payload(monkeypatch: pytest.MonkeyPatch) -> None:
+    import httpx
+    from app.config import load_settings
+    from app.voice import _TTS_CACHE, expand_spoken_months, synthesize_voice_audio
+
+    assert expand_spoken_months("Re-attempt on Mon 28 Dec") == "Re-attempt on Monday 28 December"
+    assert expand_spoken_months("5 Jan, 14 Feb, 22 Mar, 9 Apr, 11 Jun, 7 Jul, 15 Aug, 3 Sep, 20 Oct, 30 Nov, 25 Dec") == (
+        "5 January, 14 February, 22 March, 9 April, 11 June, 7 July, 15 August, 3 September, 20 October, 30 November, 25 December"
+    )
+
+    seen_inputs: list[str] = []
+
+    def _mock_tts(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        seen_inputs.append(body["input"])
+        return httpx.Response(200, content=b"ID3" + b"\x00" * 256, headers={"Content-Type": "audio/mpeg"})
+
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test-tts-months")
+    _TTS_CACHE.clear()
+    data, media_type, source = synthesize_voice_audio(
+        "Please expect delivery on Mon 28 Dec morning.",
+        "en",
+        settings=load_settings(),
+        transport=httpx.MockTransport(_mock_tts),
+    )
+    assert media_type == "audio/mpeg" and source == "openai_tts" and len(data) > 128
+    assert seen_inputs == ["Please expect delivery on Monday 28 December morning."]
+
+
+
