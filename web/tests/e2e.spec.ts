@@ -152,11 +152,26 @@ test.describe("Dellivery NDR Rescue Console E2E", () => {
 
     const piiBtn = page.locator("[data-testid='pii-toggle']");
     await piiBtn.click();
-    await expect(piiBtn).toContainText("Mask PII");
-    const unmaskedPhoneText = (await phoneEl.textContent()) || "";
-    expect(unmaskedPhoneText).not.toBe(maskedPhoneText);
-    expect(unmaskedPhoneText).toMatch(/\d{4,}/);
-    await piiBtn.click();
+    await expect(page.locator("[data-testid='pii-unmask-popover']")).toBeVisible({ timeout: 5000 });
+    const adminToken = process.env.E2E_OPS_ADMIN_TOKEN || "";
+    if (adminToken) {
+      await page.fill("[data-testid='pii-admin-token-input']", adminToken);
+      await page.fill("[data-testid='pii-reason-input']", "Playwright E2E check");
+      await page.click("[data-testid='pii-unmask-submit']");
+      await expect(piiBtn).toContainText("Mask PII", { timeout: 5000 });
+      const unmaskedPhoneText = (await phoneEl.textContent()) || "";
+      expect(unmaskedPhoneText).not.toBe(maskedPhoneText);
+      expect(unmaskedPhoneText).toMatch(/\d{4,}/);
+      await piiBtn.click();
+      await expect(piiBtn).toContainText("Unmask PII");
+    } else {
+      await page.click("[data-testid='pii-unmask-submit']");
+      await expect(page.locator("[data-testid='pii-unmask-error']")).toContainText(
+        "Admin token required to unmask PII"
+      );
+      await page.getByRole("button", { name: "Cancel" }).click();
+      await expect(page.locator("[data-testid='pii-unmask-popover']")).toBeHidden();
+    }
 
     // Human takeover flow
     const takeoverBtn = page.locator("[data-testid='takeover-button']");
