@@ -4,7 +4,7 @@ I built Dellivery NDR Rescue to handle failed cash-on-delivery (COD) deliveries 
 
 Live demo: https://dellivery-ndr-rescue-seven.vercel.app (Vercel `sin1` Singapore, Neon Postgres `ap-southeast-1`, live `gpt-6.2-sol`, and `openai_tts`).
 
-[Live demo](#live-demo) | [Quick verification](#quick-verification) | [Requirements map](#requirements-map) | [Capability honesty](#capability-honesty) | [Evaluation results](#evaluation-results) | [AI usage log](#ai-usage-log) | [TMS quirks & rate math](#tms-sandbox-quirks-and-rate-limit-math) | [Local setup](#local-setup-and-verification)
+[Live demo](#live-demo) | [Architecture](ARCHITECTURE.md) | [Discovery note](docs/discovery.md) | [Test access](#test-logins-and-access) | [Capability honesty](#capability-honesty) | [Evaluation results](#evaluation-results) | [AI usage log](#ai-usage-log) | [Local setup](#local-setup-and-verification)
 
 ---
 
@@ -16,6 +16,12 @@ Live demo: https://dellivery-ndr-rescue-seven.vercel.app (Vercel `sin1` Singapor
 - Evaluation results & unit economics (`/analytics/`): https://dellivery-ndr-rescue-seven.vercel.app/analytics/
 
 ![Ops Control Tower](docs/assets/ops-console.png)
+
+## Test logins and access
+
+- **Read-only live UI:** The Ops Control Tower, Chat & Voice Simulator, Brand Policy viewer, and Analytics dashboard open directly in an incognito browser with no login wall.
+- **Privileged operator writes (fail-closed):** `PUT /api/ops/brands/{brand}`, `?unmask=true`, `include_eval=true`, and `/api/jobs/run-reminders` return `401`/`403` unless `OPS_ADMIN_TOKEN` or `CRON_SECRET` is configured and sent in request headers.
+- **Environment reference:** Copy [`.env.example`](.env.example) to `.env` for local runs. Real credentials are never committed to the repository.
 
 ## Capability honesty
 
@@ -77,6 +83,10 @@ curl -sS -X POST https://dellivery-ndr-rescue-seven.vercel.app/api/eval/conversa
 ## Evaluation results
 
 ![Holdout progression](docs/assets/eval-scorecard.svg)
+
+![Frozen Holdout Comparison](docs/assets/eval-comparison.png)
+
+![Language and Guardrail Breakdown](docs/assets/eval-breakdown.png)
 
 | Suite | Mode / Scope | Raw First Pass | Post-Fix Regression | Safety Violations |
 | --- | --- | --- | --- | --- |
