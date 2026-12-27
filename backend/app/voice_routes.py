@@ -206,6 +206,37 @@ def start_voice_call(
     return payload
 
 
+def _map_executed_action_to_voice_outcome(action_executed: str | None) -> str | None:
+    """Map only an action actually executed on THIS turn to a terminal voice outcome."""
+    mapping = {
+        "reattempt": "REATTEMPT",
+        "address_update": "ADDRESS_UPDATE",
+        "prepaid": "PREPAID_SWITCH",
+        "rto": "RTO",
+        "opt_out": "OPT_OUT",
+        "handoff": "HANDOFF",
+        "whatsapp_link": "WHATSAPP_LINK",
+    }
+    if not action_executed:
+        return None
+    return mapping.get(str(action_executed).strip().lower())
+
+
+def _consecutive_unclear_count(transcript: list[dict[str, Any]]) -> int:
+    """Count trailing consecutive unclear agent turns on this call."""
+    count = 0
+    for entry in reversed(transcript):
+        speaker = str(entry.get("speaker") or "")
+        if speaker == "customer" or speaker == "dtmf":
+            continue
+        if speaker == "agent":
+            if entry.get("kind") == "voice_unclear":
+                count += 1
+            else:
+                break
+    return count
+
+
 def _process_voice_turn(
     db: Session,
     call: VoiceCall,
@@ -214,7 +245,211 @@ def _process_voice_turn(
     dtmf_input: str | None,
     spoken_input: str | None,
 ) -> dict[str, Any]:
+    from .agent import _log_timeline, _msg_reminder, _save_outbound
+    from .pii import PIIVault
+    from .voice import (
+        adapt_text_for_voice,
+        classify_voice_intent,
+        get_voice_ack_script,
+        get_voice_reconciliation_script,
+        get_voice_repeat_menu_script,
+        get_voice_unclear_script,
+    )
+
     client = _resolve_tms_client(conv)
+    now = now_utc()
+    transcript = json_loads(call.transcript_json, []) or []
+    lang = str(call.language or conv.language or "en").strip().lower()
+    if lang not in ("en", "hinglish", "hi", "ta"):
+        lang = "en"
+
+    # If shipment is locked in NEEDS_RECONCILIATION, do not offer automated rescheduling.
+    if conv.outcome == "NEEDS_RECONCILIATION":
+        if dtmf_input:
+            transcript.append({"speaker": "dtmf", "text": f"Pressed {dtmf_input}", "dtmf": dtmf_input, "timestamp": _iso(now)})
+            call.dtmf_digits = (call.dtmf_digits or "") + dtmf_input
+        elif spoken_input:
+            transcript.append({"speaker": "customer", "text": spoken_input, "dtmf": None, "timestamp": _iso(now)})
+        agent_reply = get_voice_reconciliation_script(lang, conv.awb)
+        transcript.append({"speaker": "agent", "text": agent_reply, "dtmf": None, "timestamp": _iso(now)})
+        call.transcript_json = json_dumps(transcript)
+        call.duration_sec = _elapsed_duration_sec(call, now)
+        call.estimated_cost_inr = estimate_voice_cost_inr(call.duration_sec, load_settings())
+        call.outcome = "HANDOFF"
+        call.status = "COMPLETED"
+        call.updated_at = now
+        _log_timeline(db, conv, "VOICE_RECONCILIATION_HANDOFF", f"Voice call escalated shipment locked in NEEDS_RECONCILIATION ({conv.awb})")
+        db.commit()
+        next_iso, next_label = _next_valid_ist_date_and_label(lang)
+        return {
+            "call_id": call.id,
+            "status": call.status,
+            "language": lang,
+            "agent_text": agent_reply,
+            "spoken_script": agent_reply,
+            "outcome": "HANDOFF",
+            "ended": True,
+            "tms_action": None,
+            "transcript": transcript,
+            "duration_sec": call.duration_sec,
+            "estimated_cost_inr": call.estimated_cost_inr,
+            "next_iso_date": next_iso,
+            "next_date_label": next_label,
+        }
+
+    # Spoken intent routing BEFORE falling into the chat NDR reducer
+    if not dtmf_input and spoken_input:
+        intent = classify_voice_intent(
+            spoken_input,
+            lang,
+            has_pending_action=bool(conv.pending_action_json),
+        )
+        prior_unclear = _consecutive_unclear_count(transcript)
+        if intent == "handoff":
+            transcript.append({"speaker": "customer", "text": spoken_input, "dtmf": None, "timestamp": _iso(now)})
+            conv.status = "NEEDS_OPS"
+            conv.outcome = "HUMAN_HANDOFF"
+            conv.state = "CLOSED"
+            conv.pending_action_json = None
+            agent_reply = get_voice_ack_script(lang, "human_ops")
+            transcript.append({"speaker": "agent", "text": agent_reply, "dtmf": None, "timestamp": _iso(now)})
+            call.transcript_json = json_dumps(transcript)
+            call.duration_sec = _elapsed_duration_sec(call, now)
+            call.estimated_cost_inr = estimate_voice_cost_inr(call.duration_sec, load_settings())
+            call.outcome = "HANDOFF"
+            call.status = "COMPLETED"
+            call.updated_at = now
+            _log_timeline(db, conv, "VOICE_SPOKEN_HANDOFF", f"Voice caller requested human ops: {spoken_input[:80]}")
+            db.commit()
+            next_iso, next_label = _next_valid_ist_date_and_label(lang)
+            return {
+                "call_id": call.id,
+                "status": call.status,
+                "language": lang,
+                "agent_text": agent_reply,
+                "spoken_script": agent_reply,
+                "outcome": "HANDOFF",
+                "ended": True,
+                "tms_action": None,
+                "transcript": transcript,
+                "duration_sec": call.duration_sec,
+                "estimated_cost_inr": call.estimated_cost_inr,
+                "next_iso_date": next_iso,
+                "next_date_label": next_label,
+            }
+
+        if intent == "whatsapp_link":
+            transcript.append({"speaker": "customer", "text": spoken_input, "dtmf": None, "timestamp": _iso(now)})
+            vault = PIIVault.from_json(conv.pii_vault_json)
+            ndr = db.query(NDREvent).filter(NDREvent.awb == conv.awb).first()
+            phone = (ndr.customer_phone if ndr else "") or ""
+            _save_outbound(
+                db,
+                conv,
+                _msg_reminder(lang, conv.brand, conv.awb),
+                vault=vault,
+                customer_phone=phone,
+                channel="whatsapp",
+                metadata={"kind": "voice_whatsapp_followup"},
+            )
+            conv.pii_vault_json = vault.to_json()
+            agent_reply = get_voice_ack_script(lang, "whatsapp_link")
+            transcript.append({"speaker": "agent", "text": agent_reply, "dtmf": None, "timestamp": _iso(now)})
+            call.transcript_json = json_dumps(transcript)
+            call.duration_sec = _elapsed_duration_sec(call, now)
+            call.estimated_cost_inr = estimate_voice_cost_inr(call.duration_sec, load_settings())
+            call.outcome = "WHATSAPP_LINK"
+            call.status = "COMPLETED"
+            call.updated_at = now
+            _log_timeline(db, conv, "VOICE_SPOKEN_WHATSAPP", "Voice caller requested WhatsApp follow-up link")
+            db.commit()
+            next_iso, next_label = _next_valid_ist_date_and_label(lang)
+            return {
+                "call_id": call.id,
+                "status": call.status,
+                "language": lang,
+                "agent_text": agent_reply,
+                "spoken_script": agent_reply,
+                "outcome": "WHATSAPP_LINK",
+                "ended": True,
+                "tms_action": None,
+                "transcript": transcript,
+                "duration_sec": call.duration_sec,
+                "estimated_cost_inr": call.estimated_cost_inr,
+                "next_iso_date": next_iso,
+                "next_date_label": next_label,
+            }
+
+        if intent == "repeat_menu":
+            next_iso, next_label = _next_valid_ist_date_and_label(lang)
+            transcript.append({"speaker": "customer", "text": spoken_input, "dtmf": None, "timestamp": _iso(now)})
+            agent_reply = get_voice_repeat_menu_script(lang, next_label)
+            transcript.append({"speaker": "agent", "text": agent_reply, "dtmf": None, "timestamp": _iso(now)})
+            call.transcript_json = json_dumps(transcript)
+            call.duration_sec = _elapsed_duration_sec(call, now)
+            call.estimated_cost_inr = estimate_voice_cost_inr(call.duration_sec, load_settings())
+            call.outcome = None
+            call.status = "CONNECTED"
+            call.updated_at = now
+            db.commit()
+            return {
+                "call_id": call.id,
+                "status": call.status,
+                "language": lang,
+                "agent_text": agent_reply,
+                "spoken_script": agent_reply,
+                "outcome": None,
+                "ended": False,
+                "tms_action": None,
+                "transcript": transcript,
+                "duration_sec": call.duration_sec,
+                "estimated_cost_inr": call.estimated_cost_inr,
+                "next_iso_date": next_iso,
+                "next_date_label": next_label,
+            }
+
+        if intent == "off_topic":
+            transcript.append({"speaker": "customer", "text": spoken_input, "dtmf": None, "timestamp": _iso(now)})
+            attempt = prior_unclear + 1
+            agent_reply = get_voice_unclear_script(lang, attempt=attempt)
+            if attempt >= 2:
+                conv.status = "NEEDS_OPS"
+                conv.outcome = "HUMAN_HANDOFF"
+                conv.state = "CLOSED"
+                conv.pending_action_json = None
+                transcript.append({"speaker": "agent", "text": agent_reply, "dtmf": None, "timestamp": _iso(now)})
+                call.outcome = "HANDOFF"
+                call.status = "COMPLETED"
+                ended = True
+                _log_timeline(db, conv, "VOICE_UNCLEAR_HANDOFF", "Escalated to human ops after 2 consecutive unclear voice turns")
+            else:
+                transcript.append({"speaker": "agent", "text": agent_reply, "kind": "voice_unclear", "dtmf": None, "timestamp": _iso(now)})
+                call.outcome = None
+                call.status = "CONNECTED"
+                ended = False
+            call.transcript_json = json_dumps(transcript)
+            call.duration_sec = _elapsed_duration_sec(call, now)
+            call.estimated_cost_inr = estimate_voice_cost_inr(call.duration_sec, load_settings())
+            call.updated_at = now
+            db.commit()
+            next_iso, next_label = _next_valid_ist_date_and_label(lang)
+            return {
+                "call_id": call.id,
+                "status": call.status,
+                "language": lang,
+                "agent_text": agent_reply,
+                "spoken_script": agent_reply,
+                "outcome": call.outcome,
+                "ended": ended,
+                "tms_action": None,
+                "transcript": transcript,
+                "duration_sec": call.duration_sec,
+                "estimated_cost_inr": call.estimated_cost_inr,
+                "next_iso_date": next_iso,
+                "next_date_label": next_label,
+            }
+
+    # Standard DTMF or spoken NDR action path
     try:
         result = handle_voice_input(
             db,
@@ -229,7 +464,6 @@ def _process_voice_turn(
         raise HTTPException(status_code=502, detail=f"TMS upstream error: {exc}") from exc
 
     now = now_utc()
-    transcript = json_loads(call.transcript_json, []) or []
     if dtmf_input:
         transcript.append(
             {
@@ -250,11 +484,13 @@ def _process_voice_turn(
             }
         )
 
-    agent_reply = str(
+    raw_reply = str(
         result.get("spoken_reply")
         or (result.get("messages", [{}])[0].get("text") if result.get("messages") else "")
         or ""
     )
+    resolved_lang = str(result.get("language") or lang)
+    agent_reply = adapt_text_for_voice(raw_reply, resolved_lang)
     transcript.append(
         {
             "speaker": "agent",
@@ -264,17 +500,35 @@ def _process_voice_turn(
         }
     )
 
+    # STRICT terminal-only outcome & ended semantics: never inherit stale conv.outcome/status!
+    action_executed = result.get("action_executed")
+    terminal_outcome: str | None = _map_executed_action_to_voice_outcome(action_executed)
+    ended = False
+
+    if dtmf_input == "0":
+        terminal_outcome = "HANDOFF"
+        ended = True
+    elif dtmf_input == "3":
+        terminal_outcome = "WHATSAPP_LINK"
+        ended = True
+    elif dtmf_input in ("1", "2"):
+        terminal_outcome = terminal_outcome or "REATTEMPT"
+        ended = True
+    elif dtmf_input == "9":
+        terminal_outcome = "OPT_OUT"
+        ended = True
+    elif terminal_outcome is not None:
+        ended = True
+    else:
+        # Mid-call confirmation, clarification, or off-topic redirect -> keep call open!
+        terminal_outcome = None
+        ended = False
+
     call.transcript_json = json_dumps(transcript)
     call.duration_sec = _elapsed_duration_sec(call, now)
     call.estimated_cost_inr = estimate_voice_cost_inr(call.duration_sec, load_settings())
-    call.language = str(result.get("language") or call.language)
-    if result.get("outcome"):
-        call.outcome = str(result["outcome"])
-    ended = bool(
-        result.get("action_executed")
-        or result.get("status") in ("RESOLVED", "RTO_CONFIRMED", "OPTED_OUT", "NEEDS_OPS")
-        or dtmf_input in ("0", "1", "2", "3")
-    )
+    call.language = resolved_lang
+    call.outcome = terminal_outcome
     call.status = "COMPLETED" if ended else "CONNECTED"
     call.updated_at = now
     db.commit()
@@ -286,9 +540,9 @@ def _process_voice_turn(
         "language": call.language,
         "agent_text": agent_reply,
         "spoken_script": agent_reply,
-        "outcome": call.outcome or result.get("outcome"),
+        "outcome": terminal_outcome,
         "ended": ended,
-        "tms_action": result.get("action_executed"),
+        "tms_action": action_executed if ended else None,
         "transcript": transcript,
         "duration_sec": call.duration_sec,
         "estimated_cost_inr": call.estimated_cost_inr,

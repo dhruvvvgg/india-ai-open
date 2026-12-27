@@ -393,18 +393,214 @@ TTS_FALLBACK_MODEL = "tts-1"
 TTS_FALLBACK_VOICE = "alloy"
 
 
-def expand_spoken_months(text: str) -> str:
-    """Expand short month/weekday abbreviations and currency codes for natural TTS pronunciation."""
+def format_landmark(landmark: str | None) -> str:
+    """Format landmark without prepending 'near ' when a positional phrase is already present."""
+    import re
+
+    clean = (landmark or "").strip().strip(",")
+    if not clean:
+        return ""
+    positional_re = re.compile(
+        r"\b(?:near|opposite|opp\.?|behind|beside|next\s+to|in\s+front\s+of|"
+        r"ke\s+samne|ke\s+saamne|ke\s+paas|ke\s+pas|ke\s+piche|ke\s+peeche|ke\s+bagal)\b|"
+        r"(?:सामने|पास|पीछे|अरुगिल्|அருகில்|எதிரில்)",
+        re.IGNORECASE,
+    )
+    if positional_re.search(clean):
+        return f", {clean}"
+    return f", near {clean}"
+
+
+def adapt_text_for_voice(text: str, language: str = "en") -> str:
+    """Convert chat-oriented wording into natural spoken phone-call phrasing across 4 languages."""
+    import re
+
+    out = (text or "").strip()
+    if not out:
+        return out
+    # Fix duplicated or redundant 'near' before positional landmarks in spoken output
+    out = re.sub(
+        r"\bnear\s+([^,.;?!]*\b(?:near|opposite|opp\.?|behind|beside|ke\s+samne|ke\s+saamne|ke\s+paas|ke\s+piche|ke\s+peeche)\b)",
+        r"\1",
+        out,
+        flags=re.IGNORECASE,
+    )
+    out = re.sub(r"\bnear\s+([^,.;?!]*(?:सामने|पास|पीछे))", r"\1", out, flags=re.IGNORECASE)
+    # English chat -> spoken
+    out = re.sub(r"\bReply\s+Yes\s+to\s+confirm\s+or\s+No\s+to\s+change\b", "Say Yes to confirm or No to change", out, flags=re.IGNORECASE)
+    out = re.sub(r"\bReply\s+Yes\s+to\s+confirm\s+or\s+No\s+to\s+cancel\b", "Say Yes to confirm or No to cancel", out, flags=re.IGNORECASE)
+    out = re.sub(r"\bPlease\s+reply\s+with\b", "Please say", out, flags=re.IGNORECASE)
+    out = re.sub(r"\bReply\s+STOP\b", "Say STOP", out, flags=re.IGNORECASE)
+    # Hinglish chat -> spoken
+    out = re.sub(r"\bHaan\s+ya\s+nahi\s+likhein\b", "Haan ya nahi bolein", out, flags=re.IGNORECASE)
+    out = re.sub(r"\bhaan\s+ya\s+nahi\s+likho\b", "haan ya nahi bolo", out, flags=re.IGNORECASE)
+    out = re.sub(r"\blikhein\b", "bolein", out, flags=re.IGNORECASE)
+    out = re.sub(r"\blikho\b", "bolo", out, flags=re.IGNORECASE)
+    out = re.sub(r"\breply\s+karein\b", "bolein", out, flags=re.IGNORECASE)
+    # Hindi Devanagari chat -> spoken
+    out = out.replace("लिखें", "बोलें")
+    out = out.replace("जवाब दें", "बोलें")
+    # Tamil chat -> spoken
+    out = out.replace("எனப் பதிலளிக்கவும்", "என்று கூறவும்")
+    out = out.replace("தெரிவிக்கவும்", "கூறவும்")
+    _ = language
+    return re.sub(r"\s+", " ", out).strip()
+
+
+def classify_voice_intent(
+    text: str,
+    language: str = "en",
+    *,
+    has_pending_action: bool = False,
+) -> str:
+    """Classify a spoken voice turn into handoff, whatsapp_link, repeat_menu, ndr_action, or off_topic."""
+    import re
+
+    clean = (text or "").strip().lower()
+    if not clean:
+        return "off_topic"
+    _ = language
+
+    handoff_patterns = (
+        r"\b(?:human|person|someone|agent|operator|executive|representative|supervisor|manager|support|customer\s*care|ops\s*team|real\s+person|call\s*back|callback|talk\s+to\s+(?:a\s+)?(?:person|human|agent|someone|support))\b",
+        r"\b(?:insaan|insan|kisi\s+se\s+baat|baat\s+karwado|baat\s+karwa\s*do|baat\s+karni|agent\s+se|team\s+se|customer\s+care)\b",
+        r"(?:इंसान|मानव|एजेंट|सहायता\s*टीम|कस्टमर\s*केयर|किसी\s*से\s*बात|बात\s*करवा)",
+        r"(?:மனிதர்|ஏஜென்ட்|உதவி\s*குழு|கஸ்டமர்\s*கேர்|யாராவது\s*பேச|அதிகாரியுடன்\s*பேச)",
+    )
+    if any(re.search(pat, clean, re.IGNORECASE) for pat in handoff_patterns):
+        return "handoff"
+
+    whatsapp_patterns = (
+        r"\b(?:whatsapp\s*link|send\s+(?:on\s+)?whatsapp|link\s+bhej|whatsapp\s+pe|whatsapp\s+par|whatsapp\s+msg)\b",
+        r"(?:व्हाट्सएप\s*लिंक|व्हाट्सएप\s*पर\s*भेज)",
+        r"(?:வாட்ஸ்அப்\s*இணைப்பு|வாட்ஸ்அப்பில்\s*அனுப்ப)",
+    )
+    if any(re.search(pat, clean, re.IGNORECASE) for pat in whatsapp_patterns):
+        return "whatsapp_link"
+
+    repeat_patterns = (
+        r"\b(?:repeat|say\s+again|menu|options|what\s+are\s+my\s+options|dobare|dobara|dubara|phir\s+se|firse|ek\s+baar\s+aur)\b",
+        r"(?:दोबारा|फिर\s*से|विकल्प|मेनू)",
+        r"(?:மீண்டும்|மறுபடியும்|ஆப்ஷன்|விருப்பங்கள்)",
+    )
+    if any(re.search(pat, clean, re.IGNORECASE) for pat in repeat_patterns):
+        return "repeat_menu"
+
+    ndr_patterns = (
+        r"\b(?:yes|yeah|yep|yup|confirm|ok|okay|sure|haan|han|hanji|ha|ji|thik\s*h|theek|no|nope|nahi|nahin|cancel|rto|return|refuse|refused|stop|unsubscribe|opt\s*out|don'?t\s+want|not\s+ordered)\b",
+        r"\b(?:reschedule|reattempt|deliver|delivery|tomorrow|kal|kl|parso|monday|tuesday|wednesday|thursday|friday|saturday|sunday|morning|afternoon|evening|subah|dopahar|shaam|sham|slot|address|pincode|pin|landmark|flat|house|road|street|prepaid|online|upi|gpay|phonepe|paytm|link|pay|cash|cod)\b",
+        r"\b\d{6}\b",
+        r"(?:हाँ|हां|नहीं|कन्फर्म|रद्द|कैंसल|वापस|कल|परसों|सुबह|दोपहर|शाम|डिलीवरी|पता|पिनकोड|ऑनलाइन|यूपीआई|बंद\s*करो)",
+        r"(?:ஆம்|ஆமா|இல்லை|வேண்டாம்|ரத்து|கேன்சல்|திருப்பி|நாளை|காலை|மதியம்|மாலை|டெலிவரி|முகவரி|பின்கோடு|ஆன்லைன்|நிறுத்து)",
+    )
+    if any(re.search(pat, clean, re.IGNORECASE) for pat in ndr_patterns):
+        return "ndr_action"
+
+    if has_pending_action and len(clean.split()) <= 4:
+        return "ndr_action"
+
+    return "off_topic"
+
+
+def get_voice_reconciliation_script(language: str, awb: str) -> str:
+    """Inform caller that shipment is under ops review (NEEDS_RECONCILIATION) and escalate."""
+    if language == "hi":
+        return f"आपका ऑर्डर {awb} अभी हमारी सहायता टीम की समीक्षा में है ताकि कोई दोहरी बुकिंग न हो। हमारी टीम जल्द ही आपसे संपर्क करेगी। धन्यवाद।"
+    if language == "hinglish":
+        return f"Aapka order {awb} abhi hamari human ops team review kar rahi hai taaki double booking na ho. Woh jald hi aapse call par connect karenge. Dhanyavaad."
+    if language == "ta":
+        return f"உங்கள் ஆர்டர் {awb} இரட்டைப் பதிவைத் தவிர்க்க எங்கள் உதவி குழுவின் ஆய்வில் உள்ளது. அவர்கள் விரைவில் தொடர்பு கொள்வார்கள். நன்றி."
+    return f"Your order {awb} is currently under review by our human operations team to prevent a duplicate reschedule. An agent will follow up with you shortly. Thank you."
+
+
+def get_voice_unclear_script(language: str, attempt: int = 1) -> str:
+    """Return voice prompt for first unclear turn, or handoff notice on second consecutive turn."""
+    if attempt >= 2:
+        return get_voice_ack_script(language, "human_ops")
+    if language == "hi":
+        return "क्षमा करें, मैं समझ नहीं पाया। कृपया कल सुबह डिलीवरी के लिए 1 बोलें, शाम के लिए 2 बोलें, व्हाट्सएप लिंक के लिए 3 बोलें, या टीम से बात करने के लिए 0 बोलें।"
+    if language == "hinglish":
+        return "Maaf kijiye, main samajh nahi paya. Kal delivery ke liye 1 bolein, shaam ke liye 2, WhatsApp link ke liye 3, ya human ops team ke liye 0 bolein."
+    if language == "ta":
+        return "மன்னிக்கவும், எனக்குப் புரியவில்லை. நாளை காலை டெலிவரிக்கு 1, மாலைக்கு 2, வாட்ஸ்அப் இணைப்பிற்கு 3, அல்லது உதவி குழுவிற்கு 0 என்று கூறவும்."
+    return "Sorry, I did not catch that. Press or say 1 for morning re-attempt, 2 for evening, 3 for a WhatsApp link, or 0 for human operations."
+
+
+def get_voice_repeat_menu_script(language: str, next_date_label: str) -> str:
+    """Repeat voice options cleanly without ending the call."""
+    if language == "hi":
+        return f"{next_date_label} सुबह के लिए 1 दबाएं, शाम के लिए 2, व्हाट्सएप लिंक के लिए 3, या सहायता टीम के लिए 0 दबाएं। आप बोलकर भी बता सकते हैं।"
+    if language == "hinglish":
+        return f"{next_date_label} subah ke liye 1 dabayein, shaam ke liye 2, WhatsApp link ke liye 3, ya human ops team ke liye 0. Aap bolkar bhi bata sakte hain."
+    if language == "ta":
+        return f"{next_date_label} காலைக்கு 1, மாலைக்கு 2, வாட்ஸ்அப் இணைப்பிற்கு 3, அல்லது உதவி குழுவிற்கு 0 ஐ அழுத்தவும்."
+    return f"Press 1 for {next_date_label} morning, 2 for evening, 3 for a WhatsApp link, or 0 for human operations. You may also speak your choice."
+
+
+_ONES = (
+    "", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine",
+    "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen",
+    "seventeen", "eighteen", "nineteen",
+)
+_TENS = ("", "", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety")
+
+
+def _number_to_english_words(n: int) -> str:
+    """Convert a non-negative integer into explicit English words for reliable TTS pronunciation."""
+    if n < 0:
+        return f"minus {_number_to_english_words(-n)}"
+    if n == 0:
+        return "zero"
+    if n < 20:
+        return _ONES[n]
+    if n < 100:
+        rem = n % 10
+        return _TENS[n // 10] + (f" {_ONES[rem]}" if rem else "")
+    if n < 1000:
+        rem = n % 100
+        return f"{_ONES[n // 100]} hundred" + (f" {_number_to_english_words(rem)}" if rem else "")
+    if n < 1_000_000:
+        rem = n % 1000
+        return f"{_number_to_english_words(n // 1000)} thousand" + (f" {_number_to_english_words(rem)}" if rem else "")
+    rem = n % 1_000_000
+    return f"{_number_to_english_words(n // 1_000_000)} million" + (f" {_number_to_english_words(rem)}" if rem else "")
+
+
+def _normalize_for_tts(text: str) -> str:
+    """Normalize months, rupee amounts (explicit English words), pincodes, and AWBs for TTS."""
     import re
 
     out = text or ""
     for pat, full in _MONTH_EXPANSIONS:
         out = re.sub(pat, full, out)
-    # Expand currency markers like "INR 399", "Rs. 399", "₹399" -> "399 rupees"
-    out = re.sub(r"\b(?:INR|Rs\.?)\s*([0-9]+(?:\.[0-9]+)?)\b", r"\1 rupees", out, flags=re.IGNORECASE)
-    out = re.sub(r"₹\s*([0-9]+(?:\.[0-9]+)?)", r"\1 rupees", out)
-    out = re.sub(r"\s+", " ", out).strip()
-    return out
+
+    def _rupee_repl(match: re.Match[str]) -> str:
+        raw_num = match.group(1).replace(",", "")
+        if "." in raw_num:
+            whole_s, frac_s = raw_num.split(".", 1)
+            whole = int(whole_s or "0")
+            if int(frac_s or "0") == 0:
+                return f"{_number_to_english_words(whole)} rupees"
+            return f"{_number_to_english_words(whole)} point {' '.join(frac_s)} rupees"
+        return f"{_number_to_english_words(int(raw_num))} rupees"
+
+    # Expand INR / Rs. / ₹ amounts (with or without commas) into explicit English words
+    out = re.sub(r"\b(?:INR|Rs\.?)\s*([0-9][0-9,]*(?:\.[0-9]+)?)\b", _rupee_repl, out, flags=re.IGNORECASE)
+    out = re.sub(r"₹\s*([0-9][0-9,]*(?:\.[0-9]+)?)", _rupee_repl, out)
+    # Space out AWB digit tails (e.g. DLV8048100001 -> DLV 8 0 4 8 1 0 0 0 0 1, DEMO-1008 -> DEMO 1 0 0 8)
+    out = re.sub(
+        r"\b([A-Za-z]{2,5})-?(\d{4,})\b",
+        lambda m: f"{m.group(1)} {' '.join(m.group(2))}",
+        out,
+    )
+    # Space out standalone 6-digit pincodes (e.g. 411021 -> 4 1 1 0 2 1)
+    out = re.sub(r"(?<!\d)(\d{6})(?!\d)", lambda m: " ".join(m.group(1)), out)
+    return re.sub(r"\s+", " ", out).strip()
+
+
+def expand_spoken_months(text: str) -> str:
+    """Backward-compatible wrapper around _normalize_for_tts."""
+    return _normalize_for_tts(text)
 
 
 def synthesize_voice_audio(
@@ -417,7 +613,7 @@ def synthesize_voice_audio(
     import hashlib
 
     cfg = settings or load_settings()
-    clean = expand_spoken_months((text or "").strip())[:1200]
+    clean = _normalize_for_tts((text or "").strip())[:1200]
     norm_lang = (language or "en").strip().lower()
 
     primary_cache_key = hashlib.sha256(

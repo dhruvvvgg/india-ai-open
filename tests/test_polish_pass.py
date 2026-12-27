@@ -57,6 +57,13 @@ def _mock_llm_response(payload: dict[str, Any]) -> httpx.MockTransport:
     return httpx.MockTransport(_handler)
 
 
+@pytest.fixture(autouse=True)
+def _reset_ip_rate_limiter() -> None:
+    from app.rate_limit import IP_RATE_LIMITER
+
+    IP_RATE_LIMITER.reset()
+
+
 @pytest.fixture()
 def app_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> TestClient:
     db_file = tmp_path / "polish.db"
@@ -476,7 +483,7 @@ def test_expand_spoken_months_and_tts_payload(monkeypatch: pytest.MonkeyPatch) -
 
     assert expand_spoken_months("Re-attempt on Mon 28 Dec") == "Re-attempt on Monday 28 December"
     assert expand_spoken_months("COD INR 399 due on 28 Dec, Rs. 150 fee, ₹99") == (
-        "COD 399 rupees due on 28 December, 150 rupees fee, 99 rupees"
+        "COD three hundred ninety nine rupees due on 28 December, one hundred fifty rupees fee, ninety nine rupees"
     )
     assert expand_spoken_months("5 Jan, 14 Feb, 22 Mar, 9 Apr, 11 Jun, 7 Jul, 15 Aug, 3 Sep, 20 Oct, 30 Nov, 25 Dec") == (
         "5 January, 14 February, 22 March, 9 April, 11 June, 7 July, 15 August, 3 September, 20 October, 30 November, 25 December"
@@ -501,7 +508,7 @@ def test_expand_spoken_months_and_tts_payload(monkeypatch: pytest.MonkeyPatch) -
     assert seen_payloads[0]["model"] == TTS_PRIMARY_MODEL
     assert seen_payloads[0]["voice"] == TTS_PRIMARY_VOICE
     assert "instructions" in seen_payloads[0]
-    assert seen_payloads[0]["input"] == "Please expect delivery on Monday 28 December morning for 399 rupees."
+    assert seen_payloads[0]["input"] == "Please expect delivery on Monday 28 December morning for three hundred ninety nine rupees."
 
     # Cache hit returns without re-calling OpenAI
     data2, media_type2, source2 = synthesize_voice_audio(
@@ -546,4 +553,91 @@ def test_post_voice_tts_endpoint_and_limit(app_client: TestClient) -> None:
 
     too_long = app_client.post("/api/voice/tts", json={"text": "a" * 501, "language": "en"})
     assert too_long.status_code == 422
+
+
+def test_voice_multiturn_rto_spoken_phrasing_and_no_stale_outcome(app_client: TestClient) -> None:
+    spawn = app_client.post(
+        "/api/chat/spawn",
+        json={"reason_code": "CUSTOMER_NOT_REACHABLE", "language": "hinglish"},
+    )
+    cid = spawn.json()["conversation_id"]
+    # Simulate stale prior outcome on conversation to prove voice turn never inherits it
+    with get_session_factory()() as db:
+        conv = db.get(Conversation, cid)
+        assert conv is not None
+        conv.outcome = "REATTEMPT"
+        db.commit()
+
+    start = app_client.post("/api/voice/calls", json={"conversation_id": cid, "language": "hinglish"})
+    assert start.status_code == 200
+    call_id = start.json()["call_id"]
+
+    # Turn 1: ask to cancel -> confirmation prompt, ended=False, outcome=None, spoken 'bolein' not 'likhein'
+    t1 = app_client.post(f"/api/voice/calls/{call_id}/turn", json={"text": "cancel hi kar do order"})
+    assert t1.status_code == 200
+    b1 = t1.json()
+    assert b1["ended"] is False
+    assert b1["outcome"] is None
+    assert "likhein" not in b1["agent_text"].lower()
+    assert "bolein" in b1["agent_text"].lower()
+
+    # Turn 2: confirm -> executes RTO, ended=True, outcome="RTO"
+    t2 = app_client.post(f"/api/voice/calls/{call_id}/turn", json={"text": "haan"})
+    assert t2.status_code == 200
+    b2 = t2.json()
+    assert b2["ended"] is True
+    assert b2["outcome"] == "RTO"
+
+
+def test_voice_spoken_handoff_routes_to_needs_ops(app_client: TestClient) -> None:
+    spawn = app_client.post(
+        "/api/chat/spawn",
+        json={"reason_code": "CUSTOMER_NOT_REACHABLE", "language": "hinglish"},
+    )
+    cid = spawn.json()["conversation_id"]
+    call_id = app_client.post("/api/voice/calls", json={"conversation_id": cid, "language": "hinglish"}).json()["call_id"]
+
+    turn = app_client.post(f"/api/voice/calls/{call_id}/turn", json={"text": "human se baat karwado"})
+    assert turn.status_code == 200
+    body = turn.json()
+    assert body["ended"] is True
+    assert body["outcome"] == "HANDOFF"
+
+    with get_session_factory()() as db:
+        conv = db.get(Conversation, cid)
+        assert conv is not None and conv.status == "NEEDS_OPS"
+
+
+def test_voice_two_consecutive_off_topic_escalates_to_handoff(app_client: TestClient) -> None:
+    spawn = app_client.post(
+        "/api/chat/spawn",
+        json={"reason_code": "CUSTOMER_NOT_REACHABLE", "language": "en"},
+    )
+    cid = spawn.json()["conversation_id"]
+    call_id = app_client.post("/api/voice/calls", json={"conversation_id": cid, "language": "en"}).json()["call_id"]
+
+    t1 = app_client.post(f"/api/voice/calls/{call_id}/turn", json={"text": "What is the cricket score right now?"})
+    assert t1.status_code == 200
+    assert t1.json()["ended"] is False
+    assert t1.json()["outcome"] is None
+
+    t2 = app_client.post(f"/api/voice/calls/{call_id}/turn", json={"text": "Tell me a joke about penguins"})
+    assert t2.status_code == 200
+    assert t2.json()["ended"] is True
+    assert t2.json()["outcome"] == "HANDOFF"
+
+
+def test_voice_tts_number_words_pincode_and_landmark_formatting() -> None:
+    from app.voice import _normalize_for_tts, format_landmark
+
+    normalized = _normalize_for_tts("COD INR 1199 for order DEMO-1008 at pincode 411021.")
+    assert "one thousand one hundred ninety nine rupees" in normalized
+    assert "4 1 1 0 2 1" in normalized
+    assert "DEMO 1 0 0 8" in normalized
+
+    assert format_landmark("DMart ke samne") == ", DMart ke samne"
+    assert "near" not in format_landmark("DMart ke samne").lower()
+    assert format_landmark("Near Metro Station") == ", Near Metro Station"
+    assert format_landmark("Apollo Pharmacy") == ", near Apollo Pharmacy"
+
 

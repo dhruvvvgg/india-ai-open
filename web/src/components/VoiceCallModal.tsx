@@ -409,15 +409,19 @@ export function VoiceCallModal({
         setSpokenScript(replyText);
         void playReplyViaTTS(replyText, String(res.language || callLang));
       }
-      if (res.tms_action) {
-        setTmsAction(res.tms_action as Record<string, unknown> | string);
-        pushToast("success", "Voice turn synced to TMS.");
-      }
-      if (res.outcome) {
-        setOutcome(String(res.outcome));
-      }
-      if (res.ended || res.status === "completed" || res.status === "ended") {
+      const isEnded = Boolean(res.ended || res.status === "COMPLETED" || res.status === "completed" || res.status === "ended");
+      if (isEnded) {
+        if (res.tms_action) {
+          setTmsAction(res.tms_action as Record<string, unknown> | string);
+          pushToast("success", "Voice turn synced to TMS.");
+        }
+        if (res.outcome) {
+          setOutcome(String(res.outcome));
+        }
         setCallState("ended");
+      } else {
+        setTmsAction(null);
+        setOutcome(null);
       }
       setInputText("");
       onCallUpdated?.();

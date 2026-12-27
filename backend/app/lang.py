@@ -188,7 +188,7 @@ RTO_REQUEST_RE = re.compile(
     r"bought\s+(?:it|this)?\s*(?:elsewhere|from\s+a\s+store|outside|locally|somewhere\s+else)|already\s+bought|"
     r"changed\s+my\s+mind|out\s+of\s+(?:station|town)\s+for\s+(?:a\s+)?(?:week|month|long))\b|"
     r"\b(?:nahi\s+chahiye|nai\s+chahiye|ab\s+nahi\s+lena|zarurat\s+nahi|order\s+hi\s+nahi\s+kiya|maine\s+order\s+nahi\s+kiya|"
-    r"wapas\s+le\s+jao|wapas\s+bhej\s+do|wapas\s+kar\s+do|cancel\s+karo|cancel\s+kar\s+do|radd\s+karo|"
+    r"wapas\s+le\s+jao|wapas\s+bhej\s+do|wapas\s+kar\s+do|cancel\s+(?:(?:hi|toh|bhi)\s+)?kar(?:\s+do|\s+dein|\s+dijiye|o)|radd\s+karo|"
     r"rehne\s+do|rahne\s+do|mood\s+badal\s+gaya|plan\s+badal\s+gaya|skip\s+kar\s+do|bahar\s+se\s+le\s+liya)\b|"
     r"नहीं\s+चाहिए|वापस\s+ले\s+जाइए|वापस\s+कर\s+(?:दीजिए|दो)|ऑर्डर\s+नहीं\s+किया|रद्द\s+(?:कीजिए|कर\s+दो|कर\s+दीजिए)|"
     r"मन\s+बदल\s+गया|रहने\s+(?:दो|दीजिए)|जरूरत\s+नहीं|अब\s+नहीं\s+लेना|"

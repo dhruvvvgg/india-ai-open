@@ -211,7 +211,9 @@ def _msg_confirm_reattempt(lang: str, day_label: str, slot: str) -> str:
 
 
 def _msg_confirm_address(lang: str, line1: str, landmark: str | None, city: str, pincode: str) -> str:
-    lm = f", near {landmark}" if landmark else ""
+    from .voice import format_landmark
+
+    lm = format_landmark(landmark)
     if lang == "hi":
         return f"पिनकोड {pincode} सेवा योग्य है। कृपया पुष्टि करें: क्या मैं पता अपडेट कर दूँ: {line1}{lm}, {city} - {pincode}? हाँ या नहीं में जवाब दें।"
     if lang == "hinglish":
