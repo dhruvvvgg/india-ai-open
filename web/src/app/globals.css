@@ -136,7 +136,7 @@ body {
   font-variant-numeric: tabular-nums;
 }
 
-@layer utilities {
+@layer components {
   .control-card {
     background-color: var(--surface);
     border-radius: 12px;

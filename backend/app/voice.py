@@ -603,13 +603,13 @@ def expand_spoken_months(text: str) -> str:
     return _normalize_for_tts(text)
 
 
-def synthesize_voice_audio(
+def synthesize_voice_audio_with_model(
     text: str,
     language: str,
     settings: Settings | None = None,
     transport: httpx.BaseTransport | None = None,
-) -> tuple[bytes, str, str]:
-    """Return (audio_bytes, media_type, source) using cached gpt-4o-mini-tts -> tts-1 -> WAV fallback."""
+) -> tuple[bytes, str, str, str]:
+    """Return (audio_bytes, media_type, source, model_used) using cached gpt-4o-mini-tts -> tts-1 -> WAV fallback."""
     import hashlib
 
     cfg = settings or load_settings()
@@ -624,15 +624,16 @@ def synthesize_voice_audio(
     ).hexdigest()
     if primary_cache_key in _TTS_CACHE:
         data, media_type = _TTS_CACHE[primary_cache_key]
-        return data, media_type, "openai_tts"
+        return data, media_type, "openai_tts", TTS_PRIMARY_MODEL
     if fallback_cache_key in _TTS_CACHE:
         data, media_type = _TTS_CACHE[fallback_cache_key]
-        return data, media_type, "openai_tts"
+        return data, media_type, "openai_tts", TTS_FALLBACK_MODEL
 
     if cfg.openai_api_key and clean:
         attempts = (
             (
                 primary_cache_key,
+                TTS_PRIMARY_MODEL,
                 {
                     "model": TTS_PRIMARY_MODEL,
                     "voice": TTS_PRIMARY_VOICE,
@@ -643,6 +644,7 @@ def synthesize_voice_audio(
             ),
             (
                 fallback_cache_key,
+                TTS_FALLBACK_MODEL,
                 {
                     "model": TTS_FALLBACK_MODEL,
                     "voice": TTS_FALLBACK_VOICE,
@@ -656,7 +658,7 @@ def synthesize_voice_audio(
             if transport is not None:
                 kwargs["transport"] = transport
             with httpx.Client(**kwargs) as client:
-                for cache_key, payload in attempts:
+                for cache_key, model_name, payload in attempts:
                     try:
                         resp = client.post(
                             "https://api.openai.com/v1/audio/speech",
@@ -667,11 +669,24 @@ def synthesize_voice_audio(
                             if len(_TTS_CACHE) >= _TTS_CACHE_MAX:
                                 _TTS_CACHE.pop(next(iter(_TTS_CACHE)))
                             _TTS_CACHE[cache_key] = (resp.content, "audio/mpeg")
-                            return resp.content, "audio/mpeg", "openai_tts"
+                            return resp.content, "audio/mpeg", "openai_tts", model_name
                     except Exception:
                         continue
         except Exception:
             pass
 
     wav_bytes = synthesize_wav_tone_fallback()
-    return wav_bytes, "audio/wav", "wav_fallback"
+    return wav_bytes, "audio/wav", "wav_fallback", "wav_fallback"
+
+
+def synthesize_voice_audio(
+    text: str,
+    language: str,
+    settings: Settings | None = None,
+    transport: httpx.BaseTransport | None = None,
+) -> tuple[bytes, str, str]:
+    """Backward-compatible wrapper returning (audio_bytes, media_type, source)."""
+    data, media_type, source, _model = synthesize_voice_audio_with_model(
+        text, language, settings=settings, transport=transport
+    )
+    return data, media_type, source

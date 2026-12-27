@@ -607,7 +607,7 @@ export default function ControlTowerPage() {
             <div className="relative">
               <MagnifyingGlass
                 size={14}
-                className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-ink-subtle"
+                className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-ink-subtle"
               />
               <input
                 type="text"
@@ -615,7 +615,8 @@ export default function ControlTowerPage() {
                 onChange={(e) => setSearch(e.target.value)}
                 placeholder="Search AWB, customer, pincode, brand..."
                 aria-label="Search NDR queue"
-                className="control-input pl-8"
+                data-testid="tower-search-input"
+                className="control-input pl-9 pr-3"
               />
             </div>
 

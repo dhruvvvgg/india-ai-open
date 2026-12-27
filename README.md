@@ -130,7 +130,7 @@ make verify
 
 | Verification Check | Result | Source / Command |
 | --- | --- | --- |
-| Backend, safety, concurrency, chaos, TTL & voice tests | **155/155 passed** (0 failed) | `OPENAI_API_KEY="" pytest -q` |
+| Backend, safety, concurrency, chaos, TTL & voice tests | **156/156 passed** (0 failed) | `OPENAI_API_KEY="" pytest -q` |
 | Deterministic fixture replay (`n=300`) | **300/300 (100.00%)**, `11/11` pin, `118/118` script | `eval/run_eval.py --mode deterministic` |
 | Playwright E2E (desktop + mobile) | **12/12 passed** | `web/tests/e2e.spec.ts` |
 | Live Neon Postgres (`psycopg` v3, pooled `DATABASE_URL`) | **8/8 checks passed** | `SERVERLESS_DB=1 python3 scripts/verify_postgres.py` |

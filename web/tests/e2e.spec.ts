@@ -140,8 +140,13 @@ test.describe("Dellivery NDR Rescue Console E2E", () => {
     const openCount = await queueButtons.count();
     expect(resolvedCount + openCount).toBeLessThanOrEqual(allCount);
     await statusSelect.selectOption("all");
-    // Verify matched split-pane bottom alignment on desktop
+    // Verify matched split-pane bottom alignment and search icon padding on desktop
     if (test.info().project.name === "desktop") {
+      const searchPadLeft = await page
+        .locator("[data-testid='tower-search-input']")
+        .evaluate((el) => parseFloat(window.getComputedStyle(el).paddingLeft));
+      expect(searchPadLeft).toBeGreaterThanOrEqual(32);
+
       const leftBox = await page.locator("[data-testid='tower-left-pane']").boundingBox();
       const rightBox = await page.locator("[data-testid='tower-right-pane']").boundingBox();
       expect(leftBox).not.toBeNull();

@@ -546,6 +546,7 @@ def test_post_voice_tts_endpoint_and_limit(app_client: TestClient) -> None:
     assert ok.status_code == 200
     assert ok.headers["content-type"].startswith("audio/")
     assert ok.headers.get("x-tts-source") in ("openai_tts", "wav_fallback")
+    assert ok.headers.get("x-tts-model") in ("gpt-4o-mini-tts", "tts-1", "wav_fallback")
     assert len(ok.content) > 100
 
     empty = app_client.post("/api/voice/tts", json={"text": "   ", "language": "en"})
@@ -606,6 +607,24 @@ def test_voice_spoken_handoff_routes_to_needs_ops(app_client: TestClient) -> Non
     with get_session_factory()() as db:
         conv = db.get(Conversation, cid)
         assert conv is not None and conv.status == "NEEDS_OPS"
+
+
+def test_voice_english_call_hinglish_handoff_matches_caller_language(app_client: TestClient) -> None:
+    spawn = app_client.post(
+        "/api/chat/spawn",
+        json={"reason_code": "CUSTOMER_NOT_REACHABLE", "language": "en"},
+    )
+    cid = spawn.json()["conversation_id"]
+    call_id = app_client.post("/api/voice/calls", json={"conversation_id": cid, "language": "en"}).json()["call_id"]
+
+    turn = app_client.post(f"/api/voice/calls/{call_id}/turn", json={"text": "human se baat karwado"})
+    assert turn.status_code == 200
+    body = turn.json()
+    assert body["ended"] is True
+    assert body["outcome"] == "HANDOFF"
+    assert body["language"] == "hinglish"
+    assert "human ops team" in body["agent_text"].lower()
+    assert "aapko" in body["agent_text"].lower()
 
 
 def test_voice_two_consecutive_off_topic_escalates_to_handoff(app_client: TestClient) -> None:

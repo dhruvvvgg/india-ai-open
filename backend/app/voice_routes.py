@@ -299,6 +299,12 @@ def _process_voice_turn(
 
     # Spoken intent routing BEFORE falling into the chat NDR reducer
     if not dtmf_input and spoken_input:
+        from .lang import detect_language
+
+        detected_lang = detect_language(spoken_input, current_language=lang)
+        if detected_lang in ("en", "hinglish", "hi", "ta"):
+            lang = detected_lang
+            call.language = lang
         intent = classify_voice_intent(
             spoken_input,
             lang,
@@ -783,7 +789,7 @@ def get_voice_audio(
     db: Session = Depends(get_db),
 ) -> Response:
     """Return playable TTS audio (cached OpenAI TTS when live, lightweight WAV fallback offline)."""
-    from .voice import synthesize_voice_audio
+    from .voice import synthesize_voice_audio_with_model
 
     conv = db.get(Conversation, conversation_id)
     if conv is None:
@@ -792,12 +798,15 @@ def get_voice_audio(
     if lang not in ("en", "hinglish", "hi", "ta"):
         lang = "en"
     script, _next_iso = _build_conversation_voice_script(db, conv, lang)
-    audio_bytes, media_type, source = synthesize_voice_audio(script, lang, load_settings())
+    audio_bytes, media_type, source, model_used = synthesize_voice_audio_with_model(
+        script, lang, load_settings()
+    )
     return Response(
         content=audio_bytes,
         media_type=media_type,
         headers={
             "X-TTS-Source": source,
+            "X-TTS-Model": model_used,
             "Cache-Control": "public, max-age=3600",
         },
     )
@@ -814,7 +823,7 @@ def synthesize_tts_text(
 ) -> Response:
     """Synthesize spoken audio for a short IVR reply (max 500 chars) using the cached TTS pipeline."""
     from .pii import enforce_output_safety, redact_for_log
-    from .voice import synthesize_voice_audio
+    from .voice import synthesize_voice_audio_with_model
 
     raw = (body.text or "").strip()
     if not raw:
@@ -828,12 +837,15 @@ def synthesize_tts_text(
 
     safe_text, _blocked = enforce_output_safety(raw, lang)
     safe_text = redact_for_log(safe_text)
-    audio_bytes, media_type, source = synthesize_voice_audio(safe_text, lang, load_settings())
+    audio_bytes, media_type, source, model_used = synthesize_voice_audio_with_model(
+        safe_text, lang, load_settings()
+    )
     return Response(
         content=audio_bytes,
         media_type=media_type,
         headers={
             "X-TTS-Source": source,
+            "X-TTS-Model": model_used,
             "Cache-Control": "public, max-age=3600",
         },
     )

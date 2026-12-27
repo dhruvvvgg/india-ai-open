@@ -110,7 +110,7 @@ export function VoiceCallModal({
   const [outcome, setOutcome] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [isPlaying, setIsPlaying] = useState(false);
-  const [audioStatus, setAudioStatus] = useState<"idle" | "loading" | "speaking">("idle");
+  const [audioStatus, setAudioStatus] = useState<"idle" | "loading" | "ready" | "speaking">("idle");
   const [audioSourceLabel, setAudioSourceLabel] = useState<"server" | "browser" | "unavailable">("server");
   const [activeAudioUrl, setActiveAudioUrl] = useState<string>("");
   const [inputText, setInputText] = useState("");
@@ -231,14 +231,24 @@ export function VoiceCallModal({
         return;
       }
       try {
+        if (audio.getAttribute("src") !== effectiveAudioSrc) {
+          audio.src = effectiveAudioSrc;
+          audio.load();
+        }
         if (restart) {
           audio.currentTime = 0;
         }
         setAudioSourceLabel("server");
-        setAudioStatus("speaking");
         await audio.play();
-        setIsPlaying(true);
-      } catch {
+        // State becomes "speaking" strictly via <audio onPlaying>.
+      } catch (err) {
+        const isNotAllowed =
+          err instanceof DOMException && (err.name === "NotAllowedError" || err.name === "AbortError");
+        if (isNotAllowed) {
+          setIsPlaying(false);
+          setAudioStatus("ready");
+          return;
+        }
         const textToSpeak = fallbackText || spokenScript;
         if (textToSpeak) {
           playBrowserFallback(textToSpeak, fallbackLang || callLang);
@@ -273,20 +283,29 @@ export function VoiceCallModal({
         const blob = await resp.blob();
         if (ctrl.signal.aborted) return;
         const nextUrl = URL.createObjectURL(blob);
-        if (blobUrlRef.current) {
-          URL.revokeObjectURL(blobUrlRef.current);
-        }
+        const prevBlobUrl = blobUrlRef.current;
         blobUrlRef.current = nextUrl;
         setActiveAudioUrl(nextUrl);
+        if (prevBlobUrl && prevBlobUrl !== nextUrl) {
+          // Revoke the previous blob URL only after replacing it.
+          window.setTimeout(() => URL.revokeObjectURL(prevBlobUrl), 250);
+        }
         const audio = audioRef.current;
         if (audio) {
           audio.src = nextUrl;
           audio.load();
-          setAudioStatus("speaking");
-          await audio.play();
-          setIsPlaying(true);
+          try {
+            await audio.play();
+            // State becomes "speaking" strictly via <audio onPlaying>.
+          } catch (playErr) {
+            const isNotAllowed =
+              playErr instanceof DOMException &&
+              (playErr.name === "NotAllowedError" || playErr.name === "AbortError");
+            setIsPlaying(false);
+            setAudioStatus(isNotAllowed ? "ready" : "idle");
+          }
         } else {
-          setAudioStatus("idle");
+          setAudioStatus("ready");
         }
       } catch (err) {
         if (err instanceof DOMException && err.name === "AbortError") return;
@@ -563,13 +582,15 @@ export function VoiceCallModal({
               <span className="font-mono text-[10px] text-ink-subtle" data-testid="voice-audio-status">
                 {audioStatus === "loading"
                   ? "Loading audio..."
-                  : audioStatus === "speaking" || isPlaying
-                    ? "Speaking..."
-                    : audioSourceLabel === "server"
-                      ? "Server TTS audio"
-                      : audioSourceLabel === "browser"
-                        ? "Browser voice fallback"
-                        : "Audio unavailable"}
+                  : audioStatus === "ready"
+                    ? "Audio ready - click Play"
+                    : audioStatus === "speaking" && isPlaying
+                      ? "Speaking..."
+                      : audioSourceLabel === "server"
+                        ? "Server TTS audio"
+                        : audioSourceLabel === "browser"
+                          ? "Browser voice fallback"
+                          : "Audio unavailable"}
               </span>
             </div>
 
@@ -579,13 +600,13 @@ export function VoiceCallModal({
                 preload="metadata"
                 data-testid="voice-server-audio"
                 src={effectiveAudioSrc}
-                onPlay={() => {
+                onPlaying={() => {
                   setIsPlaying(true);
                   setAudioStatus("speaking");
                 }}
                 onPause={() => {
                   setIsPlaying(false);
-                  setAudioStatus("idle");
+                  setAudioStatus((prev) => (prev === "speaking" ? "ready" : prev));
                 }}
                 onEnded={() => {
                   setIsPlaying(false);
